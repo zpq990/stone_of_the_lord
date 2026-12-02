@@ -48,6 +48,8 @@ from app.llm.factory import build_llm_client, build_model_registry
 from app.llm.routes import router as models_router
 from app.messaging.events import Event
 from app.messaging.inprocess import InProcessEventBus
+from app.orchestration.pipeline import GatewayPipeline
+from app.orchestration.routes import router as orchestration_router
 from app.retrieval.index import VectorIndexService
 from app.retrieval.routes import router as retrieval_router
 from app.retrieval.service import RetrievalService
@@ -181,6 +183,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             classifier=classifier,
             confidence_threshold=settings.gateway_llm_confidence_threshold,
         )
+        gateway_pipeline = GatewayPipeline(settings=settings, router=gateway_router)
         try:
             keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
             auth_service: AuthService | None = AuthService(
@@ -204,6 +207,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.data_layer = data_layer
         app.state.auth_service = auth_service
         app.state.gateway_router = gateway_router
+        app.state.gateway_pipeline = gateway_pipeline
         app.state.model_registry = model_registry
         app.state.llm_client = llm_client
         app.state.search_provider = search_provider
@@ -228,6 +232,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await warmup_task
                 except asyncio.CancelledError:
                     pass
+            await gateway_pipeline.shutdown()
+            await generation_runner.wait_idle()
             await event_bus.close()
             await redis.aclose()
             await engine.dispose()
@@ -266,6 +272,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sales_router)
     app.include_router(files_router)
     app.include_router(gateway_router)
+    app.include_router(orchestration_router)
     app.include_router(models_router)
     app.include_router(research_router)
     app.include_router(copywriting_router)

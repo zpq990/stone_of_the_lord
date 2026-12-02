@@ -74,3 +74,10 @@ forbidden_modules = [
   "app.auth.models",
   "app.data_layer.models",
 ]
+
+[[tool.importlinter.contracts]]
+name = "gateway must not import agents or orchestration"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = ["app.gateway"]
+forbidden_modules = ["app.agents", "app.orchestration"]

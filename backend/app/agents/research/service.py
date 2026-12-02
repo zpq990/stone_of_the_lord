@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
-from app.agents.generation import GenerationRunner, GenerationSpec
+from app.agents.generation import GenerationRunner, GenerationSpec, prime_stream
 from app.agents.research.prompts import build_messages
 from app.agents.research.schemas import ResearchRequest
 from app.common.principal import Principal
@@ -36,12 +36,12 @@ class ResearchService:
     def validate_model(self, alias: str | None) -> ModelInfo:
         return self.runner.resolve_model("research", alias)
 
-    async def start(
+    async def create_stream(
         self,
         principal: Principal,
         request: ResearchRequest,
         trace_id: str | None,
-    ) -> AsyncIterator[str]:
+    ) -> tuple[str, AsyncIterator[str]]:
         model = self.validate_model(request.model)
         self.runner.require_llm()
         slot = await self.runner.acquire_slot(principal)
@@ -151,4 +151,16 @@ class ResearchService:
         except Exception:
             await slot.release()
             raise
-        return self.runner.stream(spec, principal, model, task, slot, trace_id)
+        return (
+            str(task["id"]),
+            self.runner.stream(spec, principal, model, task, slot, trace_id),
+        )
+
+    async def start(
+        self,
+        principal: Principal,
+        request: ResearchRequest,
+        trace_id: str | None,
+    ) -> AsyncIterator[str]:
+        _, stream = await self.create_stream(principal, request, trace_id)
+        return await prime_stream(stream)

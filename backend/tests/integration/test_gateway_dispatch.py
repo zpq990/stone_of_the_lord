@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from sqlalchemy import select
+
+from app.auth.models import AuditLog
+from app.orchestration.breaker import BreakerState
+
+
+def parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
+    frames: list[tuple[str, dict[str, Any]]] = []
+    event = None
+    for line in text.splitlines():
+        if line.startswith("event:"):
+            event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:") and event:
+            frames.append((event, json.loads(line.split(":", 1)[1].strip())))
+    return frames
+
+
+async def _headers(login, username: str) -> dict[str, str]:
+    token = (await login(username))["accessToken"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _dispatch(env, headers: dict[str, str], **payload: Any):
+    return await env.client.post("/api/v1/gateway/dispatch", headers=headers, json=payload)
+
+
+async def test_dispatch_research_stream_and_audit(env, create_user, login):
+    await create_user("dispatch_stream")
+    headers = await _headers(login, "dispatch_stream")
+
+    response = await _dispatch(env, headers, input="帮我调研 2026 AI Agent 趋势")
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    frames = parse_sse(response.text)
+    events = [event for event, _ in frames]
+    assert events[0] == "meta"
+    assert "token" in events
+    assert events[-1] == "done"
+    done = frames[-1][1]
+
+    detail = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["topic"] == "帮我调研 2026 AI Agent 趋势"
+
+    async with env.session_factory() as session:
+        audits = list(
+            (await session.execute(select(AuditLog).where(AuditLog.action == "gateway.dispatch")))
+            .scalars()
+            .all()
+        )
+    assert audits
+    assert audits[-1].meta["intent"] == "research"
+    assert audits[-1].meta["mode"] == "stream"
+
+
+async def test_dispatch_research_async_completes(env, create_user, login):
+    await create_user("dispatch_async")
+    headers = await _headers(login, "dispatch_async")
+
+    response = await _dispatch(
+        env,
+        headers,
+        input="帮我调研 2026 AI Agent 趋势",
+        intent="research",
+        responseMode="async",
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    task_id = body["taskId"]
+    assert body["status"] == "running"
+    assert body["statusUrl"] == f"/api/v1/tasks/{task_id}"
+    assert body["streamUrl"] == f"/api/v1/stream/{task_id}"
+    assert body["layer"] == "explicit"
+
+    await env.app.state.gateway_pipeline.wait_background()
+    await env.app.state.generation_runner.wait_idle()
+
+    task = await env.client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+    assert task.status_code == 200, task.text
+    payload = task.json()
+    assert payload["status"] == "completed"
+    result_id = payload["result"]["resultId"]
+
+    detail = await env.client.get(f"/api/v1/agents/research/{result_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+
+
+async def test_dispatch_copywriting_stream(env, create_user, login):
+    await create_user("dispatch_copy")
+    headers = await _headers(login, "dispatch_copy")
+
+    response = await _dispatch(
+        env,
+        headers,
+        input="写一条朋友圈新品推广",
+        intent="copywriting",
+        payload={"style": "轻松", "audience": "老客户", "platforms": ["朋友圈"]},
+    )
+    assert response.status_code == 200, response.text
+    frames = parse_sse(response.text)
+    assert frames[0][0] == "meta"
+    assert frames[-1][0] == "done"
+    done = frames[-1][1]
+
+    detail = await env.client.get(
+        f"/api/v1/agents/copywriting/{done['result_id']}", headers=headers
+    )
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["purpose"] == "写一条朋友圈新品推广"
+
+
+async def test_dispatch_query_returns_cards_scoped_to_user(env, create_user, login):
+    await create_user("dispatch_query")
+    await create_user("dispatch_query_other")
+    headers = await _headers(login, "dispatch_query")
+    other_headers = await _headers(login, "dispatch_query_other")
+
+    created = await env.client.post(
+        "/api/v1/agents/sales/cards",
+        headers=headers,
+        json={"name": "张三", "company": "某公司"},
+    )
+    assert created.status_code == 201, created.text
+
+    response = await _dispatch(env, headers, input="张三", intent="query")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["intent"] == "query"
+    assert body["layer"] == "explicit"
+    assert body["agent"] == "data"
+    assert body["result"]["cards"][0]["name"] == "张三"
+    assert body["result"]["references"] == []
+
+    other = await _dispatch(env, other_headers, input="张三", intent="query")
+    assert other.status_code == 200, other.text
+    assert other.json()["result"]["cards"] == []
+
+
+async def test_dispatch_sales_returns_structured_links(env, create_user, login):
+    await create_user("dispatch_sales")
+    headers = await _headers(login, "dispatch_sales")
+
+    response = await _dispatch(env, headers, input="帮我安排拜访客户", intent="sales")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "needs_structured_request"
+    assert body["links"]["cards"]["path"] == "/api/v1/agents/sales/cards"
+    assert body["links"]["cards"]["requiredScope"] == "sales:rw"
+
+
+async def test_dispatch_general_is_unrouted(env, create_user, login):
+    await create_user("dispatch_general")
+    headers = await _headers(login, "dispatch_general")
+
+    response = await _dispatch(env, headers, input="你好", intent="general")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "unrouted"
+    assert body["agent"] == "none"
+
+
+async def test_dispatch_video_is_unavailable(env, create_user, login):
+    await create_user("dispatch_video")
+    headers = await _headers(login, "dispatch_video")
+
+    response = await _dispatch(env, headers, input="帮我剪个视频", intent="video")
+    assert response.status_code == 501, response.text
+    body = response.json()
+    assert body["code"] == "agent_not_available"
+
+
+async def test_dispatch_rejects_incompatible_mode(env, create_user, login):
+    await create_user("dispatch_mode")
+    headers = await _headers(login, "dispatch_mode")
+
+    response = await _dispatch(
+        env,
+        headers,
+        input="调研一下",
+        intent="research",
+        responseMode="sync",
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "validation_error"
+
+
+async def test_dispatch_requires_scope(env, create_user, login):
+    await create_user("dispatch_scope")
+    headers = await _headers(login, "dispatch_scope")
+
+    created = await env.client.post(
+        "/api/v1/apikeys",
+        headers=headers,
+        json={"name": "sales-only", "scopes": ["sales:rw"]},
+    )
+    assert created.status_code == 201, created.text
+    api_key = created.json()["plaintext"]
+
+    response = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers={"X-API-Key": api_key},
+        json={"input": "调研一下", "intent": "research"},
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["details"]["required"] == ["research:rw"]
+
+
+async def test_dispatch_requires_authentication(env):
+    response = await env.client.post("/api/v1/gateway/dispatch", json={"input": "调研一下"})
+    assert response.status_code == 401, response.text
+
+    response = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers={"X-API-Key": "sk-invalid"},
+        json={"input": "调研一下"},
+    )
+    assert response.status_code == 401, response.text
+
+
+async def test_dispatch_breaker_open_returns_503(env, create_user, login):
+    await create_user("dispatch_breaker")
+    headers = await _headers(login, "dispatch_breaker")
+
+    settings = env.app.state.settings
+    breaker = env.app.state.gateway_pipeline.breaker_for("research")
+    for _ in range(settings.gateway_breaker_failure_threshold):
+        breaker.record_failure()
+    assert breaker.state is BreakerState.OPEN
+
+    response = await _dispatch(env, headers, input="调研一下", intent="research")
+    assert response.status_code == 503, response.text
+    assert int(response.headers["retry-after"]) >= 1

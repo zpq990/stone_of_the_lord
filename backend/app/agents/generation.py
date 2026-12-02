@@ -31,6 +31,38 @@ logger = logging.getLogger(__name__)
 QueueItem = tuple[str, dict[str, Any]] | None
 
 
+async def close_stream(stream: AsyncIterator[str]) -> None:
+    """Close an async iterator when it supports ``aclose`` (async generators do)."""
+    aclose = getattr(stream, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:  # pragma: no cover - best effort cleanup
+        logger.debug("failed to close stream", exc_info=True)
+
+
+async def prime_stream(stream: AsyncIterator[str]) -> AsyncIterator[str]:
+    """Consume the first frame so the producer starts, then replay it.
+
+    ``GenerationRunner.stream`` starts its producer on the first iteration. If a
+    client disconnects before that happens, the generation task and its slot
+    would be created but never run. Priming before returning the stream makes
+    the producer unconditional.
+    """
+    first = await anext(stream)
+
+    async def replay() -> AsyncIterator[str]:
+        try:
+            yield first
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await close_stream(stream)
+
+    return replay()
+
+
 @dataclass
 class GenerationSlot:
     redis: Redis

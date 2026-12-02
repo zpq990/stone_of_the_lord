@@ -8,7 +8,7 @@ from typing import Any
 
 from app.agents.copywriting.prompts import build_messages
 from app.agents.copywriting.schemas import CopywritingRequest
-from app.agents.generation import GenerationRunner, GenerationSpec
+from app.agents.generation import GenerationRunner, GenerationSpec, prime_stream
 from app.common.principal import Principal
 from app.core.config import Settings
 from app.data_layer.service import DataLayerService
@@ -36,12 +36,12 @@ class CopywritingService:
     def validate_model(self, alias: str | None) -> ModelInfo:
         return self.runner.resolve_model("copywriting", alias)
 
-    async def start(
+    async def create_stream(
         self,
         principal: Principal,
         request: CopywritingRequest,
         trace_id: str | None,
-    ) -> AsyncIterator[str]:
+    ) -> tuple[str, AsyncIterator[str]]:
         model = self.validate_model(request.model)
         self.runner.require_llm()
         slot = await self.runner.acquire_slot(principal)
@@ -152,4 +152,16 @@ class CopywritingService:
         except Exception:
             await slot.release()
             raise
-        return self.runner.stream(spec, principal, model, task, slot, trace_id)
+        return (
+            str(task["id"]),
+            self.runner.stream(spec, principal, model, task, slot, trace_id),
+        )
+
+    async def start(
+        self,
+        principal: Principal,
+        request: CopywritingRequest,
+        trace_id: str | None,
+    ) -> AsyncIterator[str]:
+        _, stream = await self.create_stream(principal, request, trace_id)
+        return await prime_stream(stream)

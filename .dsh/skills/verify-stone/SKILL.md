@@ -11,9 +11,9 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 项目当前处于 **M1 + Web UI 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.6）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG。
-- **尚未实现**：全量网关 Pipeline（三响应模式/熔断/流式聚合）、视频的 Web 页面、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.7）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline（`/api/v1/gateway/dispatch`，三响应模式/按 intent 熔断/审计）**。
+- **尚未实现**：多子流聚合、NL→销售执行、视频的 Web 页面与异步 Agent、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -352,6 +352,48 @@ curl -s -X POST http://127.0.0.1:9560/internal/retrieval/search \
   4. `done` 的 `retrieval_degraded` 只在历史检索失败时为 true；`search_degraded` 仍只表示联网搜索。
   5. 前端点击历史链接应站内跳到 A，不应新标签外链。
 
+### 2.11 网关 Pipeline（统一分发）
+
+```bash
+# 生成：默认 stream
+curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"帮我调研 2026 AI Agent 趋势"}'
+# 预期：200 text/event-stream；meta -> token... -> done；resultId 可查
+
+# 生成：async
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"帮我调研 2026 AI Agent 趋势","intent":"research","responseMode":"async"}'
+# 预期：202 {taskId,status:"running",statusUrl:"/api/v1/tasks/<id>",streamUrl:"/api/v1/stream/<id>",layer:"explicit"}
+curl -s http://127.0.0.1:9560/api/v1/tasks/$TASK_ID -H "Authorization: Bearer $TOKEN"
+# 预期：轮询至 status=completed，result.resultId 可查
+
+# 查询（先创建一张名片，如“张三”）
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"张三","intent":"query"}'
+# 预期：{agent:"data",result:{cards:[...],references:[...],degraded:false}}
+
+# 销售 / 通用 / 视频
+curl -s -X POST ... -d '{"input":"帮我安排拜访客户","intent":"sales"}'
+# 预期：status=needs_structured_request，links.{cards,visits,records}.path 指向 /api/v1/agents/sales/*
+curl -s -X POST ... -d '{"input":"你好","intent":"general"}'
+# 预期：status=unrouted
+curl -s -X POST ... -d '{"input":"剪个视频","intent":"video"}'
+# 预期：501，code=agent_not_available
+
+# 不兼容模式 / scope / 认证
+curl -s -X POST ... -d '{"input":"调研一下","intent":"research","responseMode":"sync"}'
+# 预期：400 validation_error
+# 仅含 sales:rw 的 API Key 调 research -> 403 insufficient_scope
+# 无凭证 -> 401
+```
+
+- 审计落库：`SELECT action, meta FROM audit_log WHERE action='gateway.dispatch' ORDER BY created_at DESC LIMIT 3;`，meta 含 intent/layer/mode/agent/status，不含输入原文。
+- 熔断单测：`uv run pytest backend/tests/unit/test_gateway_breaker.py backend/tests/integration/test_gateway_dispatch.py -q`。
+- 真实 HTTP 冒烟失败时，按「三轮熔断」停止盲试，报告现象、已试方法与日志。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -419,6 +461,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 调研/文案 Web：流式、模型选择、停止接收/后台完成、历史/详情
 - [ ] 网关 LLM/内部检索/任务状态流/Origin/日志脱敏（第 2.9 部分）通过
 - [ ] pgvector 扩展/索引、统一检索、历史 RAG 引用（第 2.10 部分）通过
+- [ ] 网关 Pipeline：stream/async/query/sales/general/video、scope、熔断（第 2.11 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

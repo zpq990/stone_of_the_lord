@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi.responses import StreamingResponse
 
-SSE_MEDIA_TYPE = "text/event-stream"
+SSE_MEDIA_TYPE = "text/event-stream; charset=utf-8"
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.6（pgvector + 统一检索 + 历史 RAG）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案历史 RAG 已落地；全量网关 Pipeline、LangChain/搜索缓存、视频 Web 页面后置
+> 版本：v1.7（全量网关 Pipeline：单意图分发 + 三响应模式 + 熔断/审计）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；多子流聚合、LangChain/搜索缓存、视频 Web 页面与 NL 销售执行后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -395,6 +395,19 @@ async def handle(request) -> Response:
         if mode == ASYNC:   return JSON202(await enqueue(intent, auth, body))
 ```
 
+**已实现口径（v1.7）**：
+
+- 统一入口 `POST /api/v1/gateway/dispatch`，`intent` 可显式指定（layer=`explicit`），缺省走规则 + LLM 兜底。
+- `responseMode`：`auto | sync | stream | async`；与意图不兼容返回 400。
+  - `research` / `copywriting`：默认 stream（转发子 Agent SSE），可 `async` 返回 `202 {taskId,statusUrl,streamUrl}`；不支持 sync。
+  - `query`：sync，按 scope 合并销售名片关键词检索与历史 RAG 引用。
+  - `sales`：sync，返回 `needs_structured_request` + 结构化端点链接（不猜测自然语言写操作）。
+  - `general`：sync，`status=unrouted`；`video`：501 `agent_not_available`。
+- 生成类 ASYNC 在进程内 drain 子流并继续落库；断连不取消 producer；进程重启不恢复任务（后续由队列/NATS 解决）。
+- 每个 intent 一个内存熔断器，仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`。
+- 每次分发写 `audit_log gateway.dispatch`（intent/layer/mode/agent/status，不含输入原文）；service token 不允许调用。
+- 多子流聚合、NL→销售执行、视频异步任务仍后置。
+
 ### 5.3 鉴权前置（阶段 1）
 
 ```python
@@ -444,6 +457,8 @@ async def authenticate(request):
 - 阈值：下游连续失败 ≥N 次（如 5）或错误率 ≥50%（时间窗内）→ 打开熔断，快速失败。
 - 降级响应：返回 503 + 缓存兜底（若有）或友好错误，避免雪崩。
 - HALF_OPEN：允许少量探测请求，成功则关闭，失败则重新 OPEN。
+
+**已实现（v1.7）**：按 intent 的内存熔断器（单 worker），配置项 `STONE_GATEWAY_BREAKER_ENABLED`、`STONE_GATEWAY_BREAKER_FAILURE_THRESHOLD`（默认 5）、`STONE_GATEWAY_BREAKER_COOLDOWN_SECONDS`（默认 30）、`STONE_GATEWAY_BREAKER_HALF_OPEN_PROBES`（默认 1）。流式/异步错误通过 SSE `event: error` 的 `code` 计入；400、403、429、LLM 未配置的 503 不计入。多副本一致性留待 M2 的共享状态方案。
 
 ### 5.5 两级意图路由（阶段 3）
 
@@ -1220,6 +1235,31 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 ### 13.2 业务域（网关，前缀 `/api/v1`）
 
+**统一网关（分发）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/gateway/route` | 仅意图判定（规则 + LLM 兜底） |
+| POST | `/gateway/dispatch` | 单意图执行入口（sync / stream / async） |
+
+```json
+{
+  "input": "帮我调研 2026 AI Agent 趋势",
+  "intent": null,
+  "responseMode": "auto",
+  "payload": {"topic": "...", "model": "llm/deepseek-v4-pro", "useSearch": true}
+}
+```
+
+- `intent` 缺省时自动路由；显式指定时 `layer=explicit`。`responseMode` 与意图不兼容返回 400。
+- `research` / `copywriting` + `stream` → 子 Agent SSE（meta/token/ping/done/error）；`async` → `202 {taskId, status:"running", statusUrl:"/api/v1/tasks/{id}", streamUrl:"/api/v1/stream/{id}", intent, layer, agent, mode}`；不支持 sync。
+- `query` + sync → `{intent, layer, mode:"sync", agent:"data", result:{cards, references, degraded}}`；按 scope（`sales:rw` / `research:rw` / `copywriting:rw`）过滤可查数据。
+- `sales` + sync → `{status:"needs_structured_request", links:{cards, visits, records}}`，每项含 `method/path/requiredScope`；不执行自然语言写操作。
+- `general` → `{status:"unrouted"}`；`video` → 501 `agent_not_available`。
+- scope 不足 403；熔断 503 + `Retry-After`；每次分发审计 `gateway.dispatch`（不记录输入原文）。
+
+> `payload` 映射：research 取 `topic`（缺省 input）、`model`、`useSearch`；copywriting 取 `purpose`（缺省 input 前 64 字）、`style`、`audience`、`platforms`、`model`、`useSearch`。
+
 **销售**
 
 | 方法 | 路径 | 说明 |
@@ -1827,9 +1867,24 @@ stone-agent/
 
 > **M0/M1/Web UI 验收记录（2026-12-02）**：pytest 108 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → 调研/文案流式生成/详情/历史 → 模型选择 → 停止接收/后台完成 → API Key → 登出）通过；前端 Vitest 42 passed；网关 LLM 兜底、关键词检索、任务状态 SSE、Origin 校验与日志脱敏已覆盖；真实 fastembed（bge-small-zh 512）+ pgvector 索引/检索与调研历史 RAG 引用通过。未完成：全量网关 Pipeline（三响应模式/熔断/流式聚合）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额、视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
+> **v1.7 网关 Pipeline 验收记录（2026-12-02）**：pytest 123 passed；ruff / mypy / import-linter / alembic / OpenAPI 全绿；前端 lint/typecheck/Vitest 42/build 全绿；真实 HTTP 冒烟（mock LLM、fakeredis TCP 替代本机缺失的 Redis）覆盖 dispatch 的 research stream/async、query、sales、general、video、400 模式冲突、403 scope、401 认证与 `audit_log gateway.dispatch`。本机无真实 Redis，服务端冒烟使用 `fakeredis.TcpFakeServer` 临时替代，未改变产品代码。未做：多子流聚合、NL→销售执行、视频异步 Agent、真实 OpenCode dispatch 冒烟（可选）。
+
 ---
 
 ## 22. 变更记录
+
+### v1.7（2026-12-02，全量网关 Pipeline）
+
+- **统一入口**：`POST /api/v1/gateway/dispatch`（`app/orchestration`），`intent` 可显式指定（layer=`explicit`）或缺省自动路由；`responseMode=auto|sync|stream|async`。
+- **三模式**：research/copywriting 默认 stream、可 async（202 + taskId/statusUrl/streamUrl）；query/sales/general 仅 sync；video 501 `agent_not_available`。
+- **query**：按 `sales:rw` / `research:rw` / `copywriting:rw` 做 any-of scope 与实体过滤，合并名片关键词结果与历史 RAG 引用，返回 `cards/references/degraded`。
+- **sales**：返回 `needs_structured_request` + 结构化端点链接，不做自然语言写操作。
+- **异步生命周期**：`create_stream()` + 首帧预启动 producer；后台 drain 消费子流并继续落库；停机顺序 pipeline.shutdown → runner.wait_idle → event bus/redis/engine。
+- **熔断**：每 intent 内存断路器（CLOSED/OPEN/HALF_OPEN），仅计 `upstream_error`/`upstream_timeout`；OPEN 返回 503 + `Retry-After`；配置 `STONE_GATEWAY_BREAKER_*`。
+- **安全/审计**：service token 拒绝分发；scope 手动校验；复用认证限流；每次分发写 `audit_log gateway.dispatch`（不含输入原文）；SSE media type 补 `charset=utf-8`。
+- **架构约束**：新增 import-linter contract，禁止 `app.gateway` import `app.agents`/`app.orchestration`；Pipeline 位于 composition 层，URL 仍在 gateway 命名空间。
+- **契约/测试**：OpenAPI 与前端类型重生成；后端 123 tests（新增熔断单测 + 11 个 dispatch 集成测试）；前端 42 tests。
+- **未做**：多子流聚合、NL→销售执行、视频异步 Agent、NATS/队列恢复、多副本共享熔断状态。
 
 ### v1.6（2026-12-02，pgvector + 统一检索 + 历史 RAG）
 
@@ -1890,4 +1945,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.6）；M0/M1/Web UI 与 pgvector 统一检索/历史 RAG 已实现并验收，全量网关 Pipeline 后置，下一步接入视频子 Agent 的 Web 页面。*
+*本文档为整合版架构与详细设计稿（v1.7）；M0/M1/Web UI、pgvector 统一检索/历史 RAG 与全量网关 Pipeline 已实现并验收，下一步接入视频子 Agent 的 Web 页面与多子流/队列能力。*

@@ -77,6 +77,7 @@ export function intentDescription(intent: string): string {
 export function layerLabel(layer: string): string {
   if (layer === "rule") return "规则命中";
   if (layer === "llm") return "LLM 兜底";
+  if (layer === "explicit") return "手动指定";
   return "兜底";
 }
 

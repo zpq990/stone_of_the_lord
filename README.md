@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**、内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**。全量网关 Pipeline、LangChain Tool/搜索缓存、视频页面、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、视频页面、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.6）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.7）。
 
 ## 目录
 
@@ -165,6 +165,31 @@ curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $
 - **没有 SearXNG** 时保持 `STONE_SEARCH_PROVIDER=searxng` 会自动降级；也可显式设为 `none`（`mock` 仅测试），降级状态在 `done.search_degraded` 标注。
 - `purpose` 最长 64 字符（与数据库一致）。
 - 每用户并发生成上限默认 2，超出返回 429。
+
+## 网关 Pipeline（统一分发）
+
+```bash
+# 自动识别意图 -> research -> 默认 stream（转发 SSE）
+curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"帮我调研 2026 AI Agent 趋势","payload":{"useSearch":false}}'
+
+# 显式意图 + 异步：立即返回 202，用 taskId 轮询/订阅状态
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"帮我调研 2026 AI Agent 趋势","intent":"research","responseMode":"async"}'
+# -> {taskId,status:"running",statusUrl:"/api/v1/tasks/<id>",streamUrl:"/api/v1/stream/<id>",...}
+
+# 数据查询：按 scope 返回销售名片 + 历史 RAG 引用
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"张三","intent":"query"}'
+```
+
+- `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`。
+- `sales` 返回 `needs_structured_request` 与结构化端点链接，不基于自然语言直接写入；`video` 返回 501。
+- 每个 intent 独立内存熔断器，只统计上游错误；OPEN 时 503 + `Retry-After`。每次分发写 `audit_log gateway.dispatch`。
+- 配置：`STONE_GATEWAY_BREAKER_ENABLED/FAILURE_THRESHOLD/COOLDOWN_SECONDS/HALF_OPEN_PROBES`。
 
 ## 测试与质量门
 

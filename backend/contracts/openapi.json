@@ -798,6 +798,48 @@
         "title": "CustomerCardUpdate",
         "type": "object"
       },
+      "DispatchRequest": {
+        "properties": {
+          "input": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Input",
+            "type": "string"
+          },
+          "intent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intent"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "responseMode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "sync",
+              "stream",
+              "async"
+            ],
+            "title": "Responsemode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "title": "DispatchRequest",
+        "type": "object"
+      },
       "FileMeta": {
         "properties": {
           "checksum": {
@@ -3479,6 +3521,50 @@
         "summary": "Get File Meta",
         "tags": [
           "files"
+        ]
+      }
+    },
+    "/api/v1/gateway/dispatch": {
+      "post": {
+        "operationId": "dispatch_api_v1_gateway_dispatch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Dispatch",
+        "tags": [
+          "gateway"
         ]
       }
     },

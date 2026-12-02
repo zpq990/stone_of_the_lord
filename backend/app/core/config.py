@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     gateway_llm_max_tokens: int = Field(default=1024, ge=1)
     gateway_llm_model: str | None = None
 
+    # Gateway pipeline circuit breaker (per intent, in-memory)
+    gateway_breaker_enabled: bool = True
+    gateway_breaker_failure_threshold: int = Field(default=5, ge=1)
+    gateway_breaker_cooldown_seconds: float = Field(default=30.0, gt=0)
+    gateway_breaker_half_open_probes: int = Field(default=1, ge=1)
+
     default_tenant_id: UUID = UUID(int=0)
     trace_header: str = "X-Trace-Id"
 
