@@ -1,6 +1,6 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）。Web UI、pgvector、LangGraph、NATS 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI V1**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）；Web UI V1 覆盖**全局 Agent 工作台 + 销售 Agent**（名片 / 拜访计划 / 拜访记录）与账号 / API Key 管理。调研、文案、视频页面、pgvector、LangGraph、NATS 在后续阶段。
 
 设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.2）。
 
@@ -9,6 +9,7 @@
 ```
 backend/          FastAPI 后端（app/、migrations/、scripts/、tests/）
 apps/cli/         Typer CLI（stone）
+apps/web/         Next.js Web UI（V1：全局 Agent + 销售 Agent）
 config/           网关规则等非敏感配置
 infra/            docker-compose 与本地回退说明
 docs/             设计文档
@@ -103,6 +104,26 @@ stone copywriting list
 stone models list
 ```
 
+## Web UI（Next.js，端口 3000）
+
+V1 覆盖全局 Agent 与销售 Agent；调研/文案/视频页面后续开放。
+
+```bash
+cd apps/web
+npm ci
+cp .env.example .env.local
+npm run dev          # http://127.0.0.1:3000
+```
+
+> 必须用 `127.0.0.1` 打开（不要用 `localhost`），否则 CORS 与刷新 Cookie 不生效。后端需先启动在 9560。
+
+前端质量门：
+
+```bash
+cd apps/web
+npm run lint && npm run typecheck && npm test && npm run build
+```
+
 ## M1 生成接口（SSE）
 
 ```bash
@@ -129,6 +150,10 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy backend/app apps/cli/stone_cli
 PYTHONPATH="backend;apps/cli" uv run lint-imports   # Windows
 # Linux/macOS: PYTHONPATH=backend:apps/cli
+
+# 前端
+cd apps/web
+npm run lint && npm run typecheck && npm test && npm run build
 ```
 
 > 若 `uv run stone` 或 `import app` 提示找不到模块（editable 安装异常），执行：

@@ -9,19 +9,19 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 已实现、Web UI 后置**：
+项目当前处于 **M1 + Web UI V1 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.2）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置。
-- **尚未实现**：Next.js Web UI、pgvector/统一检索、网关 LLM 兜底、`GET /stream/{task_id}`（后续阶段）。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.3）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 Agent + 销售 Agent + 账号/API Key）。
+- **尚未实现**：调研/文案/视频的 Web 页面、pgvector/统一检索、网关 LLM 兜底、`GET /stream/{task_id}`（后续阶段）。
 
 因此验证分三档：
 
 | 档位 | 内容 | 状态 |
 |---|---|---|
 | 第 1 部分 | `spike/` 早期脚本（SSE / API Key 生命周期） | 可选回归 |
-| 第 2 部分 | **M0 + M1 后端 + CLI 验证清单** | ✅ 每次改代码后必跑 |
-| 第 3 部分 | 目标 Web（Next.js）验证清单 | ⏳ Web UI 实现后启用 |
+| 第 2 部分 | **M0 + M1 后端 + CLI 验证清单** | ✅ 每次改后端/CLI 后必跑 |
+| 第 3 部分 | **Web UI（Next.js）验证清单** | ✅ 每次改前端后必跑 |
 
 ## 前置准备
 
@@ -272,6 +272,10 @@ uv run mypy backend/app apps/cli/stone_cli
 PYTHONPATH="backend;apps/cli" uv run lint-imports     # Linux/macOS 用冒号
 cd backend && uv run alembic check
 cd backend && uv run python -m scripts.export_openapi && git diff --exit-code backend/contracts/openapi.json
+
+# 前端（改了 apps/web 或后端契约时）
+cd apps/web && npm run lint && npm run typecheck && npm test && npm run build
+cd apps/web && npm run gen:api && git diff --exit-code lib/api/types.ts
 ```
 
 ### 2.8 失败处理
@@ -280,13 +284,62 @@ cd backend && uv run python -m scripts.export_openapi && git diff --exit-code ba
 
 ---
 
-## 3. 提交前检查清单（每次 commit 前过一遍）
+## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
 
-- [ ] 前置：M1 档位；`.env` 指向独立库，密钥文件未入库
+### 3.1 前置
+
+- 后端已按第 2 部分启动在 `127.0.0.1:9560`，且已执行 `seed_admin`。
+- 前端：
+
+```bash
+cd apps/web
+npm ci
+cp .env.example .env.local
+npm run dev   # http://127.0.0.1:3000
+```
+
+> 必须用 `127.0.0.1` 打开，不要用 `localhost`（否则 CORS 与 SameSite 刷新 Cookie 失效）。
+
+### 3.2 质量门
+
+```bash
+cd apps/web
+npm run lint && npm run typecheck && npm test && npm run build
+npm run gen:api && git diff --exit-code lib/api/types.ts
+```
+
+预期：lint/typecheck 无错误；Vitest 全通过；build 成功；OpenAPI 生成类型无 diff。
+
+### 3.3 人工链路（逐项对照）
+
+| 步骤 | 操作 | 预期 |
+|---|---|---|
+| 1 | 打开 `/login`，先输错密码，再用正确账号登录 | 错误提示；正确后进入 `/` 全局 Agent |
+| 2 | 刷新页面 | 仍在 `/`，无需重新登录（refresh Cookie 恢复会话） |
+| 3 | 全局 Agent 输入“帮我安排下周拜访客户” | 识别为销售 Agent，显示快捷入口 |
+| 4 | 输入“写一条朋友圈文案” | 提示文案 Agent 尚未接入 Web |
+| 5 | 新建名片 → 列表 → 详情 → 编辑 | 名片出现；编辑后 version 增加 |
+| 6 | 两个标签页同时编辑同一名片并用旧 version 保存 | 409 `version_conflict` 提示刷新后重试 |
+| 7 | 从名片详情新建拜访计划 → 拜访列表筛选 → 标记已拜访/取消 | 计划出现；筛选正确；状态更新 |
+| 8 | 从名片详情记录拜访 → 记录列表 | 记录出现；页面不提供编辑/删除 |
+| 9 | 设置页创建 API Key | 明文只显示一次；列表只显示 prefix |
+| 10 | 作废/轮换 API Key；修改密码 | 状态/明文更新；改密后强制登出 |
+| 11 | 退出登录，再访问 `/` | 回到 `/login`，受保护页面重定向 |
+| 12 | 停后端后刷新页面 | 错误态展示 message 与 trace；重启后重试恢复 |
+| 13 | 窄屏（<1024px）打开 | 侧边栏收起，可通过菜单打开导航 |
+
+> 调研/文案/视频的 Web 页面尚未实现，不在本清单；CLI 仍按第 2 部分验证。
+
+---
+
+## 4. 提交前检查清单（每次 commit 前过一遍）
+
+- [ ] 前置：`.env` 指向独立库，密钥文件未入库
 - [ ] 服务启动：`/health`、`/ready` 三项正常
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
 - [ ] 用户隔离、幂等、并发 429、断连继续
-- [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI）全绿
+- [ ] Web UI V1 人工链路（第 3 部分）通过
+- [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿
 - [ ] 任一步失败：先修复重跑，通过后再 `git add` + `git commit`

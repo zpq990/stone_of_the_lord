@@ -1,0 +1,37 @@
+import type { components } from "./types";
+
+type Schemas = components["schemas"];
+
+export type UserInfo = Schemas["UserInfo"];
+export type LoginResponse = Schemas["LoginResponse"];
+export type ChangePasswordRequest = Schemas["ChangePasswordRequest"];
+
+export type CustomerCard = Schemas["CustomerCardOut"];
+export type CustomerCardCreate = Schemas["CustomerCardCreate"];
+export type CustomerCardUpdate = Schemas["CustomerCardUpdate"];
+export type CustomerCardPage = Schemas["CustomerCardPage"];
+
+export type VisitPlan = Schemas["VisitPlanOut"];
+export type VisitPlanCreate = Schemas["VisitPlanCreate"];
+export type VisitPlanUpdate = Schemas["VisitPlanUpdate"];
+export type VisitPlanPage = Schemas["VisitPlanPage"];
+
+export type VisitRecord = Schemas["VisitRecordOut"];
+export type VisitRecordCreate = Schemas["VisitRecordCreate"];
+export type VisitRecordPage = Schemas["VisitRecordPage"];
+
+export type ApiKey = Schemas["ApiKeyView"];
+export type ApiKeyCreated = Schemas["ApiKeyCreatedView"];
+export type ApiKeyList = Schemas["ApiKeyListResponse"];
+
+export type RouteRequest = Schemas["RouteRequest"];
+export type RouteResponse = Schemas["RouteResponse"];
+
+export type VisitStatus = "planned" | "visited" | "cancelled";
+export type Intent =
+  | "sales"
+  | "research"
+  | "copywriting"
+  | "video"
+  | "query"
+  | "general";

@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.2（实现进度同步）
-> 状态：M0 已完成；M1 已完成（调研/文案 SSE、OpenCode Go、SearXNG 适配与 compose；真实 SearXNG 待有 Docker 的环境冒烟）；pgvector/统一检索后置，下一步 Next.js Web UI
+> 版本：v1.3（Web UI V1 落地）
+> 状态：M0、M1 已完成；Web UI V1（全局 Agent + 销售 Agent）已完成并通过浏览器端到端冒烟；调研/文案/视频页面、pgvector/统一检索后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -1781,9 +1781,10 @@ stone-agent/
 **第一期（本期交付）**
 1. **M0（MVP）✅ 已完成（2026-12-02）**：登录 Agent（Web 账号 + CLI Key + 改密）+ 网关（规则级路由）+ 数据底层（同步写 + 读取接口）+ 销售 Agent（CRUD）；基础设施精简（进程内事件总线 + PG/Redis/MinIO）。
 2. **M1 ✅ 已完成（2026-12-02）**：接入调研/文案 Agent（SearXNG 适配 + SSE 流式）、OpenCode Go 真实调用、模型注册表；pgvector 向量索引与统一检索后置。
+2.5 **Web UI V1 ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 设置（账号 / 改密 / API Key）；调研、文案、视频页面后续。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：**Web UI（Next.js）**。M1 遗留项见 §21 尾部验收记录。
+> 当前下一步：**调研/文案/视频子 Agent 的 Web 页面**，或按优先级补 M1 遗留项。M1 遗留项见 §21 尾部验收记录。
 
 **第二期（视频剪辑 Agent）**
 4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
@@ -1811,12 +1812,21 @@ stone-agent/
 - [x] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
 - [x] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
 - [x] 目录结构：细化到包/模块/文件
+- [x] Web UI V1：登录/会话恢复、全局 Agent 路由控制台、销售名片/拜访计划/拜访记录、账号与 API Key 管理、前端 lint/typecheck/test/build 与 CI
 
-> **M0/M1 验收记录（2026-12-02）**：pytest 80 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）。未完成：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、pgvector、Web UI、真实 SearXNG 冒烟（本机无 Docker/WSL）。
+> **M0/M1/Web UI V1 验收记录（2026-12-02）**：pytest 80 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI V1 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → API Key → 登出）通过。未完成：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、pgvector、调研/文案/视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
 ---
 
 ## 22. 变更记录
+
+### v1.3（2026-12-02，Web UI V1 落地）
+
+- **新增 `apps/web`**：Next.js 16 App Router + React 19 + Tailwind 4 + shadcn/ui + TanStack Query + `openapi-typescript`。
+- **V1 范围**：全局 Agent 工作台（规则路由控制台、最近销售数据、Agent 状态）、销售 Agent（名片 / 拜访计划 / 拜访记录）、设置（账号 / 改密 / API Key）。调研、文案、视频页面后续。
+- **认证**：access token 仅存内存；HttpOnly refresh Cookie 恢复会话；仅 `invalid_token` 触发单飞刷新；前端固定 `127.0.0.1:3000`。
+- **工程化**：Vitest + MSW（19 tests）、ESLint、`tsc --noEmit`、`next build`、CI web job、OpenAPI 类型漂移检查。
+- **后续**：调研/文案/视频 Web 页面、网关 LLM 兜底、`GET /stream/{task_id}`、pgvector。
 
 ### v1.2（2026-12-02，实现进度同步）
 
@@ -1840,4 +1850,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.2）；M0/M1 已实现并验收，pgvector 后置，下一步进入 Web UI（Next.js）实现。*
+*本文档为整合版架构与详细设计稿（v1.3）；M0/M1 与 Web UI V1 已实现并验收，pgvector 后置，下一步接入调研/文案/视频子 Agent 的 Web 页面。*

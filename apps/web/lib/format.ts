@@ -1,0 +1,114 @@
+import type { Intent } from "@/lib/api/aliases";
+
+const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+const dateFormatter = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function formatDateTime(value?: string | null): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return dateTimeFormatter.format(date);
+}
+
+export function formatDate(value?: string | null): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return dateFormatter.format(date);
+}
+
+/** Convert a `datetime-local`/`date` input value to an ISO 8601 UTC string. */
+export function toIsoFromInput(value?: string | null): string | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return undefined;
+  return date.toISOString();
+}
+
+/** Convert an ISO timestamp to the value expected by `datetime-local`. */
+export function toLocalInputValue(value?: string | null): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`;
+}
+
+export const INTENT_LABELS: Record<Intent, string> = {
+  sales: "销售 Agent",
+  research: "调研 Agent",
+  copywriting: "文案 Agent",
+  video: "视频 Agent",
+  query: "数据查询",
+  general: "通用",
+};
+
+export const INTENT_DESCRIPTIONS: Record<Intent, string> = {
+  sales: "客户名片、拜访计划与拜访记录",
+  research: "行业调研报告（Web 后续开放）",
+  copywriting: "营销文案生成（Web 后续开放）",
+  video: "口播视频剪辑（后续开放）",
+  query: "查询销售数据",
+  general: "未命中明确意图",
+};
+
+export function intentLabel(intent: string): string {
+  return INTENT_LABELS[intent as Intent] ?? intent;
+}
+
+export function intentDescription(intent: string): string {
+  return INTENT_DESCRIPTIONS[intent as Intent] ?? "未识别的意图";
+}
+
+export function layerLabel(layer: string): string {
+  return layer === "rule" ? "规则命中" : "兜底";
+}
+
+export function confidenceLabel(confidence: number): string {
+  return `${Math.round(confidence * 100)}%`;
+}
+
+export const VISIT_STATUS_LABELS: Record<string, string> = {
+  planned: "计划中",
+  visited: "已拜访",
+  cancelled: "已取消",
+};
+
+export function visitStatusLabel(status: string): string {
+  return VISIT_STATUS_LABELS[status] ?? status;
+}
+
+export const API_KEY_STATUS_LABELS: Record<string, string> = {
+  active: "有效",
+  revoked: "已作废",
+  expired: "已过期",
+};
+
+export function apiKeyStatusLabel(status: string): string {
+  return API_KEY_STATUS_LABELS[status] ?? status;
+}
+
+export function roleLabel(role: string): string {
+  if (role === "admin") return "管理员";
+  if (role === "user") return "普通用户";
+  return role;
+}
+
+export function truncate(text: string, max = 80): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
+}
