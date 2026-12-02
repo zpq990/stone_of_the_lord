@@ -33,3 +33,6 @@ node_modules/
 .next/
 coverage/
 *.tsbuildinfo
+
+# Local notes / ideas (not part of the project)
+stone_guide/

@@ -1,0 +1,132 @@
+Stone Agent × Chrome 浏览器插件：互动可行性分析
+====================================================
+
+记录时间：2026-12-02
+状态：分析阶段（先分析，未实现）
+
+
+一、结论先行
+--------------------------------------------------
+
+后端已经为浏览器插件准备好了大半地基，最值钱的是三点现成能力：
+
+1. API Key 鉴权 + Scope 已现成
+   - backend/app/auth/deps.py 的 extract_token 同时接受 X-API-Key 和 Authorization: Bearer
+   - backend/app/auth/apikeys.py 生成 sk- 前缀 key
+   - 普通用户可给自己签发 sales:rw / research:rw / copywriting:rw 三种 scope 的 key
+     （见 backend/app/common/scopes.py）
+   - 对插件是决定性的：不用碰 cookie、不用碰 origin 校验
+
+2. 核心 Agent 全是干净的 REST + SSE
+   - 调研/文案：POST 返回 SSE 流 + GET 查历史/详情
+   - 销售：标准 CRUD
+   - 任务：有状态流
+
+3. Web UI 的「后台继续生成 + 轮询出结果」模式
+   - 与插件「弹窗点完就关、后台跑完弹通知」是同一个心智，可直接复用
+
+结论：插件不是从零开始，而是给现有 API 套一个浏览器外壳。
+
+
+二、关键技术约束（决定「方便」还是「麻烦」）
+--------------------------------------------------
+
+| 约束            | 现状                                                     | 对插件的含义 |
+|-----------------|----------------------------------------------------------|--------------|
+| 鉴权            | API Key 已支持，scope 可授 sales/research/copywriting      | 首选方案，零后端改动 |
+| Cookie 登录     | refresh cookie 是 samesite=strict + _validate_origin 白名单校验（backend/app/auth/routes.py） | 插件里走 cookie 登录别扭，不建议，用 API Key 绕过 |
+| CORS            | cors_origins 默认只放行 http://127.0.0.1:3000（backend/app/core/config.py） | content script 的 fetch 受页面 CORS 限制会被拦；background SW / popup 配 host_permissions 可绕过 CORS |
+| SSE 长连接      | 调研/文案 POST /api/v1/agents/research 逐 token 流式，最长 600s | MV3 service worker 有生命周期问题，长流放 background SW 并由活跃 fetch 保活，或用任务流轮询 |
+| API Key TTL     | 默认 7 天过期（api_key_ttl_days=7）                        | 插件要提示 key 过期重新粘贴，或 admin 调长 TTL |
+| scope 边界      | 用户 API Key 不能授 account:rw                            | 插件的 key 无法自助创建/轮换，需在 Web UI 的设置→API Key 建好再粘贴进插件 |
+
+
+三、功能分层（按方便程度 / ROI 排序）
+--------------------------------------------------
+
+【第一梯队】几乎零后端改动，纯客户端封装
+接口已齐，插件只是「换个皮」调用：
+
+| 功能               | 用到的现有端点                                   | scope            | 说明 |
+|--------------------|--------------------------------------------------|------------------|------|
+| 调研 Agent 快捷生成 | POST /api/v1/agents/research（SSE）+ GET 列表/详情  | research:rw      | 弹窗输入主题→流式出报告 |
+| 文案 Agent 快捷生成 | POST /api/v1/agents/copywriting（SSE）+ 列表/详情   | copywriting:rw   | 弹窗选风格/平台/受众生成 |
+| 销售线索快捷录入   | POST /api/v1/agents/sales/cards / visits / records | sales:rw         | 弹窗表单，一键存客户卡 |
+| 模型列表下拉       | GET /api/v1/models（backend/app/llm/routes.py）     | 任意已登录        | 弹窗里选模型 |
+| 意图路由探测       | POST /api/v1/gateway/route（backend/app/gateway/routes.py） | 任意已登录 | 一个输入框自动分流 |
+| 生成完成通知       | GET /api/v1/tasks/{id} + GET /api/v1/stream/{id}（backend/app/agents/tasks/routes.py） | 已登录 | 后台跑完→chrome.notifications 弹通知 + badge |
+
+=> MVP 只需要写插件前端，后端一行不改。
+
+【第二梯队】少量配套（给请求 schema 加字段，或加轻量端点）
+插件相对 Web/CLI 真正的增量价值——浏览器才能拿到「当前页面上下文」：
+
+| 功能                           | 需要的改动                                                                 | 价值 |
+|--------------------------------|----------------------------------------------------------------------------|------|
+| 当前页面→一键调研/总结          | ResearchRequest 增加可选 context/url 字段，或复用文案 Agent 的「摘要」提示词 | 高：插件能拿 tab 标题/URL/正文/选中文字 |
+| 右键划词→润色/改写/扩写/翻译    | 新增轻量 transform 端点（或文案 Agent 加 mode）                              | 高：经典插件形态（类 Grammarly） |
+| 浏览网页时一键存客户线索        | 客户卡创建前用 LLM 从页面提取姓名/公司/标签，可复用 gateway/route 或加 extract 端点 | 中 |
+| 插件内 Key 管理 / 登录态展示    | 「粘贴 API Key + 校验 + 显示 me」流程（GET /api/v1/auth/me 校验）             | 中：体验配套 |
+
+【第三梯队】依赖未完成阶段，先别做
+
+| 功能                     | 阻塞原因 |
+|--------------------------|----------|
+| 视频页面分析插件          | README 明确「视频页面后续开放」，后端还没有 |
+| 知识库语义检索问答        | pgvector / LangChain 工具 / 搜索缓存还在后续阶段 |
+| 全量网关 Pipeline 可视化 | 全量网关 Pipeline 未落地 |
+
+
+四、推荐插件架构（MV3）
+--------------------------------------------------
+
+content script ──sendMessage──▶ background SW ──fetch(X-API-Key)──▶ FastAPI 9560
+（划词/页面捕获）                （持有 fetch/SSE）
+       │                              │
+       │ chrome.contextMenus          │ chrome.notifications
+       │（右键菜单）                    │ chrome.storage.local（存 key）
+       ▼                              ▼
+   popup UI  ──双向──▶ 通知 + badge
+
+关键设计决策：
+
+1. 鉴权：API Key 存 chrome.storage.local，请求统一带 X-API-Key。
+   首次在 Web UI 生成 key → 粘贴进插件设置 → GET /api/v1/auth/me 校验生效。
+
+2. 网络全走 background SW：
+   manifest.json 里 host_permissions: ["http://127.0.0.1:9560/*"]，不受 CORS 限制；
+   content script 只负责抓上下文，用 chrome.runtime.sendMessage 交给 SW 发请求，绕开页面 CORS。
+
+3. SSE 放 SW 而不是 popup：
+   popup 失焦即关闭会断流；SW 里用 fetch + ReadableStream 读 SSE
+   （apps/web/lib/api/sse.ts 解析逻辑可直接移植），
+   配合已有的任务状态流/轮询兜底，即使流断也能 GET /api/v1/tasks/{id} 捞出结果。
+
+4. 完成态：done 事件带 result_id → chrome.notifications 通知 +
+   点击跳 Web UI 详情页 /research/{id} 或 /copywriting/{id}（页面已存在）。
+
+
+五、建议的 P0（MVP）范围
+--------------------------------------------------
+
+最小可跑、后端零改动的第一版：
+
+1. Popup：输入框 + 模型下拉（GET /models）+「调研/文案」两个 tab +
+   历史列表（GET .../research、GET .../copywriting）。
+
+2. 后台生成：POST 后 SW 持流，popup 可关，跑完 chrome.notifications 通知，
+   点击打开 Web UI 详情页。
+
+3. 右键划词：chrome.contextMenus + 选中文字 → 作为文案输入送出
+   （先不做页面全文捕获，只做「选中文字」这种零 schema 改动）。
+
+这一版完全跑在第一梯队上，验证「插件形态」是否是正确的方向，
+再决定是否投入第二梯队（页面上下文捕获 = 真正的插件护城河）。
+
+
+六、下一步（待确认方向）
+--------------------------------------------------
+
+- A：把分析落成 docs/浏览器插件-架构与设计.md，对齐现有设计文档规格风格，作为插件开发 spec
+- B：直接出 P0 Chrome 插件骨架原型（manifest + popup + background SW + SSE 移植），跑通调研/文案 + API Key 最小闭环
+- C：聚焦某个具体场景（划词润色 / 销售线索一键入库）的交互和所需后端改动
