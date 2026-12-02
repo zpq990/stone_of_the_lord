@@ -1185,6 +1185,121 @@
         "title": "ResearchRequest",
         "type": "object"
       },
+      "RetrievalHitOut": {
+        "properties": {
+          "entityId": {
+            "format": "uuid",
+            "title": "Entityid",
+            "type": "string"
+          },
+          "entityType": {
+            "title": "Entitytype",
+            "type": "string"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "snippet": {
+            "title": "Snippet",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entityType",
+          "entityId",
+          "title",
+          "snippet",
+          "url",
+          "score",
+          "source"
+        ],
+        "title": "RetrievalHitOut",
+        "type": "object"
+      },
+      "RetrievalSearchRequest": {
+        "properties": {
+          "entities": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "research_report",
+                    "copywriting"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entities"
+          },
+          "mode": {
+            "default": "hybrid",
+            "enum": [
+              "vector",
+              "hybrid",
+              "keyword"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "topK": {
+            "default": 3,
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Topk",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "RetrievalSearchRequest",
+        "type": "object"
+      },
+      "RetrievalSearchResponse": {
+        "properties": {
+          "degraded": {
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/RetrievalHitOut"
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results",
+          "degraded"
+        ],
+        "title": "RetrievalSearchResponse",
+        "type": "object"
+      },
       "RouteRequest": {
         "properties": {
           "input": {
@@ -3988,6 +4103,69 @@
           }
         },
         "summary": "Update Entity",
+        "tags": [
+          "internal"
+        ]
+      }
+    },
+    "/internal/retrieval/search": {
+      "post": {
+        "operationId": "search_retrieval_internal_retrieval_search_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Tenant-Id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrievalSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrievalSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Retrieval",
         "tags": [
           "internal"
         ]

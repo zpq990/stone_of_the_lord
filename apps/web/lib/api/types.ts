@@ -517,6 +517,23 @@ export interface paths {
         patch: operations["update_entity_internal_data__entity___entity_id__patch"];
         trace?: never;
     };
+    "/internal/retrieval/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search Retrieval */
+        post: operations["search_retrieval_internal_retrieval_search_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ready": {
         parameters: {
             query?: never;
@@ -909,6 +926,51 @@ export interface components {
              * @default true
              */
             useSearch: boolean;
+        };
+        /** RetrievalHitOut */
+        RetrievalHitOut: {
+            /**
+             * Entityid
+             * Format: uuid
+             */
+            entityId: string;
+            /** Entitytype */
+            entityType: string;
+            /** Score */
+            score: number;
+            /** Snippet */
+            snippet: string;
+            /** Source */
+            source: string;
+            /** Title */
+            title: string;
+            /** Url */
+            url: string;
+        };
+        /** RetrievalSearchRequest */
+        RetrievalSearchRequest: {
+            /** Entities */
+            entities?: ("research_report" | "copywriting")[] | null;
+            /**
+             * Mode
+             * @default hybrid
+             * @enum {string}
+             */
+            mode: "vector" | "hybrid" | "keyword";
+            /** Query */
+            query: string;
+            /**
+             * Topk
+             * @default 3
+             */
+            topK: number;
+        };
+        /** RetrievalSearchResponse */
+        RetrievalSearchResponse: {
+            /** Degraded */
+            degraded: boolean;
+            /** Results */
+            results: components["schemas"]["RetrievalHitOut"][];
         };
         /** RouteRequest */
         RouteRequest: {
@@ -2397,6 +2459,42 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    search_retrieval_internal_retrieval_search_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-User-Id": string;
+                "X-Tenant-Id": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetrievalSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetrievalSearchResponse"];
                 };
             };
             /** @description Validation Error */

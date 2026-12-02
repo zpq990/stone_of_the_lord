@@ -32,6 +32,7 @@ class PreparedGeneration:
     citations: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
     degraded: bool = False
+    retrieval_degraded: bool = False
 
 
 class LLMClient(Protocol):

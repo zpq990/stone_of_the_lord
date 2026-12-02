@@ -177,6 +177,7 @@ class GenerationRunner:
                                 "result_id": result_id,
                                 "finish_reason": "stop",
                                 "search_degraded": prepared.degraded,
+                                "retrieval_degraded": prepared.retrieval_degraded,
                             },
                         )
                     )

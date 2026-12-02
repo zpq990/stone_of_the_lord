@@ -148,8 +148,16 @@ export function GenerationOutput({
   onCancel: () => void;
   onRetry?: () => void;
 }) {
-  const { status, text, meta, resultId, searchDegraded, error, background } =
-    state;
+  const {
+    status,
+    text,
+    meta,
+    resultId,
+    searchDegraded,
+    retrievalDegraded,
+    error,
+    background,
+  } = state;
 
   if (status === "idle") {
     return (
@@ -231,6 +239,12 @@ export function GenerationOutput({
         {searchDegraded ? (
           <p className="text-xs text-muted-foreground">
             本次未使用搜索或搜索无结果，内容基于模型知识生成。
+          </p>
+        ) : null}
+
+        {retrievalDegraded ? (
+          <p className="text-xs text-muted-foreground">
+            历史参考暂不可用，本次未使用历史内容生成。
           </p>
         ) : null}
       </CardHeader>

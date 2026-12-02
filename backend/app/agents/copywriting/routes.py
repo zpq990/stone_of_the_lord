@@ -35,6 +35,7 @@ def get_copywriting_service(request: Request) -> CopywritingService:
         data_layer=request.app.state.data_layer,
         search=request.app.state.search_provider,
         runner=request.app.state.generation_runner,
+        retrieval=getattr(request.app.state, "retrieval", None),
     )
 
 

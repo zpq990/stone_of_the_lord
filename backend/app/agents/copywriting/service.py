@@ -1,7 +1,8 @@
-"""Copywriting agent service: search + prompt + streaming generation + persistence."""
+"""Copywriting agent service: search + history + retrieval + generation."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -12,7 +13,8 @@ from app.common.principal import Principal
 from app.core.config import Settings
 from app.data_layer.service import DataLayerService
 from app.llm.base import ModelInfo, PreparedGeneration
-from app.tools.search.base import SearchProvider, SearchUnavailable
+from app.retrieval.service import RetrievalResult, RetrievalService
+from app.tools.search.base import SearchProvider, SearchResult, SearchUnavailable
 
 
 class CopywritingService:
@@ -23,11 +25,13 @@ class CopywritingService:
         data_layer: DataLayerService,
         search: SearchProvider,
         runner: GenerationRunner,
+        retrieval: RetrievalService | None = None,
     ) -> None:
         self.settings = settings
         self.data_layer = data_layer
         self.search = search
         self.runner = runner
+        self.retrieval = retrieval
 
     def validate_model(self, alias: str | None) -> ModelInfo:
         return self.runner.resolve_model("copywriting", alias)
@@ -46,19 +50,61 @@ class CopywritingService:
         )
 
         async def prepare() -> PreparedGeneration:
-            results = []
-            degraded = False
-            if request.use_search:
+            async def search_web() -> tuple[list[SearchResult], bool]:
+                if not request.use_search:
+                    return [], True
                 try:
                     results = await self.search.search(
                         query,
                         limit=self.settings.search_limit,
                         engines=self.settings.search_engine_list,
                     )
+                    return results, not results
                 except SearchUnavailable:
-                    degraded = True
-            if not results:
-                degraded = True
+                    return [], True
+
+            async def search_history() -> RetrievalResult:
+                if not self.settings.retrieval_enabled or self.retrieval is None:
+                    return RetrievalResult(hits=[], degraded=False)
+                try:
+                    return await asyncio.wait_for(
+                        self.retrieval.search(
+                            query,
+                            tenant_id=principal.tenant_id,
+                            user_id=principal.user_id,
+                            entity_types=("research_report", "copywriting"),
+                            top_k=self.settings.retrieval_top_k,
+                            mode="hybrid",
+                        ),
+                        timeout=self.settings.retrieval_timeout_seconds,
+                    )
+                except Exception:
+                    return RetrievalResult(hits=[], degraded=True)
+
+            (results, degraded), history_result = await asyncio.gather(
+                search_web(),
+                search_history(),
+            )
+            history_refs = [
+                {
+                    "title": hit.title,
+                    "url": hit.url,
+                    "snippet": hit.snippet,
+                }
+                for hit in history_result.hits
+            ]
+            citations = [{"title": result.title, "url": result.url} for result in results]
+            for hit in history_result.hits:
+                citations.append(
+                    {
+                        "title": hit.title,
+                        "url": hit.url,
+                        "snippet": hit.snippet,
+                        "source": "history",
+                        "entity": hit.entity_type,
+                    }
+                )
+
             return PreparedGeneration(
                 messages=build_messages(
                     purpose=request.purpose,
@@ -67,17 +113,11 @@ class CopywritingService:
                     platforms=request.platforms,
                     results=results,
                     degraded=degraded,
+                    history=history_refs,
                 ),
-                citations=[{"title": result.title, "url": result.url} for result in results],
-                sources=[
-                    {
-                        "title": result.title,
-                        "url": result.url,
-                        "snippet": result.snippet,
-                    }
-                    for result in results
-                ],
+                citations=citations,
                 degraded=degraded,
+                retrieval_degraded=history_result.degraded,
             )
 
         async def persist(text: str, prepared: PreparedGeneration) -> dict[str, Any]:

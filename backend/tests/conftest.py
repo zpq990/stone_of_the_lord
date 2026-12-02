@@ -17,8 +17,10 @@ from app.core.config import Settings
 from app.core.keys import load_keys
 from app.data_layer.service import DataLayerService
 from app.db.uow import uow_factory_from_session_factory
+from app.embeddings.hash import HashEmbeddingProvider
 from app.llm.mock import MockLLMClient
 from app.main import create_app
+from app.retrieval.service import RetrievalService
 from app.tools.search.mock import MockSearchProvider
 
 
@@ -33,6 +35,11 @@ def settings(tmp_path) -> Settings:
             "storage_backend": "local",
             "local_storage_dir": tmp_path / "objects",
             "gateway_llm_fallback_enabled": False,
+            "embedding_provider": "hash",
+            "embedding_dimension": 512,
+            "retrieval_enabled": True,
+            "retrieval_top_k": 3,
+            "retrieval_min_score": 0.0,
         }
     )
 
@@ -83,6 +90,11 @@ async def env(app) -> AsyncIterator[TestEnv]:
             llm_client=app.state.llm_client,
             clock=app.state.clock,
         )
+        provider = HashEmbeddingProvider(settings.embedding_dimension)
+        # Background indexing on the shared test connection conflicts with the
+        # outer transaction; tests index explicitly when needed.
+        app.state.vector_index = None
+        app.state.retrieval = RetrievalService(session_factory, provider, settings)
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -94,6 +106,7 @@ async def env(app) -> AsyncIterator[TestEnv]:
                     redis=fake_redis,
                 )
             finally:
+                await app.state.event_bus.drain()
                 await transaction.rollback()
                 await connection.close()
                 await fake_redis.aclose()

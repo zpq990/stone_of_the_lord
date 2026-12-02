@@ -62,6 +62,12 @@ class InProcessEventBus:
         for result in results:
             await result
 
+    async def drain(self) -> None:
+        """Wait for currently queued background handler tasks to finish."""
+        while self._tasks:
+            tasks = list(self._tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def close(self) -> None:
         for task in list(self._tasks):
             task.cancel()

@@ -11,9 +11,9 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 项目当前处于 **M1 + Web UI 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.5）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）、网关 LLM 兜底、内部关键词检索、任务状态 SSE、Origin 校验与日志脱敏。
-- **尚未实现**：全量网关 Pipeline（三响应模式/熔断/流式聚合）、视频的 Web 页面、pgvector/统一检索、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.6）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG。
+- **尚未实现**：全量网关 Pipeline（三响应模式/熔断/流式聚合）、视频的 Web 页面、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -317,6 +317,41 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:9560/api/v1/au
 - 日志脱敏单测：`uv run pytest backend/tests/unit/test_logging_redaction.py -q`。
 - 网关 LLM 兜底可在 `.env` 设置 `STONE_GATEWAY_LLM_FALLBACK_ENABLED=false` 关闭后回归。
 
+### 2.10 pgvector 统一检索与历史 RAG
+
+```bash
+# 扩展/表/索引（dev/test 库都要先迁移）
+cd backend && uv run alembic upgrade head
+psql ... -c "SELECT extversion FROM pg_extension WHERE extname='vector';"
+psql ... -c "\d embedding_doc"     # 预期：embedding vector(512) + HNSW 索引
+
+# 真实 fastembed（首次下载模型；可选 HF_ENDPOINT 镜像）
+STONE_EMBEDDING_PROVIDER=fastembed uv run python -m scripts.reindex_embeddings
+
+# 测试环境用 hash provider，避免下载
+STONE_EMBEDDING_PROVIDER=hash uv run pytest -q
+```
+
+- 统一检索（service token + 用户上下文）：
+
+```bash
+curl -s -X POST http://127.0.0.1:9560/internal/retrieval/search \
+  -H "Authorization: Bearer $SERVICE_TOKEN" \
+  -H "X-User-Id: $USER_ID" -H "X-Tenant-Id: $TENANT_ID" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"AI Agent 趋势","topK":3,"mode":"hybrid"}'
+# 预期：{results:[...], degraded:false}；结果按 score 排序；
+# 另一用户上下文查不到；provider=none 时 degraded=true 且走 keyword
+```
+
+- RAG 人工链路：
+  1. 生成报告 A（如“AI Agent 行业趋势”），等待索引（几秒或 `reindex`）。
+  2. 生成相关报告 C（如“AI Agent 趋势”）。
+  3. 打开 C 详情：应出现“历史参考”卡片，含 A 的站内链接与“历史”Badge；
+     `sources`/`citations` 中应有 `source:"history"`、`url=/research/{A}`。
+  4. `done` 的 `retrieval_degraded` 只在历史检索失败时为 true；`search_degraded` 仍只表示联网搜索。
+  5. 前端点击历史链接应站内跳到 A，不应新标签外链。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -383,6 +418,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
 - [ ] 调研/文案 Web：流式、模型选择、停止接收/后台完成、历史/详情
 - [ ] 网关 LLM/内部检索/任务状态流/Origin/日志脱敏（第 2.9 部分）通过
+- [ ] pgvector 扩展/索引、统一检索、历史 RAG 引用（第 2.10 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

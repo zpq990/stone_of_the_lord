@@ -101,6 +101,16 @@ class Settings(BaseSettings):
     generation_max_concurrent: int = 2
     sse_ping_seconds: float = 15.0
 
+    # Embeddings / retrieval
+    embedding_provider: Literal["fastembed", "hash", "none"] = "fastembed"
+    embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    embedding_dimension: int = Field(default=512, ge=1)
+    embedding_cache_dir: Path = ROOT_DIR / "backend" / ".data" / "fastembed"
+    retrieval_enabled: bool = True
+    retrieval_top_k: int = Field(default=3, ge=1, le=20)
+    retrieval_min_score: float = Field(default=0.2, ge=-1.0, le=1.0)
+    retrieval_timeout_seconds: float = Field(default=10.0, gt=0)
+
     test_database_url: str | None = None
     test_redis_url: str | None = None
 
@@ -121,6 +131,7 @@ class Settings(BaseSettings):
             "routing_rules_path",
             "llm_providers_path",
             "search_sources_path",
+            "embedding_cache_dir",
         ):
             value = getattr(self, name)
             if not value.is_absolute():

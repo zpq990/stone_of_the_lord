@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft, ExternalLink, History } from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -21,10 +22,18 @@ import { formatDateTime } from "@/lib/format";
 interface Citation {
   title?: string;
   url?: string;
+  snippet?: string;
+  source?: string;
+  entity?: string;
 }
 
-interface Source extends Citation {
-  snippet?: string;
+function isExternal(url: string): boolean {
+  return url.startsWith("http://") || url.startsWith("https://");
+}
+
+function cleanSnippet(value?: string): string {
+  if (!value) return "";
+  return value.replace(/^#{1,6}\s*/, "").replace(/\*\*/g, "").trim();
 }
 
 function LinkList({ items }: { items: Citation[] }) {
@@ -34,19 +43,71 @@ function LinkList({ items }: { items: Citation[] }) {
   return (
     <ul className="space-y-2">
       {items.map((item, index) => {
-        const url = item.url || "#";
-        const title = item.title || url;
+        const url = item.url || "";
+        const title = item.title || url || "未命名来源";
         return (
           <li key={`${url}-${index}`}>
-            <a
-              href={url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-start gap-1.5 text-sm text-primary hover:underline"
-            >
-              <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
-              <span className="break-all">{title}</span>
-            </a>
+            {isExternal(url) ? (
+              <a
+                href={url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-start gap-1.5 text-sm text-primary hover:underline"
+              >
+                <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
+                <span className="break-all">{title}</span>
+              </a>
+            ) : (
+              <span className="text-sm">{title}</span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function HistoryList({ items }: { items: Citation[] }) {
+  return (
+    <ul className="space-y-3">
+      {items.map((item, index) => {
+        const url = item.url || "";
+        const title = item.title || url || "历史内容";
+        const label = (
+          <>
+            <Badge variant="outline" className="shrink-0">
+              历史
+            </Badge>
+            <span className="break-all">{title}</span>
+          </>
+        );
+        return (
+          <li key={`${url}-${index}`} className="space-y-1">
+            {url.startsWith("/") ? (
+              <Link
+                href={url}
+                className="inline-flex items-start gap-1.5 text-sm text-primary hover:underline"
+              >
+                {label}
+              </Link>
+            ) : isExternal(url) ? (
+              <a
+                href={url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-start gap-1.5 text-sm text-primary hover:underline"
+              >
+                <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
+                {label}
+              </a>
+            ) : (
+              <span className="inline-flex items-start gap-1.5 text-sm">{label}</span>
+            )}
+            {item.snippet ? (
+              <p className="line-clamp-2 text-xs text-muted-foreground">
+                {cleanSnippet(item.snippet)}
+              </p>
+            ) : null}
           </li>
         );
       })}
@@ -86,7 +147,16 @@ export default function ResearchDetailPage() {
 
   const data = report.data;
   const citations = (data.citations ?? []) as Citation[];
-  const sources = (data.sources ?? []) as Source[];
+  const sources = (data.sources ?? []) as Citation[];
+  const historyItems = Array.from(
+    new Map(
+      [...sources, ...citations]
+        .filter((item) => item.source === "history" && item.url)
+        .map((item) => [item.url as string, item]),
+    ).values(),
+  );
+  const webCitations = citations.filter((item) => item.source !== "history");
+  const webSources = sources.filter((item) => item.source !== "history");
 
   return (
     <div className="space-y-4">
@@ -114,12 +184,26 @@ export default function ResearchDetailPage() {
         </Card>
 
         <div className="space-y-4">
+          {historyItems.length > 0 ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <History className="size-4 text-muted-foreground" />
+                  历史参考
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <HistoryList items={historyItems} />
+              </CardContent>
+            </Card>
+          ) : null}
+
           <Card>
             <CardHeader>
               <CardTitle className="text-base">引用</CardTitle>
             </CardHeader>
             <CardContent>
-              <LinkList items={citations} />
+              <LinkList items={webCitations} />
             </CardContent>
           </Card>
 
@@ -128,25 +212,31 @@ export default function ResearchDetailPage() {
               <CardTitle className="text-base">来源</CardTitle>
             </CardHeader>
             <CardContent>
-              {sources.length === 0 ? (
+              {webSources.length === 0 ? (
                 <p className="text-sm text-muted-foreground">暂无</p>
               ) : (
                 <ul className="space-y-3">
-                  {sources.map((source, index) => {
-                    const url = source.url || "#";
+                  {webSources.map((source, index) => {
+                    const url = source.url || "";
                     return (
                       <li key={`${url}-${index}`} className="space-y-1">
-                        <a
-                          href={url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-start gap-1.5 text-sm text-primary hover:underline"
-                        >
-                          <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
-                          <span className="break-all">
-                            {source.title || url}
+                        {isExternal(url) ? (
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-start gap-1.5 text-sm text-primary hover:underline"
+                          >
+                            <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
+                            <span className="break-all">
+                              {source.title || url}
+                            </span>
+                          </a>
+                        ) : (
+                          <span className="text-sm">
+                            {source.title || url || "未命名来源"}
                           </span>
-                        </a>
+                        )}
                         {source.snippet ? (
                           <p className="line-clamp-2 text-xs text-muted-foreground">
                             {source.snippet}

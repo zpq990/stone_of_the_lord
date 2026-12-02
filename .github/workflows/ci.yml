@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: stone
           POSTGRES_PASSWORD: stone
@@ -38,6 +38,7 @@ jobs:
       STONE_REDIS_URL: redis://127.0.0.1:6379/0
       STONE_TEST_REDIS_URL: redis://127.0.0.1:6379/15
       STONE_STORAGE_BACKEND: local
+      STONE_EMBEDDING_PROVIDER: hash
       STONE_JWT_PRIVATE_KEY_PATH: backend/.secrets/jwt_private.pem
       STONE_JWT_PUBLIC_KEY_PATH: backend/.secrets/jwt_public.pem
 

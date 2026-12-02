@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -39,12 +40,17 @@ from app.data_layer.storage import build_storage
 from app.data_layer.storage.minio_backend import MinioStorage
 from app.db.session import create_engine, create_session_factory
 from app.db.uow import uow_factory_from_session_factory
+from app.embeddings.factory import build_embedding_provider
 from app.gateway.classifier import LLMGatewayClassifier
 from app.gateway.routes import router as gateway_router
 from app.gateway.rules import GatewayRouter, RuleRouter
 from app.llm.factory import build_llm_client, build_model_registry
 from app.llm.routes import router as models_router
+from app.messaging.events import Event
 from app.messaging.inprocess import InProcessEventBus
+from app.retrieval.index import VectorIndexService
+from app.retrieval.routes import router as retrieval_router
+from app.retrieval.service import RetrievalService
 from app.tools.search.factory import build_search_provider
 
 logger = logging.getLogger(__name__)
@@ -131,6 +137,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model_registry = build_model_registry(settings)
         llm_client = build_llm_client(settings)
         search_provider = build_search_provider(settings)
+        embedding_provider = build_embedding_provider(settings)
+        vector_index = (
+            VectorIndexService(session_factory, embedding_provider)
+            if embedding_provider is not None
+            else None
+        )
+        retrieval = (
+            RetrievalService(session_factory, embedding_provider, settings)
+            if embedding_provider is not None
+            else None
+        )
+        warmup_task: asyncio.Task[None] | None = None
+        if embedding_provider is not None and settings.embedding_provider == "fastembed":
+            active_provider = embedding_provider
+
+            async def _warmup() -> None:
+                try:
+                    await active_provider.warmup()
+                except Exception:
+                    logger.warning("embedding warmup failed", exc_info=True)
+
+            warmup_task = asyncio.create_task(_warmup())
         generation_runner = GenerationRunner(
             settings=settings,
             redis=redis,
@@ -180,10 +208,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.llm_client = llm_client
         app.state.search_provider = search_provider
         app.state.generation_runner = generation_runner
+        app.state.embedding_provider = embedding_provider
+        app.state.vector_index = vector_index
+        app.state.retrieval = retrieval
+
+        async def index_event(event: Event) -> None:
+            indexer = getattr(app.state, "vector_index", None)
+            if indexer is not None:
+                await indexer.handle_event(event)
+
+        event_bus.subscribe("*", index_event)
 
         try:
             yield
         finally:
+            if warmup_task is not None:
+                warmup_task.cancel()
+                try:
+                    await warmup_task
+                except asyncio.CancelledError:
+                    pass
             await event_bus.close()
             await redis.aclose()
             await engine.dispose()
@@ -227,6 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(copywriting_router)
     app.include_router(tasks_router)
     app.include_router(task_stream_router)
+    app.include_router(retrieval_router)
 
     @app.get("/health", tags=["ops"])
     async def health() -> dict[str, str]:

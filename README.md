@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。M1 增量补齐：网关规则未命中支持 **LLM 兜底**、内部**关键词检索**（`POST /internal/data/{entity}/search`）、任务**状态 SSE**（`GET /api/v1/stream/{task_id}`）、Cookie 端点 **Origin 校验**与**日志脱敏**。pgvector、全量网关 Pipeline、LangChain Tool/搜索缓存、视频页面、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**、内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**。全量网关 Pipeline、LangChain Tool/搜索缓存、视频页面、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.5）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.6）。
 
 ## 目录
 
@@ -123,6 +123,30 @@ npm run dev          # http://127.0.0.1:3000
 cd apps/web
 npm run lint && npm run typecheck && npm test && npm run build
 ```
+
+## pgvector 统一检索（可选能力）
+
+- 数据库需具备 pgvector 扩展：本机 PostgreSQL 可 `CREATE EXTENSION vector`；CI 使用 `pgvector/pgvector:pg16`。
+- `alembic upgrade head` 会创建扩展与 `embedding_doc` 表（HNSW 余弦索引）。
+- 默认 embedding：本地 fastembed `BAAI/bge-small-zh-v1.5`（512 维）。首次使用会下载模型到 `backend/.data/fastembed`；国内网络可设置 `HF_ENDPOINT=https://hf-mirror.com`。
+- 无模型/离线时检索自动降级为 keyword；测试/CI 使用 `STONE_EMBEDDING_PROVIDER=hash`。
+- 历史数据重建索引：
+
+```bash
+cd backend
+uv run python -m scripts.reindex_embeddings            # 全量
+uv run python -m scripts.reindex_embeddings --user admin
+```
+
+- 统一检索接口（service JWT + 用户上下文）：
+
+```bash
+POST /internal/retrieval/search
+{"query":"AI Agent 趋势","entities":["research_report","copywriting"],"topK":3,"mode":"hybrid"}
+# -> {results:[{entityType,entityId,title,snippet,url,score,source}], degraded:false}
+```
+
+调研/文案生成会自动检索同用户的历史内容，注入 prompt，并在结果的 citations/sources 中以 `source:"history"` + 相对 URL 返回；Web 详情页显示“历史参考”卡片。
 
 ## M1 生成接口（SSE）
 
