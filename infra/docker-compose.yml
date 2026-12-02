@@ -3,7 +3,7 @@ name: stone-agent
 # 端口约定（详见 docs/端口分配.md）：
 #   DB 5432（本机 PostgreSQL）/ Redis 6379（本机）/ API 9560
 #   其它三方组件统一使用 9561-9599
-# 本 compose 仅提供 MinIO；PostgreSQL 与 Redis 使用本机服务。
+# 本 compose 提供 MinIO 与 SearXNG；PostgreSQL 与 Redis 使用本机服务。
 services:
   minio:
     image: minio/minio:latest
@@ -21,6 +21,18 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  searxng:
+    image: searxng/searxng:latest
+    environment:
+      # 仅开发占位；生产用 SEARXNG_SECRET 覆盖。
+      SEARXNG_BASE_URL: "http://127.0.0.1:9563/"
+      SEARXNG_SECRET: "${STONE_SEARXNG_SECRET:-stone-dev-only-secret}"
+    ports:
+      - "127.0.0.1:9563:8080"   # 仅本机可访问，不暴露公网
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    restart: unless-stopped
 
 volumes:
   miniodata:

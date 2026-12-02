@@ -1,0 +1,33 @@
+# Stone Agent 本地 SearXNG 配置（仅开发使用）
+# 端口约定：9563（见 docs/端口分配.md）
+# 通过 docker compose -f infra/docker-compose.yml up -d searxng 启动。
+
+use_default_settings: true
+
+general:
+  instance_name: "stone-searxng"
+  debug: false
+
+server:
+  # 仅开发占位；生产必须通过 SEARXNG_SECRET 环境变量覆盖。
+  secret_key: "stone-dev-only-secret"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "zh-CN"
+  # 客户端依赖 JSON 输出（GET /search?format=json）
+  formats:
+    - html
+    - json
+
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: duckduckgo
+    disabled: false

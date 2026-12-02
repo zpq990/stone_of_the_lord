@@ -2,7 +2,7 @@
 
 多系统 Agent 交互系统。当前处于 **M1**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）。Web UI、pgvector、LangGraph、NATS 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.1）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.2）。
 
 ## 目录
 
@@ -62,14 +62,23 @@ curl -s http://127.0.0.1:9560/health
 curl -s http://127.0.0.1:9560/ready   # db/redis/storage
 ```
 
-## Docker Compose（仅 MinIO）
+## Docker Compose（MinIO + SearXNG）
 
 PostgreSQL 使用本机 **5432**、Redis 使用本机 **6379**，不放进 compose。
 
 ```bash
 docker compose -f infra/docker-compose.yml up -d
 # MinIO API 9561 / 控制台 9562
+# SearXNG 9563（仅本机可访问，JSON 输出已开启）
 ```
+
+SearXNG 自检（返回 JSON 即正常）：
+
+```bash
+curl -s "http://127.0.0.1:9563/search?q=test&format=json" | head -c 200
+```
+
+> 本机没有 Docker/WSL 时无法启动 SearXNG：把 `STONE_SEARCH_PROVIDER` 设为 `none`（或保持 `searxng`，生成会自动降级并在 `done.search_degraded` 标注）。生产环境的 `SEARXNG_SECRET` 必须通过环境变量覆盖，不要使用 compose 里的开发占位值。
 
 ## CLI
 
@@ -108,7 +117,7 @@ curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $
 
 - **没有 LLM key** 时可用 `STONE_LLM_PROVIDER=mock` 验证完整链路。
 - `STONE_LLM_DEFAULT_MODEL` 可写别名（`llm/deepseek-v4-pro`）或真实模型名（`deepseek-v4-pro`），两种都支持。
-- **没有 SearXNG** 时保持 `STONE_SEARCH_PROVIDER=none`（或 `mock` 仅测试），生成会自动降级并在 `done.search_degraded` 标注。
+- **没有 SearXNG** 时保持 `STONE_SEARCH_PROVIDER=searxng` 会自动降级；也可显式设为 `none`（`mock` 仅测试），降级状态在 `done.search_degraded` 标注。
 - `purpose` 最长 64 字符（与数据库一致）。
 - 每用户并发生成上限默认 2，超出返回 429。
 
@@ -133,5 +142,5 @@ PYTHONPATH="backend;apps/cli" uv run lint-imports   # Windows
 ## 安全
 
 - `.env`、`backend/.secrets/`、`backend/.data/` 均不入版本库。
-- `config/token api.txt` 为历史明文 key 文件，已在 `.gitignore`；请尽快迁入 `.env` 并从磁盘删除。
+- 历史明文 key 文件 `config/token api.txt` 已迁入 `.env` 并从磁盘删除；`.env` 不入版本库。
 - 生产部署用 Vault/云 KMS 注入密钥，不硬编码。

@@ -9,19 +9,19 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M0（后端 + CLI）已实现、Web UI 后置**：
+项目当前处于 **M1 已实现、Web UI 后置**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.1）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）。
-- **尚未实现**：Next.js Web UI、调研/文案 SSE、LLM、搜索（M1+）。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.2）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置。
+- **尚未实现**：Next.js Web UI、pgvector/统一检索、网关 LLM 兜底、`GET /stream/{task_id}`（后续阶段）。
 
 因此验证分三档：
 
 | 档位 | 内容 | 状态 |
 |---|---|---|
 | 第 1 部分 | `spike/` 早期脚本（SSE / API Key 生命周期） | 可选回归 |
-| 第 2 部分 | **M0 后端 + CLI 验证清单** | ✅ 每次改代码后必跑 |
-| 第 3 部分 | 目标 Web（Next.js）验证清单 | ⏳ 待实现后启用 |
+| 第 2 部分 | **M0 + M1 后端 + CLI 验证清单** | ✅ 每次改代码后必跑 |
+| 第 3 部分 | 目标 Web（Next.js）验证清单 | ⏳ Web UI 实现后启用 |
 
 ## 前置准备
 
@@ -204,7 +204,16 @@ uv run stone sales records list --customer-id <id>
 
 ### 2.5 M1：调研 / 文案（SSE）
 
-前置：无真实 LLM key 时设置 `STONE_LLM_PROVIDER=mock`；无 SearXNG 时 `STONE_SEARCH_PROVIDER=none`（测试用 `mock`）。
+前置：无真实 LLM key 时设置 `STONE_LLM_PROVIDER=mock`；SearXNG 未启动时保持 `STONE_SEARCH_PROVIDER=searxng` 会自动降级（也可显式设为 `none`，测试用 `mock`）。
+
+真实 OpenCode 冒烟（会消耗少量额度，可选但建议在发版前跑一次）：
+
+```bash
+uv run stone research create "用一句话说明 2026 年 AI Agent 行业趋势" --no-search
+# 预期：流式输出 Markdown，末尾 resultId=... taskId=... searchDegraded=True
+```
+
+> SearXNG 真实搜索需要先 `docker compose -f infra/docker-compose.yml up -d searxng`，自检 `curl -s "http://127.0.0.1:9563/search?q=test&format=json"`；无 Docker 环境时跳过，但必须在结果中注明。
 
 ```bash
 # 模型白名单（需登录）
@@ -238,6 +247,7 @@ uv run stone copywriting list
 | LLM 中途失败 | `event: error` + `agent_task.status=failed`，不落正式结果 |
 | 第 3 个并发生成 | `429 rate_limited` + `Retry-After` |
 | 客户端断连 | 后台继续生成并落库，历史可查 |
+| SearXNG 未启动（`provider=searxng`） | `done.searchDegraded=true`，生成继续 |
 | 用户 B 读用户 A 的报告/文案 | `404 not_found` |
 
 ### 2.6 隔离、幂等与错误

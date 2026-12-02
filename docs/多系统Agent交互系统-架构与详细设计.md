@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.1（评审修订稿）
-> 状态：关键决策已确认，待进入 M0 实现
+> 版本：v1.2（实现进度同步）
+> 状态：M0 已完成；M1 已完成（调研/文案 SSE、OpenCode Go、SearXNG 适配与 compose；真实 SearXNG 待有 Docker 的环境冒烟）；pgvector/统一检索后置，下一步 Next.js Web UI
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -1779,9 +1779,11 @@ stone-agent/
 ## 20. 演进路线
 
 **第一期（本期交付）**
-1. **M0（MVP）**：登录 Agent（Web 账号 + CLI Key + 改密）+ 网关（两级路由）+ 数据底层（同步写 + 读取接口）+ 销售 Agent（CRUD）+ LiteLLM 单链路跑通；基础设施精简（进程内事件总线 + PG/Redis/MinIO）。
-2. **M1**：接入调研/文案 Agent（自建 SearXNG 搜索 + SSE 流式），启用 pgvector 向量索引与统一检索，开放模型自选。
-3. **M2**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
+1. **M0（MVP）✅ 已完成（2026-12-02）**：登录 Agent（Web 账号 + CLI Key + 改密）+ 网关（规则级路由）+ 数据底层（同步写 + 读取接口）+ 销售 Agent（CRUD）；基础设施精简（进程内事件总线 + PG/Redis/MinIO）。
+2. **M1 ✅ 已完成（2026-12-02）**：接入调研/文案 Agent（SearXNG 适配 + SSE 流式）、OpenCode Go 真实调用、模型注册表；pgvector 向量索引与统一检索后置。
+3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
+
+> 当前下一步：**Web UI（Next.js）**。M1 遗留项见 §21 尾部验收记录。
 
 **第二期（视频剪辑 Agent）**
 4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
@@ -1791,28 +1793,39 @@ stone-agent/
 
 ## 21. 验收清单
 
-- [ ] 数据模型 12 张表字段、约束、索引已定稿（M0 建 11 张，`video_task` 二期；含 tenant/scope 预留与 `audit_log`）
-- [ ] 写路径：CRUD 与生成结果同步写入数据底层；领域事件仅在 commit 后发布，仅用于衍生/通知
-- [ ] 读取接口：名片/行程/拜访/报告/文案的列表、详情、分页
-- [ ] 通用约定：cursor 分页、幂等（Redis 24h）、错误信封、用户隔离
-- [ ] SSE 协议：`meta/token/ping/done/error` 帧、`done` 前落库、断连语义、并发上限
-- [ ] LLM：OpenCode Go 接入、模型注册表与默认模型、请求级 `model` 覆盖
-- [ ] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、LangChain Tool 封装、降级与缓存
-- [ ] 鉴权契约：token 生命周期、API Key 生成/校验/作废/重生成、introspect 契约、scopes 枚举与授予规则
-- [ ] 账号能力：管理员建号、登录、改密（无注册/找回）
-- [ ] 网关两级路由：意图枚举、规则表、LLM prompt、confidence 阈值、伪代码
-- [ ] 网关 Pipeline：鉴权前置、限流/熔断、三种响应模式、流式聚合
-- [ ] 消息事件：主题命名、信封、关键事件 payload、幂等/顺序/重建约定
-- [ ] REST 接口：OpenAPI 以 FastAPI 生成为准，覆盖认证 + 销售读写 + 生成 + 任务/流式
-- [ ] 安全：CSRF/CORS、日志脱敏、上传限制、提示注入防护、成本控制
-- [ ] 配置/密钥：三层分离、LLM Gateway、能力注册表、namespace 隔离
-- [ ] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
-- [ ] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
-- [ ] 目录结构：细化到包/模块/文件
+- [x] 数据模型 12 张表字段、约束、索引已定稿（M0 建 11 张，`video_task` 二期；含 tenant/scope 预留与 `audit_log`）
+- [x] 写路径：CRUD 与生成结果同步写入数据底层；领域事件仅在 commit 后发布，仅用于衍生/通知
+- [x] 读取接口：名片/行程/拜访/报告/文案的列表、详情、分页
+- [x] 通用约定：cursor 分页、幂等（Redis 24h）、错误信封、用户隔离
+- [x] SSE 协议：`meta/token/ping/done/error` 帧、`done` 前落库、断连语义、并发上限
+- [x] LLM：OpenCode Go 接入、模型注册表与默认模型、请求级 `model` 覆盖
+- [ ] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、LangChain Tool 封装、降级与缓存（部分完成：适配器 + compose 配置 + 降级已验证；LangChain Tool 封装与缓存未做；真实 SearXNG 待有 Docker 的环境冒烟）
+- [x] 鉴权契约：token 生命周期、API Key 生成/校验/作废/重生成、introspect 契约、scopes 枚举与授予规则
+- [x] 账号能力：管理员建号、登录、改密（无注册/找回）
+- [ ] 网关两级路由：意图枚举、规则表、LLM prompt、confidence 阈值、伪代码（当前仅规则级路由，LLM 兜底未实现）
+- [ ] 网关 Pipeline：鉴权前置、限流/熔断、三种响应模式、流式聚合（鉴权与限流已落地，三种响应模式/流式聚合待补）
+- [x] 消息事件：主题命名、信封、关键事件 payload、幂等/顺序/重建约定
+- [ ] REST 接口：OpenAPI 以 FastAPI 生成为准，覆盖认证 + 销售读写 + 生成 + 任务/流式（除 `GET /stream/{task_id}` 外已实现）
+- [ ] 安全：CSRF/CORS、日志脱敏、上传限制、提示注入防护、成本控制（CORS/上传限制/提示注入边界/并发与 token 成本已落地；CSRF 与日志脱敏待专项审计）
+- [x] 配置/密钥：三层分离、LLM Gateway、能力注册表、namespace 隔离
+- [x] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
+- [x] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
+- [x] 目录结构：细化到包/模块/文件
+
+> **M0/M1 验收记录（2026-12-02）**：pytest 80 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）。未完成：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、pgvector、Web UI、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
 ---
 
-## 22. v1.1 变更记录
+## 22. 变更记录
+
+### v1.2（2026-12-02，实现进度同步）
+
+- **M0 完成**：认证/规则级网关/数据底层/销售 Agent + Typer CLI；pytest、ruff、mypy、import-linter、alembic 全绿。
+- **M1 完成**：调研/文案 SSE、OpenCode Go 真实调用与模型注册表、SearXNG 适配器 + `infra/searxng` compose 配置与降级。
+- **范围调整**：pgvector 与统一检索后置；M1 收尾后直接进入 Next.js Web UI。
+- **遗留**：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、Web UI、真实 SearXNG 冒烟（需 Docker/WSL）。
+
+### v1.1（评审修订稿）
 
 - **写路径（方案 A）**：CRUD 与生成结果同步写入数据底层（强一致）；领域事件仅用于索引/通知（最终一致，可丢可重放）。补充 `/internal/data/*` 同步写接口、commit 后发布事件、索引重建兜底。
 - **模型与搜索**：LLM 接入 OpenCode Go（Anthropic Messages API，多模型注册、默认 `deepseek-v4-pro`、请求级可切换）；搜索改为自建 SearXNG（Docker，聚合 Google/Bing/DuckDuckGo），零额度成本，预留多 provider 扩展。
@@ -1827,4 +1840,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.1）；关键决策已确认，下一步进入 M0 实现。*
+*本文档为整合版架构与详细设计稿（v1.2）；M0/M1 已实现并验收，pgvector 后置，下一步进入 Web UI（Next.js）实现。*
