@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Sequence
+from uuid import UUID
+
+import pytest
+from sqlalchemy import select
+
+from app.agents.generation import GenerationRunner, GenerationSpec
+from app.common.errors import RateLimited, UpstreamError
+from app.common.principal import Principal
+from app.data_layer.models.generation import AgentTask
+from app.data_layer.models.ops import EventLog
+from app.llm.base import ChatMessage, ModelInfo, PreparedGeneration
+from app.llm.mock import MockLLMClient
+
+
+def parse_sse(text: str) -> list[tuple[str, dict]]:
+    frames: list[tuple[str, dict]] = []
+    event = None
+    for line in text.splitlines():
+        if line.startswith("event:"):
+            event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:") and event:
+            frames.append((event, json.loads(line.split(":", 1)[1].strip())))
+    return frames
+
+
+class FailingLLM:
+    async def stream_chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: ModelInfo,
+        temperature: float,
+        max_tokens: int,
+    ) -> AsyncIterator[str]:
+        raise UpstreamError("mock upstream failure")
+        yield ""  # pragma: no cover
+
+
+async def test_research_sse_persists_and_lists(env, create_user, login):
+    await create_user("sam")
+    token = (await login("sam"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers=headers,
+        json={"topic": "2026 AI Agent 趋势"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    frames = parse_sse(response.text)
+    events = [event for event, _ in frames]
+    assert events[0] == "meta"
+    assert "token" in events
+    assert events[-1] == "done"
+    done = frames[-1][1]
+    assert done["task_id"]
+    result_id = done["result_id"]
+
+    fetched = await env.client.get(f"/api/v1/agents/research/{result_id}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    body = fetched.json()
+    assert body["topic"] == "2026 AI Agent 趋势"
+    assert "Mock" in body["contentMd"]
+    assert body["citations"]
+
+    listed = await env.client.get("/api/v1/agents/research", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["items"][0]["id"] == result_id
+
+    async with env.session_factory() as session:
+        task = await session.scalar(select(AgentTask).where(AgentTask.id == UUID(done["task_id"])))
+        event_count = await session.scalar(
+            select(EventLog).where(EventLog.event_type == "research_report.created")
+        )
+    assert task is not None and task.status == "completed"
+    assert event_count is not None
+
+
+async def test_copywriting_sse_persists(env, create_user, login):
+    await create_user("tina")
+    token = (await login("tina"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = await env.client.post(
+        "/api/v1/agents/copywriting",
+        headers=headers,
+        json={
+            "purpose": "朋友圈新品推广",
+            "style": "轻松",
+            "audience": "老客户",
+            "platforms": ["朋友圈"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    frames = parse_sse(response.text)
+    assert next(event for event, _ in frames) == "meta"
+    done = frames[-1][1]
+    assert frames[-1][0] == "done"
+
+    fetched = await env.client.get(
+        f"/api/v1/agents/copywriting/{done['result_id']}", headers=headers
+    )
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["purpose"] == "朋友圈新品推广"
+
+
+async def test_unknown_model_rejected_before_stream(env, create_user, login):
+    await create_user("uma")
+    token = (await login("uma"))["accessToken"]
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"topic": "x", "model": "llm/not-exist"},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "validation_error"
+
+
+async def test_generation_error_frame_and_failed_task(env, create_user, login):
+    await create_user("vera")
+    token = (await login("vera"))["accessToken"]
+    runner: GenerationRunner = env.app.state.generation_runner
+    runner.llm_client = FailingLLM()
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"topic": "失败测试"},
+    )
+    assert response.status_code == 200
+    frames = parse_sse(response.text)
+    assert frames[-1][0] == "error"
+    assert frames[-1][1]["code"] == "upstream_error"
+
+    async with env.session_factory() as session:
+        tasks = list((await session.execute(select(AgentTask))).scalars())
+    assert tasks and tasks[-1].status == "failed"
+
+    listed = await env.client.get(
+        "/api/v1/agents/research",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert listed.json()["items"] == []
+
+
+async def test_generation_is_user_isolated(env, create_user, login):
+    await create_user("wendy")
+    await create_user("xavier")
+    wendy_token = (await login("wendy"))["accessToken"]
+    xavier_token = (await login("xavier"))["accessToken"]
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers={"Authorization": f"Bearer {wendy_token}"},
+        json={"topic": "私有报告"},
+    )
+    done = parse_sse(response.text)[-1][1]
+
+    hidden = await env.client.get(
+        f"/api/v1/agents/research/{done['result_id']}",
+        headers={"Authorization": f"Bearer {xavier_token}"},
+    )
+    assert hidden.status_code == 404
+
+
+async def test_concurrency_limit(env, create_user):
+    user = await create_user("yolanda")
+    principal = Principal(
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        role=user.role,
+        scopes=("research:rw",),
+    )
+    runner: GenerationRunner = env.app.state.generation_runner
+    slot1 = await runner.acquire_slot(principal)
+    slot2 = await runner.acquire_slot(principal)
+    with pytest.raises(RateLimited):
+        await runner.acquire_slot(principal)
+    await slot1.release()
+    await slot2.release()
+
+
+async def test_disconnect_continues_generation(env, create_user):
+    user = await create_user("zoe")
+    principal = Principal(
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        role=user.role,
+        scopes=("research:rw",),
+    )
+    runner: GenerationRunner = env.app.state.generation_runner
+    runner.llm_client = MockLLMClient(delay_seconds=0.01)
+    model = runner.resolve_model("research", None)
+
+    async def prepare() -> PreparedGeneration:
+        return PreparedGeneration(messages=[ChatMessage(role="user", content="x")])
+
+    async def persist(text: str, prepared: PreparedGeneration) -> dict:
+        return await env.app.state.data_layer.create(
+            "research_report",
+            principal.tenant_id,
+            principal.user_id,
+            {"title": "disconnect", "content_md": text},
+            trace_id=None,
+        )
+
+    spec = GenerationSpec(
+        intent="research", task_input={"topic": "disconnect"}, prepare=prepare, persist=persist
+    )
+    slot = await runner.acquire_slot(principal)
+    task = await runner.create_task(principal, spec, model, None)
+    stream = runner.stream(spec, principal, model, task, slot, None)
+    first = await anext(stream)
+    assert "meta" in first
+    await stream.aclose()
+    await runner.wait_idle()
+
+    async with env.session_factory() as session:
+        task_row = await session.get(AgentTask, UUID(task["id"]))
+    assert task_row is not None and task_row.status == "completed"

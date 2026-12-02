@@ -1,0 +1,18 @@
+# 网关规则路由表（M0 仅规则层，LLM 兜底在 M1 接入）
+# 匹配规则：大小写不敏感子串；最长匹配优先；同长度取 priority 小者。
+rules:
+  - intent: sales
+    priority: 1
+    patterns: ["拜访", "名片", "行程", "客户", "跟进", "拜访计划", "开拓"]
+  - intent: research
+    priority: 2
+    patterns: ["调研", "报告", "竞品", "市场分析", "行业研究", "对比"]
+  - intent: copywriting
+    priority: 3
+    patterns: ["文案", "朋友圈", "标题", "推文", "slogan", "脚本", "广告语"]
+  - intent: video
+    priority: 4
+    patterns: ["视频", "剪辑", "口播", "成片", "字幕", "配音"]
+  - intent: query
+    priority: 5
+    patterns: ["查", "搜", "找", "历史", "数据"]

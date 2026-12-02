@@ -1,0 +1,310 @@
+"""Shared SSE generation orchestration for research and copywriting."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from redis.asyncio import Redis
+
+from app.common.errors import (
+    AppError,
+    RateLimited,
+    ServiceUnavailable,
+    UpstreamError,
+    UpstreamTimeout,
+)
+from app.common.principal import Principal
+from app.common.sse import encode_sse
+from app.core.clock import Clock
+from app.core.config import Settings
+from app.data_layer.service import DataLayerService
+from app.llm.base import LLMClient, ModelInfo, PreparedGeneration
+from app.llm.registry import ModelRegistry
+
+logger = logging.getLogger(__name__)
+
+QueueItem = tuple[str, dict[str, Any]] | None
+
+
+@dataclass
+class GenerationSlot:
+    redis: Redis
+    key: str
+    _released: bool = False
+
+    async def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            remaining = await self.redis.decr(self.key)
+            if remaining <= 0:
+                await self.redis.delete(self.key)
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("failed to release generation slot", exc_info=True)
+
+
+@dataclass(frozen=True)
+class GenerationSpec:
+    intent: str
+    task_input: dict[str, Any]
+    prepare: Callable[[], Awaitable[PreparedGeneration]]
+    persist: Callable[[str, PreparedGeneration], Awaitable[dict[str, Any]]]
+
+
+class GenerationRunner:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        redis: Redis,
+        data_layer: DataLayerService,
+        registry: ModelRegistry,
+        llm_client: LLMClient | None,
+        clock: Clock,
+    ) -> None:
+        self.settings = settings
+        self.redis = redis
+        self.data_layer = data_layer
+        self.registry = registry
+        self.llm_client = llm_client
+        self.clock = clock
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def available(self) -> bool:
+        return self.llm_client is not None
+
+    def require_llm(self) -> LLMClient:
+        if self.llm_client is None:
+            raise ServiceUnavailable(
+                "LLM is not configured; set OPENCODE_API_KEY or STONE_LLM_PROVIDER=mock"
+            )
+        return self.llm_client
+
+    def resolve_model(self, intent: str, alias: str | None) -> ModelInfo:
+        if alias is not None:
+            return self.registry.resolve(alias)
+        return self.registry.default_for(intent)
+
+    async def acquire_slot(self, principal: Principal) -> GenerationSlot:
+        key = f"gen:active:{principal.user_id}"
+        count = await self.redis.incr(key)
+        await self.redis.expire(key, 3600)
+        if count > self.settings.generation_max_concurrent:
+            await self.redis.decr(key)
+            raise RateLimited(
+                "Too many concurrent generations",
+                details={"limit": self.settings.generation_max_concurrent},
+                headers={"Retry-After": "30"},
+            )
+        return GenerationSlot(redis=self.redis, key=key)
+
+    async def create_task(
+        self,
+        principal: Principal,
+        spec: GenerationSpec,
+        model: ModelInfo,
+        trace_id: str | None,
+    ) -> dict[str, Any]:
+        task_input = {**spec.task_input, "model": model.alias}
+        return await self.data_layer.create(
+            "agent_task",
+            principal.tenant_id,
+            principal.user_id,
+            {
+                "type": spec.intent,
+                "input": task_input,
+                "status": "running",
+                "trace_id": trace_id,
+            },
+            trace_id=trace_id,
+        )
+
+    async def stream(
+        self,
+        spec: GenerationSpec,
+        principal: Principal,
+        model: ModelInfo,
+        task: dict[str, Any],
+        slot: GenerationSlot,
+        trace_id: str | None,
+    ) -> AsyncIterator[str]:
+        llm = self.require_llm()
+        task_id = str(task["id"])
+        task_uuid = UUID(task_id)
+        queue: asyncio.Queue[QueueItem] = asyncio.Queue()
+        state = {"consumer_closed": False}
+
+        async def producer() -> None:
+            try:
+                prepared = await spec.prepare()
+                parts: list[str] = []
+                index = 0
+                async for delta in llm.stream_chat(
+                    prepared.messages,
+                    model=model,
+                    temperature=self.settings.llm_temperature,
+                    max_tokens=self.settings.llm_max_tokens,
+                ):
+                    parts.append(delta)
+                    if not state["consumer_closed"]:
+                        await queue.put(("token", {"delta": delta, "index": index}))
+                    index += 1
+
+                text = "".join(parts)
+                result = await spec.persist(text, prepared)
+                result_id = str(result["id"])
+                await self._update_task(
+                    task_uuid,
+                    principal.tenant_id,
+                    principal.user_id,
+                    status="completed",
+                    result={"resultId": result_id, "model": model.alias},
+                    trace_id=trace_id,
+                )
+                if not state["consumer_closed"]:
+                    await queue.put(
+                        (
+                            "done",
+                            {
+                                "task_id": task_id,
+                                "result_id": result_id,
+                                "finish_reason": "stop",
+                                "search_degraded": prepared.degraded,
+                            },
+                        )
+                    )
+            except asyncio.CancelledError:
+                await self._update_task(
+                    task_uuid,
+                    principal.tenant_id,
+                    principal.user_id,
+                    status="failed",
+                    result={"error": "cancelled", "message": "Generation cancelled"},
+                    trace_id=trace_id,
+                )
+                raise
+            except AppError as exc:
+                await self._fail(
+                    task_uuid,
+                    principal.tenant_id,
+                    principal.user_id,
+                    exc.code,
+                    exc.message,
+                    trace_id,
+                )
+                if not state["consumer_closed"]:
+                    await queue.put(
+                        (
+                            "error",
+                            {
+                                "code": exc.code,
+                                "message": exc.message,
+                                "retryable": isinstance(
+                                    exc, (UpstreamError, UpstreamTimeout, RateLimited)
+                                ),
+                            },
+                        )
+                    )
+            except Exception:
+                logger.exception("generation failed", extra={"task_id": task_id})
+                await self._fail(
+                    task_uuid,
+                    principal.tenant_id,
+                    principal.user_id,
+                    "internal_error",
+                    "Generation failed",
+                    trace_id,
+                )
+                if not state["consumer_closed"]:
+                    await queue.put(
+                        (
+                            "error",
+                            {
+                                "code": "internal_error",
+                                "message": "Generation failed",
+                                "retryable": False,
+                            },
+                        )
+                    )
+            finally:
+                await slot.release()
+                if not state["consumer_closed"]:
+                    await queue.put(None)
+
+        producer_task = asyncio.create_task(producer())
+        self._tasks.add(producer_task)
+        producer_task.add_done_callback(self._tasks.discard)
+
+        yield encode_sse("meta", {"task_id": task_id, "model": model.alias, "type": spec.intent})
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(
+                        queue.get(), timeout=self.settings.sse_ping_seconds
+                    )
+                except TimeoutError:
+                    yield encode_sse("ping", {})
+                    continue
+                if item is None:
+                    break
+                event, payload = item
+                yield encode_sse(event, payload)
+                if event in {"done", "error"}:
+                    break
+        finally:
+            # The producer is intentionally not cancelled: a disconnected client
+            # must not abort work that will be persisted for later retrieval.
+            state["consumer_closed"] = True
+
+    async def wait_idle(self) -> None:
+        """Wait for all in-flight producer tasks (used by tests and shutdown)."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def _update_task(
+        self,
+        task_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        *,
+        status: str,
+        result: dict[str, Any],
+        trace_id: str | None,
+    ) -> None:
+        try:
+            await self.data_layer.update(
+                "agent_task",
+                task_id,
+                tenant_id,
+                user_id,
+                {"status": status, "result": result},
+                version=None,
+                trace_id=trace_id,
+            )
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("failed to update agent_task", exc_info=True)
+
+    async def _fail(
+        self,
+        task_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        code: str,
+        message: str,
+        trace_id: str | None,
+    ) -> None:
+        await self._update_task(
+            task_id,
+            tenant_id,
+            user_id,
+            status="failed",
+            result={"error": code, "message": message},
+            trace_id=trace_id,
+        )

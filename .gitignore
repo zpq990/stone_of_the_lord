@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local env / secrets
+.env
+.env.local
+backend/.secrets/
+backend/.data/
+
+# Plaintext API key file (must never be committed)
+config/token api.txt
+
+# Local tooling / temp
+.tmp/
+backend/.tmp/
+pytest-of-*/
+.claude/skills/verify-stone/
+pip-build-tracker-*/
+pip-install-*/
+pip-ephem-wheel-cache-*/
+infra/**/data/

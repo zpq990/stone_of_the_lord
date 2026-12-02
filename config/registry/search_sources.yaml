@@ -1,0 +1,10 @@
+# 搜索源注册表（M1：SearXNG 客户端 + Mock；真实服务未安装）
+search_sources:
+  - id: searxng
+    type: searxng
+    base_url: http://127.0.0.1:9563
+    default_engines: [google, bing, duckduckgo]
+
+search_policy:
+  max_results: 5
+  timeout_seconds: 10

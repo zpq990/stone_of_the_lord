@@ -1,0 +1,1830 @@
+# 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
+
+> 版本：v1.1（评审修订稿）
+> 状态：关键决策已确认，待进入 M0 实现
+> 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
+> 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
+
+## 已确认决策汇总
+
+| 决策 | 结论 |
+|---|---|
+| 技术栈 | FastAPI + Next.js + Typer CLI（置信度 88） |
+| API Key 过期 | 固定 7 天 + 重生成续期 |
+| 视频剪辑 Agent | 第二期 |
+| 网关意图路由 | 规则优先 + LLM 兜底（两级） |
+| 多租户/配额 | 预留 tenant/scope 字段 |
+| LLM 密钥纳管 | 引入 LiteLLM（LLM Gateway），一期即用 |
+| 调研/文案输出 | SSE 流式（逐 token） |
+| 写路径一致性 | **方案 A：CRUD 同步写 + 生成异步回传**（事件仅做衍生/通知） |
+| M0 基础设施 | **精简**：进程内事件总线 + PG/Redis/MinIO；NATS/LangGraph/可观测栈后置 |
+| 业务数据读取 | 一期提供逐实体列表/详情/分页 |
+| 账号能力 | 管理员建号 + 登录 + 改密（不做注册/找回） |
+| 事件总线 | M0 进程内 EventBus（接口可替换），M2 换 NATS |
+| 向量库 | pgvector（Qdrant 备选，M1 启用） |
+| Refresh Token | 存 Redis，不建表 |
+| LLM Provider | OpenCode Go（Anthropic Messages API），多模型注册、可按请求切换 |
+| 网络搜索 | **SearXNG（Docker 自建）**，聚合 Google/Bing/DuckDuckGo；零额度成本，预留多 provider 扩展 |
+
+---
+
+## 目录
+
+1. [概述与目标](#1-概述与目标)
+2. [技术选型](#2-技术选型)
+3. [总体架构](#3-总体架构)
+4. [统一登录与身份体系（登录 Agent）](#4-统一登录与身份体系登录-agent)
+5. [网关 Agent（专项）](#5-网关-agent专项)
+6. [数据底层 Agent](#6-数据底层-agent)
+7. [子系统 Agent](#7-子系统-agent)
+8. [Agent 交互与编排模型](#8-agent-交互与编排模型)
+9. [配置与密钥管理（含 LLM Gateway）](#9-配置与密钥管理含-llm-gateway)
+10. [全局约定与规则](#10-全局约定与规则)
+11. [数据模型（ER + 字段级 Schema）](#11-数据模型er--字段级-schema)
+12. [消息事件 Schema（事件总线）](#12-消息事件-schema事件总线)
+13. [接口契约与 OpenAPI 草案](#13-接口契约与-openapi-草案)
+14. [关键时序图](#14-关键时序图)
+15. [安全设计](#15-安全设计)
+16. [可扩展性与性能](#16-可扩展性与性能)
+17. [部署架构](#17-部署架构)
+18. [模块与目录结构](#18-模块与目录结构)
+19. [风险与待确认项](#19-风险与待确认项)
+20. [演进路线](#20-演进路线)
+21. [验收清单](#21-验收清单)
+22. [v1.1 变更记录](#22-v11-变更记录)
+
+---
+
+## 1. 概述与目标
+
+### 1.1 背景
+构建一套**多 Agent 协作系统**，以统一账号体系连接 Web 端与 CLI 端，通过「主系统 Agent（登录/网关/数据底层）+ 子系统 Agent（销售/视频/调研/文案）」协同完成业务。核心诉求：**一套身份、双端接入、Agent 间数据可流转复用、能力可水平扩展**。
+
+### 1.2 设计目标
+- **统一身份**：Web（账号密码）+ CLI（API Key）共用一套鉴权，API Key 7 天过期、可重生成/作废。
+- **Agent 解耦**：各 Agent 独立演进，通过网关与数据底层解耦，新增 Agent 不影响存量。
+- **数据复用**：各子 Agent 产生的数据统一回传数据底层 Agent 归档，供其它 Agent 读取（RAG/检索）。
+- **历史可查**：业务数据落库后提供列表/详情/分页，Web 与 CLI 均可回溯。
+- **可观测**：统一链路追踪、审计、配额，便于治理与计费。
+
+### 1.3 非目标（本次不做）
+- 多租户 SaaS 计费体系（预留字段即可）。
+- 视频实时转码集群、专业剪辑引擎（依赖 ffmpeg/第三方，做编排不做引擎）。
+- 移动端原生 App（CLI + Web 优先）。
+
+### 1.4 核心设计原则
+1. **Agent = 可独立部署的服务**，通过消息总线 + 契约解耦（进程内可降级为本地模块）。
+2. **单一事实来源**：数据一律经数据底层 Agent 落库，其它 Agent 不直连业务库。
+3. **网关做"轻路由 + 强治理"**，不做重业务编排（重编排归编排引擎）。
+4. **安全纵深**：密码哈希、API Key 哈希存储、服务间短期凭证、审计日志四层并重。
+
+---
+
+## 2. 技术选型
+
+### 2.1 技术栈对比结论
+
+| 方案 | 组成 | 置信度 | 适用场景 |
+|---|---|---|---|
+| **主方案** | FastAPI（后端/Agent 编排）+ Next.js（Web UI）+ Typer（CLI） | **88** | Agent 生态成熟优先，前后端各自最优 |
+| 备选一 | 全栈 TS：Next.js + NestJS + Mastra/LangGraph.js | 72 | 前后端共享类型、单一部署单元 |
+| 备选二 | 纯 Python：FastAPI + 服务端渲染 | 60 | 不追求前端 UI 精致度 |
+
+> 说明："前端 UI 优美"由前端框架决定（React/Next.js + 设计系统），与后端语言无关。主方案选 FastAPI 的决定性理由是 **Agent 生态（LangGraph/LangChain/AutoGen）Python-first**。
+
+### 2.2 主方案组件清单
+
+| 层 | 技术 | 选型理由 |
+|---|---|---|
+| Web 前端 | **Next.js 14+ / React 18** | 优美 UI 的最佳载体，SSR + 组件生态 |
+| UI 设计系统 | **Tailwind CSS + shadcn/ui** | 出活快且观感统一，社区公认高质感 |
+| 后端框架 | **FastAPI** | 异步原生，适配 LLM/HTTP/DB 的 I/O 密集负载 |
+| Agent 编排 | **LangGraph**（M1+ 引入；M0 单 Agent 不需要） | 图式编排、流式输出、checkpoint 持久化 |
+| LLM 网关 | **LiteLLM** | 统一纳管多 provider key、模型路由、fallback、配额（见 §9） |
+| 搜索 | **SearXNG（Docker 自建）** | 聚合 Google/Bing/DuckDuckGo，JSON 输出，零 API 额度 |
+| ORM | **SQLAlchemy 2.0 (async)** + Alembic | 成熟稳定 |
+| 数据库 | **PostgreSQL 16**（JSONB 存灵活字段） | OLTP 主库 |
+| 对象存储 | **S3 / MinIO** | 素材、视频、附件 |
+| 向量库 | **pgvector**（Qdrant 备选；M1 启用） | RAG 检索（调研/文案引用历史数据） |
+| 缓存/队列 | **Redis** | 限流、配额、缓存、短队列 |
+| 消息总线 | **NATS JetStream**（M2 引入；M0 用进程内 EventBus，接口可替换） | 事件驱动、Agent 解耦 |
+| CLI | **Typer + Rich** | 参数解析 + 美观终端输出 |
+| 容器/编排 | **Docker + docker-compose（起步）/ K8s（扩展）** | 一致部署 |
+| 配置/密钥 | **文件热重载（起步）→ Nacos/Consul；Vault/云 KMS** | 见 §9 |
+| 可观测 | **OpenTelemetry + Prometheus + Grafana + Loki**（M2；M0 仅结构化日志 + trace_id） | 链路/指标/日志 |
+
+---
+
+## 3. 总体架构
+
+### 3.1 架构分层图
+
+```
+                       ┌────────────────────────────────────────────┐
+                       │             接入层（客户端）                 │
+                       │   Web 浏览器(Next.js)     CLI(Typer)        │
+                       └───────────────┬────────────────────────────┘
+                                       │ HTTPS / JWT / API Key
+                       ┌───────────────▼────────────────────────────┐
+                       │           网关 Agent（南北向唯一入口）        │
+                       │  鉴权前置 · 意图路由 · 限流/熔断 · 流式聚合   │
+                       └───────┬───────────────────┬────────────────┘
+                               │ 内部短期凭证         │
+              ┌────────────────▼─────┐   ┌─────────▼─────────────────┐
+              │   登录 Agent         │   │     编排引擎(LangGraph)     │
+              │ 身份/凭证/密钥生命周期 │   │  主管编排 · 多Agent协作      │
+              └──────────────────────┘   └─────────┬─────────────────┘
+                                                   │
+        ┌──────────────┬──────────────┬────────────┼──────────────┬─────────────┐
+        ▼              ▼              ▼            ▼              ▼             ▼
+  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐
+  │销售行程拜访│  │口播视频剪辑│  │ 问题调研  │  │ 文案编写  │  │  ...新增  │  │ 网络搜索  │
+  │  Agent   │  │  Agent   │  │  Agent   │  │  Agent   │  │  Agent   │  │(外部工具) │
+  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘
+       │             │             │             │            │            │
+       └─────────────┴──────┬──────┴─────────────┴────────────┴────────────┘
+                            │ 领域事件 / 查询契约
+                ┌───────────▼───────────┐
+                │     数据底层 Agent      │
+                │ 同步回传 · 归档 · 检索   │
+                └───────┬───────────────┘
+                        │
+        ┌───────────────┼────────────────┐
+        ▼               ▼                ▼
+   PostgreSQL      MinIO(S3)        pgvector/Qdrant
+   (OLTP 主库)     (对象存储)        (向量检索)
+        │
+        ▼
+   NATS(事件总线)  Redis(缓存/限流)
+
+   ┌──────────────── 配置 / 密钥（独立于网关）────────────────┐
+   │ 配置中心(文件热重载→Nacos/Consul)  Secret(Vault/KMS)     │
+   │  LLM Gateway(LiteLLM) ← LLM key 从 Secret 拉取           │
+   └─────────────────────────────────────────────────────────┘
+```
+
+> **M0 简化**：NATS 以进程内 EventBus 替代，暂不引入 LangGraph 与可观测栈；上图为目标形态，组件按 §20 分阶段落地。
+
+### 3.2 组件职责一览
+
+| 组件 | 定位 | 核心职责 | 是否主系统 |
+|---|---|---|---|
+| 登录 Agent | 身份中枢 | 账号/凭证/密钥全生命周期、服务间认证 | ✅ 主 |
+| 网关 Agent | 南北向唯一入口 | 鉴权前置、意图路由、限流熔断、流式聚合 | ✅ 主 |
+| 数据底层 Agent | 数据中枢 | 统一写入、归档、统一模型、检索/RAG | ✅ 主 |
+| 编排引擎 | 执行器 | 多 Agent 任务编排、流式、checkpoint | ✅ 主（M1+ 基础设施） |
+| LLM Gateway（LiteLLM） | 模型能力层 | 纳管 LLM key、模型路由、fallback、配额 | ✅ 主（基础设施） |
+| 销售行程拜访 Agent | 业务子 Agent | 名片/行程/拜访/计划 | ❌ 子 |
+| 口播视频剪辑 Agent | 业务子 Agent | 素材整合→脚本→成片/剪辑（二期） | ❌ 子 |
+| 问题调研 Agent | 业务子 Agent | 数据+网络→调研报告 | ❌ 子 |
+| 文案编写 Agent | 业务子 Agent | 数据+网络→文案 | ❌ 子 |
+| 网络搜索工具 | 外部能力 | 联网检索（自建 SearXNG 聚合 Google/Bing/DuckDuckGo，供调研/文案 Agent 调用） | 外部（自建） |
+
+---
+
+## 4. 统一登录与身份体系（登录 Agent）
+
+> 登录 Agent = **统一身份与凭证服务**，是"一套登录体系"的落点。网关与所有子 Agent 的鉴权均委托给它。
+
+### 4.1 身份模型
+
+```
+User（账号）
+ ├─ id, username(唯一), email, password_hash, status(active/disabled)
+ ├─ role（admin / user）
+ └─ 关联：ApiKey、各业务实体（通过数据底层）
+
+ApiKey（CLI 凭证）
+ ├─ id, user_id, name（备注名）
+ ├─ key_prefix（sk- 前 8 位，仅展示）
+ ├─ key_hash（SHA-256，完整 key 绝不落库）
+ ├─ scopes（权限范围，如 sales:rw, video:rw）
+ ├─ status（active / revoked）
+ ├─ expires_at（创建时刻 + 7 天）
+ ├─ last_used_at（审计）
+ └─ created_at
+```
+
+### 4.2 Web 账号密码登录
+
+1. `POST /api/v1/auth/login` → 校验 `password_hash`（**Argon2id**，优于 bcrypt）。
+2. 签发 **Access Token（JWT，15 分钟）** + **Refresh Token（httpOnly Cookie，7 天）**。
+3. 网关校验 Access Token；过期用 Refresh Token 换新（`POST /api/v1/auth/refresh`）。
+4. 登出：Refresh Token 加入黑名单/服务端状态置失效（`POST /api/v1/auth/logout`）。
+5. 修改密码：`POST /api/v1/auth/change-password`，校验旧密码 → 更新 Argon2id → 作废该用户全部 Refresh Token（强制重新登录）；API Key 属独立凭证，不受影响。
+6. 账号由管理员创建（seed/管理命令），一期不提供自助注册与找回密码。
+
+### 4.3 CLI API Key 机制（核心需求）
+
+| 需求 | 设计 |
+|---|---|
+| **7 天过期** | `expires_at = created_at + 7d`；校验时硬判过期，返回 `401 api_key_expired` |
+| **重生成** | 账号管理页点「重新生成」→ 签发新 key，**旧 key 立即置 `revoked`** |
+| **作废** | 账号管理页点「作废」→ `status=revoked`，**立即失效**，不可恢复 |
+| **多 Key 支持** | 同账号多把 key（不同设备/不同 scope），各自独立过期与作废 |
+| **只显示一次** | 生成时仅返回完整明文一次，此后仅显示 `key_prefix` |
+
+CLI 调用约定：`Authorization: Bearer sk-xxxxxxxx`（或 `X-API-Key` 头）。
+
+### 4.4 凭证类型与生命周期
+
+| 凭证 | 形态 | 有效期 | 校验方式 |
+|---|---|---|---|
+| Access Token | JWT（RS256） | 15 分钟 | 网关验签 + 检查 `exp` |
+| Refresh Token | 不透明随机串（256bit） | 7 天 | Redis/DB 查状态 |
+| API Key | `sk-` + 32 字节 base62 | 固定 7 天 | 实时查库 + ≤60s 缓存 |
+
+**JWT claims**：`sub`(user_id)、`tenant_id`、`role`、`scopes`、`iat`、`exp`、`jti`。
+
+### 4.5 API Key 生命周期流程
+
+```
+生成：
+  生成明文 sk-{32字节随机} → key_hash = SHA256(明文)
+  → 落库(name, key_prefix, key_hash, scopes, expires_at = now + 7d)
+  → 响应仅返回一次明文
+
+校验（introspect）：
+  提取 key → 计算 SHA256 → 查库
+  → 校验 status == active
+  → 校验 expires_at > now
+  → 校验 scopes ⊇ 请求所需 scope
+  → 节流更新 last_used_at
+  → 返回 { active, sub, tenant_id, scopes, token_type: "apikey" }
+
+作废：status = revoked（校验走实时查库 + ≤60s 缓存，立即生效）
+
+重生成（rotate）：签发新 key → 旧 key 置 revoked（同账号可多 key 并存，各自独立）
+```
+
+### 4.6 内部令牌校验契约（供网关/各 Agent 复用）
+
+`POST /internal/auth/introspect`（内网，服务间调用，service JWT 鉴权；不对外暴露）
+
+```jsonc
+// 请求
+{ "token": "<jwt | apikey>" }
+
+// 响应
+{
+  "active": true,            // false 时带 reason
+  "sub": "uuid",             // user_id
+  "tenant_id": "uuid",
+  "role": "user",
+  "scopes": ["sales:rw"],
+  "token_type": "jwt",       // jwt | apikey
+  "exp": 1750000000,
+  "reason": null             // expired | revoked | disabled | invalid
+}
+```
+
+### 4.7 scopes 枚举
+
+| scope | 含义 | 使用方 |
+|---|---|---|
+| `account:rw` | 账号/API Key 管理 | Web 账号管理 |
+| `sales:rw` | 销售行程拜访 | 销售 Agent |
+| `research:rw` | 问题调研 | 调研 Agent |
+| `copywriting:rw` | 文案编写 | 文案 Agent |
+| `video:rw` | 视频剪辑（二期） | 视频 Agent |
+| `data:read` | 读数据底层（RAG/检索） | 各 Agent 内部 |
+| `admin:*` | 全量管理 | 管理员 |
+
+**默认策略**：Web 登录按 `role` 授全量业务 scope；CLI Key 由用户生成时勾选 scope，缺省 = `["sales:rw","research:rw","copywriting:rw"]`。
+
+**授予规则**：
+
+- 普通用户可勾选 `sales:rw`、`research:rw`、`copywriting:rw`；**不可授予** `data:read`（仅服务身份）与 `admin:*`。
+- 管理员可授予 `admin:*`；创建 Key 时服务端校验「请求 scopes ⊆ 主体可授予集合」，越权返回 403 `insufficient_scope`。
+- API Key 的 scope 只缩不放：新增能力需要用户重新生成 Key 才能获得。
+
+**端点 → 所需 scope（网关鉴权依据）**
+
+| 端点 | 所需 scope |
+|---|---|
+| `/api/v1/agents/sales/**` | `sales:rw` |
+| `/api/v1/agents/research/**` | `research:rw` |
+| `/api/v1/agents/copywriting/**` | `copywriting:rw` |
+| `/api/v1/agents/video/**` | `video:rw`（二期） |
+| `/api/v1/apikeys/**`、`/api/v1/auth/change-password` | `account:rw` |
+| `/api/v1/auth/me` | 仅需认证（不校验 scope，便于仅含业务 scope 的 CLI Key 查询状态） |
+| `/api/v1/files/**` | 任一业务 scope（sales/research/copywriting） |
+| `/api/v1/tasks/**`、`/api/v1/stream/**` | 按任务所属意图的 scope，并校验 `user_id` 归属 |
+| `/internal/**` | service JWT（走服务间认证，不校验用户 scope） |
+
+### 4.8 服务间认证（Agent ↔ Agent）
+
+网关、子 Agent、数据底层 Agent 之间的内部调用不使用用户凭证，改用登录 Agent 签发的短期服务凭证：
+
+- 起步：内部网络 + **service JWT**（RS256，5 分钟，登录 Agent 签发给服务身份，`sub=service_id`）。
+- 生产升级：**mTLS**（服务持有证书，网关/数据底层做双向校验）。
+- 签名密钥入 KMS/Vault，不硬编码。
+- 登录 Agent 维护**服务身份表**（client_id + 签名密钥），对内网开放 `POST /internal/auth/introspect`（OAuth2 风格），避免每家重复实现 JWT 校验。
+
+### 4.9 安全要点
+- 密码：Argon2id；API Key：SHA-256 哈希存储，明文只在生成时出现一次。
+- 登录限流：Redis 滑动窗口（如 5 次/分钟/IP+账号）。
+- 失败审计：登录失败、Key 生成/作废、令牌换发全部落审计日志。
+- Key 撤销即时性：校验路径统一走「实时查库 + 短缓存（≤60s）」+ Pub/Sub 失效广播，作废秒级生效。
+
+---
+
+## 5. 网关 Agent（专项）
+
+### 5.1 定位与边界
+
+网关回答两个问题：**"谁在调用"**（鉴权/限流/配额）与 **"调用什么能力"**（意图路由/分发/聚合）。它只做**接入 + 治理 + 轻路由**。
+
+| 做 ✅ | 不做 ❌ |
+|---|---|
+| 鉴权前置、限流、配额、熔断、超时 | 领域业务逻辑（名片录入、写文案） |
+| 意图识别与路由（两级） | 重编排（多步任务编排归 LangGraph） |
+| 协议转换（REST/SSE ↔ 内部调用） | 数据存储（归数据底层 Agent） |
+| 流式聚合、任务分发 | 凭证签发（归登录 Agent，网关只校验） |
+| 审计、链路追踪、指标 | 配置/密钥管理（归配置中心 / Secret / LLM Gateway，见 §9） |
+
+### 5.2 请求生命周期全景（Pipeline）
+
+```
+请求进入
+   │
+   ▼
+[0] 入口：TLS 终止 → 生成/透传 trace_id
+   │
+   ▼
+[1] 鉴权前置 ──► 登录Agent.introspect ──► 换取内部短期凭证
+   │              (结果缓存 ≤60s；作废走失效广播，秒级生效)
+   ▼
+[2] 限流/配额 ──► Redis 令牌桶 / 滑动窗口
+   │
+   ▼
+[3] 意图路由 ──► 规则层命中? ──► 否 ──► LLM兜底(conf≥0.6)?
+   │                                      │否
+   │                                      └──► general/澄清
+   ▼
+[4] 任务分发（按"耗时模式"三选一）
+   ├─ 同步：直连子 Agent / 编排 → JSON
+   ├─ 流式：SSE token 流（文案/调研生成）
+   └─ 异步：入队 → 202 {task_id}（视频，二期）
+   │
+   ▼
+[5] 响应 / 流式聚合（多流汇聚 + 心跳 + 背压）
+   │
+   ▼
+[6] 审计/可观测（全程异步记录，trace_id 贯穿）
+```
+
+对应伪代码骨架：
+
+```python
+async def handle(request) -> Response:
+    trace_id = new_or_extract_trace(request)      # [0]
+    with span("gateway.handle", trace_id):
+        auth = await authenticate(request)         # [1] 401 on fail
+        if not auth.active:
+            return JSON401(auth.reason)
+
+        if not await rate_limit(auth):             # [2] 429
+            return JSON429()
+
+        intent, layer = await route(auth, body)    # [3]
+
+        mode = response_mode(intent)               # [4]
+        if mode == SYNC:    return await dispatch_sync(intent, auth, body)
+        if mode == STREAM:  return await dispatch_stream(intent, auth, body)
+        if mode == ASYNC:   return JSON202(await enqueue(intent, auth, body))
+```
+
+### 5.3 鉴权前置（阶段 1）
+
+```python
+async def authenticate(request):
+    token = extract_token(request)          # Bearer / X-API-Key / Cookie(Refresh)
+    h = sha256(token)
+    if (cached := cache.get(f"introspect:{h}")):
+        return cached                        # 命中缓存，跳过网络
+    result = await login_agent.introspect(token)   # 内网 service JWT 调用
+    if result.active:
+        cache.set(f"introspect:{h}", result, ttl=60)
+    return result
+```
+
+- **token 提取顺序**：`Authorization: Bearer`（JWT 或 API Key）→ `X-API-Key` → Cookie（仅 Web 的 Refresh 换发场景）。
+- **结果降级**：introspect 成功后，把用户凭证降级/换发为内部短期凭证（service JWT 或透传 `sub/tenant_id/scopes` claims），下游 Agent 不再回查用户库。
+- **撤销即时性 vs 缓存权衡**：写缓存 TTL=60s 带来"作废后最长 60s 生效"窗口。方案：登录 Agent 作废/重生成 key 时通过 Redis Pub/Sub 广播 `key.revoked`，网关订阅后**立即删缓存** → 秒级生效；TTL=60s 兜底保证广播丢失也能收敛。
+
+**失败映射**：
+
+| introspect 结果 | HTTP 响应 |
+|---|---|
+| `active=false, reason=invalid` | 401 无效凭证 |
+| `reason=expired` | 401 `api_key_expired`（CLI 提示重新生成） |
+| `reason=revoked` | 401 已作废 |
+| `reason=disabled` | 403 账号禁用 |
+| `scopes` 不含所需 | 403 权限不足 |
+
+> 各失败场景的机器可读 `code` 与响应体格式见 §13.5。
+
+### 5.4 限流 / 配额 / 熔断（阶段 2）
+
+**限流维度与算法**：
+
+| 维度 | 算法 | 默认阈值（可配） |
+|---|---|---|
+| 登录接口 | 滑动窗口 / IP+账号 | 5 次/分钟 |
+| API Key / 用户 | 令牌桶 / user_id | 60 req/min |
+| 全局 Agent | 令牌桶 / intent | 按容量 |
+| IP（未认证） | 滑动窗口 | 30 req/min |
+
+- 实现：Redis `INCR + EXPIRE`（滑动窗口）或 Lua 脚本（令牌桶）。
+- 超限返回 `429` + `Retry-After` 头 + `X-RateLimit-*` 头。
+
+**熔断器（下游 Agent）**：状态机 `CLOSED → OPEN → HALF_OPEN → CLOSED`
+
+- 阈值：下游连续失败 ≥N 次（如 5）或错误率 ≥50%（时间窗内）→ 打开熔断，快速失败。
+- 降级响应：返回 503 + 缓存兜底（若有）或友好错误，避免雪崩。
+- HALF_OPEN：允许少量探测请求，成功则关闭，失败则重新 OPEN。
+
+### 5.5 两级意图路由（阶段 3）
+
+**意图枚举**：`sales / research / copywriting / video / query / general`
+
+**规则层（配置驱动，可热更新，不硬编码）**：
+
+```yaml
+rules:
+  - intent: sales
+    priority: 1
+    patterns: ["拜访", "名片", "行程", "客户", "跟进", "拜访计划", "开拓"]
+  - intent: research
+    priority: 2
+    patterns: ["调研", "报告", "竞品", "市场分析", "行业研究", "对比"]
+  - intent: copywriting
+    priority: 3
+    patterns: ["文案", "朋友圈", "标题", "推文", "slogan", "脚本", "广告语"]
+  - intent: video
+    priority: 4
+    patterns: ["视频", "剪辑", "口播", "成片", "字幕", "配音"]
+  - intent: query
+    priority: 5
+    patterns: ["查", "搜", "找", "历史", "数据"]
+```
+
+**冲突处理**：最长匹配优先；多命中取优先级高者。
+
+**LLM 兜底层（结构化输出 + 缓存 + 超时）**：
+
+```
+你是意图路由分类器。根据用户输入，只输出一个合法 JSON：
+{"intent":"sales|research|copywriting|video|query|general","confidence":0.0~1.0}
+规则：
+1. intent 只能取上述 6 个枚举之一，不得输出其他值。
+2. 不确定时 confidence < 0.6 且 intent = "general"。
+用户输入：{user_input}
+```
+
+```python
+async def llm_classify(text):
+    r = await llm.chat(
+        system=CLASSIFIER_PROMPT,
+        user=text,
+        response_format={"type": "json_schema", ...}  # 强约束枚举
+    )
+    return {"intent": r.intent, "confidence": r.confidence}
+```
+
+- **防幻觉**：用 `json_schema` / function calling 约束输出，只允许 6 个枚举值。
+- **结果缓存**：对相同/相似输入缓存分类结果（可选，降低重复调用成本）。
+- **超时降级**：LLM 超时（如 500ms）或不可用 → 直接落 `general`，**绝不阻塞请求**。
+- **阈值**：`confidence ≥ 0.6` 才信任；否则转 `general`。
+
+> 分类器走 LiteLLM，默认使用注册表中的轻量模型（当前 `llm/deepseek-v4-pro`），超时 500ms 落 `general`。
+
+**路由决策伪代码**：
+
+```python
+def route(user_input: str) -> Intent:
+    hit = rule_match(user_input)              # 第一级：规则（0ms / 0 成本）
+    if hit is not None:
+        return hit
+    r = llm_classify(user_input)              # 第二级：LLM 兜底
+    if r["confidence"] >= 0.6:
+        return r["intent"]
+    return Intent.GENERAL                     # 低置信：转通用/澄清
+```
+
+**闭环收敛**：每次路由记录 `{trace_id, input, layer(rule|llm), intent, confidence}`，将 LLM 判对的高频长尾表达**回填规则表**，逐步做到"规则为主、LLM 兜底"。
+
+### 5.6 任务分发：三种响应模式（阶段 4）
+
+> 关键细化：**不是所有请求都走同一套响应方式**。
+
+| 模式 | 适用 | 耗时 | 网关行为 | 典型 |
+|---|---|---|---|---|
+| **同步 SYNC** | CRUD、查询 | <1s | 直连子 Agent，返回 JSON | 录入名片、查历史 |
+| **流式 STREAM** | LLM 生成类 | 5–30s | SSE 返回 token 流，边生成边推 | 文案、调研报告 |
+| **异步 ASYNC** | 重计算/渲染 | 分钟级 | 入队，返回 `202 {task_id}`，轮询/SSE 进度 | 视频剪辑（二期） |
+
+**判定依据**：由意图 + 端点类型共同决定（如 `copywriting`→STREAM、`video`→ASYNC、`sales`→SYNC）。
+
+> ✅ 已确认：调研/文案改为 **SSE 流式**（逐 token 输出，体验优于"提交任务等结果"）；视频剪辑仍保留异步任务。详见 §13。
+
+### 5.7 协议转换与流式聚合（阶段 5）
+
+**REST ↔ 内部调用**：
+- 同步请求：网关把 REST 调用转发为内部 RPC（M0 进程内调用/HTTP 直连）到子 Agent。
+- 数据写入：子 Agent 调用数据底层同步写接口落库（网关不参与存储）。
+- 事件：落库后发布领域事件，仅用于索引/通知（M0 进程内，M2 NATS）。
+
+**SSE 多流聚合**：
+
+```
+编排引擎 / 子 Agent ──(进度事件)──► 事件总线 ──► 网关订阅 ──► SSE 推给客户端
+```
+
+> 事件总线 M0 为进程内实现，M2 换 NATS。
+
+- **多流汇聚**：一个任务可能产生多个子流（如"取数 → 写脚本 → 生成"），网关按 `task_id` 汇聚成单条 SSE。
+- **心跳保活**：无数据时每 15s 发 `: ping`，防代理/浏览器断连。
+- **背压**：下游生产快于客户端消费时，网关缓冲或丢弃可丢失的进度（保留关键状态）。
+- **客户端断连**：取消该通道订阅，**任务继续跑**，结果落库后可查（不因断连丢失工作）。
+
+> SSE 帧格式（`meta/token/ping/done/error`）、落库时机与断连语义见 §13.6。
+
+### 5.8 错误处理与降级矩阵
+
+| 故障点 | 响应 | 降级策略 |
+|---|---|---|
+| 鉴权失败 | 401/403 | 无 |
+| 限流 | 429 + Retry-After | 无 |
+| 意图路由 LLM 超时/不可用 | — | 落到 `general`，不阻塞 |
+| 子 Agent 熔断 | 503 | 缓存兜底 / 友好提示 |
+| 子 Agent 超时 | 504 | 转异步任务或重试一次 |
+| 编排引擎异常 | 502 | 记录 trace，返回可重试错误 |
+| 流式中断 | SSE `error` 事件 | 已推送片段由客户端保留；任务标记 failed，可重试 |
+
+### 5.9 可观测（阶段 6，贯穿全程）
+
+- **trace_id**：入口生成（或透传 W3C `traceparent`），注入 HTTP header 与事件 `trace_id` 字段，全链路打通。
+- **结构化日志**：`{ts, level, trace_id, user_id, intent, layer, status, latency_ms}`。
+- **核心指标（Prometheus）**：
+
+| 指标 | 说明 |
+|---|---|
+| `gateway_requests_total{method,intent,status}` | 请求量 |
+| `gateway_request_duration_ms{intent}` | 延迟分位 |
+| `gateway_auth_duration_ms` / `_cache_hit_ratio` | 鉴权耗时/缓存命中 |
+| `gateway_rate_limit_rejected_total{scope}` | 限流拒绝 |
+| `gateway_route_layer_total{layer=rule\|llm\|fallback}` | 路由层级分布（收敛观察） |
+| `gateway_circuit_breaker_state{agent}` | 熔断状态 |
+| `gateway_sse_active_connections` | 活跃 SSE 连接数 |
+
+> **分阶段**：M0 先落地 trace_id 贯穿 + 结构化日志 + 基础计数；Prometheus/Grafana/Loki 指标栈 M2 引入。
+
+### 5.10 无状态与水平扩展
+
+- 网关**无状态**（状态全在 Redis/DB），可多副本 + LB 水平扩展。
+- **SSE 会话亲和性**：流式请求需粘性路由（`task_id` 哈希到同一实例），或把流式状态外置到 Redis 以支持任意实例接管。
+- 配置（规则表、阈值）走配置中心，多实例一致热更新。
+
+---
+
+## 6. 数据底层 Agent
+
+> 数据底层 Agent = **统一数据中枢**，是"其它 Agent 数据统一写入、存档"的落点，也是 RAG 检索的事实来源。
+
+### 6.1 核心职责
+1. **统一写入**：提供同步写接口供各 Agent 落库（强一致）；并订阅领域事件，用于衍生数据（向量索引）与跨 Agent 通知。
+2. **统一模型**：定义跨 Agent 的规范实体与 schema，消解各 Agent 数据孤岛。
+3. **检索服务**：提供结构化查询 + 向量检索（RAG），供调研/文案/视频 Agent 复用历史数据。
+4. **对象存储管理**：素材、视频、附件归档（MinIO/S3），记录元数据与引用关系。
+5. **审计/溯源**：所有数据变更带 `actor + timestamp + trace_id`。
+
+### 6.2 写入模型（方案 A：CRUD 同步 + 生成异步）
+
+两条通道职责分离，**事件不承载关键业务数据**：
+
+| 通道 | 用途 | 一致性 | 实现 |
+|---|---|---|---|
+| 同步写 | CRUD、生成结果落库 | 强一致 | Agent/网关调用 `/internal/data/*`，数据底层直接写 PG |
+| 领域事件 | 向量索引、通知、跨 Agent 触发 | 最终一致 | 业务数据 commit 后发布；M0 进程内 EventBus，M2 换 NATS |
+
+写入流程：
+
+```
+子 Agent 处理完成
+      │ 调用数据底层同步写接口（service JWT + user_id）
+      ▼
+数据底层落库 PostgreSQL / MinIO
+      │ commit 成功
+      ▼
+发布领域事件（如 customer_card.created）
+      │ 消费者幂等处理（event_id 去重）
+      ▼
+pgvector 索引更新 / 其它 Agent 响应 / 审计
+```
+
+- **事件可丢弃**：事件只描述「已落库的事实」，丢失不影响业务正确性；索引由定时全量/增量重建兜底。
+- **幂等**：消费者以 `event_id` 去重，重复消费不产生脏数据。
+- **顺序**：同实体事件带 `version`，按版本顺序处理。
+- **回放**：`event_log` 保留全量事件，支撑索引重建与审计。
+- **隔离**：数据底层所有读写强制注入 `user_id` 过滤，禁止裸查询。
+
+### 6.3 统一数据模型（核心实体）
+
+| 实体 | 来源 | 关键字段 |
+|---|---|---|
+| `customer_card` 客户名片 | 销售 Agent | 姓名/公司/电话/微信/职位/标签 |
+| `visit_plan` 拜访行程 | 销售 Agent | 客户、时间、地点、目的 |
+| `visit_record` 拜访记录 | 销售 Agent | 客户、结果、跟进项、附件 |
+| `material` 素材 | 用户上传 + 各 Agent | 类型(图/音/文/视频)、存储 key、来源 |
+| `video_task` 视频任务 | 视频 Agent | 输入素材、脚本、成片 key、状态 |
+| `research_report` 调研报告 | 调研 Agent | 主题、结论、引用来源、markdown |
+| `copywriting` 文案 | 文案 Agent | 用途、正文、风格、引用来源 |
+| `agent_task` 编排任务 | 编排引擎 | 类型、输入、状态、结果、trace_id |
+| `event_log` 事件日志 | 数据底层 | event_id、聚合类型、payload、版本 |
+
+字段级 schema 见 §11。
+
+### 6.4 存储分层
+
+| 数据 | 存储 | 说明 |
+|---|---|---|
+| 结构化业务数据 | PostgreSQL | JSONB 存灵活字段 |
+| 文件/视频/素材 | MinIO/S3 | 大对象，DB 只存元数据与 key |
+| 语义检索向量 | pgvector/Qdrant | RAG，供调研/文案/视频引用 |
+| 缓存/配额/限流 | Redis | 热数据 |
+| 事件流 | M0：进程内 EventBus + `event_log` 表；M2：NATS JetStream | Agent 解耦与回放 |
+
+---
+
+## 7. 子系统 Agent
+
+> 每个子 Agent 均遵循统一骨架：**输入契约 → 处理（可调 LLM/搜索/ffmpeg）→ 同步写入数据底层 → 发布领域事件（衍生/通知）→ 返回结果**。数据一律经数据底层 Agent 读写，不直连业务库；生成类在流式输出结束后同步落库；LLM 调用统一走 LiteLLM，不持 key。
+
+### 7.1 销售行程拜访 Agent
+
+| 项 | 内容 |
+|---|---|
+| **职责** | 客户名片录入、拜访行程管理、拜访情况记录、开展计划 |
+| **输入** | 用户录入的名片（文本/图片 OCR）、行程安排、拜访反馈 |
+| **核心能力** | 名片 OCR/结构化、行程 CRUD、拜访记录、基于历史生成"开展计划"（下一步建议） |
+| **输出/回传** | `customer_card`、`visit_plan`、`visit_record` → 同步写入数据底层，成功后发布事件（索引/通知） |
+| **读依赖** | 从数据底层读取客户历史、拜访历史（生成计划时） |
+| **LLM 用法** | 名片字段抽取、拜访纪要摘要、"开展计划"生成 |
+
+### 7.2 口播视频剪辑 Agent（二期）
+
+| 项 | 内容 |
+|---|---|
+| **职责** | 将已知数据整合后制作视频或剪辑；数据来自数据底层或用户上传 |
+| **输入** | 用户上传素材（图片/音频/视频）或数据底层的历史素材/客户数据 |
+| **核心能力** | 素材整合 → 生成口播脚本 → 配音/字幕 → 成片/剪辑（调 ffmpeg/第三方） |
+| **输出/回传** | `video_task`、成片文件入 MinIO → 同步写入数据底层 + 事件通知 |
+| **读依赖** | 数据底层（素材、历史脚本、客户资料） |
+| **LLM 用法** | 口播脚本撰写、分镜/字幕生成、素材挑选 |
+| **注** | 重活（渲染/转码）走异步队列 + ffmpeg 子进程，不阻塞请求 |
+
+### 7.3 问题调研 Agent
+
+| 项 | 内容 |
+|---|---|
+| **职责** | 已知数据 + 网络搜索经验信息 → 整合为调研报告 |
+| **输入** | 调研主题 + 已知数据（可来自数据底层或用户提供） |
+| **核心能力** | 联网搜索、信息去重/校验、结构化归纳、生成 markdown 报告（含引用） |
+| **输出/回传** | `research_report` → 流结束后同步写入数据底层（`done` 前完成），发布事件用于索引 |
+| **读依赖** | 数据底层（历史数据做 RAG）+ 网络搜索工具 |
+| **LLM 用法** | 检索增强生成（RAG）、多源信息整合、结论归纳 |
+
+### 7.4 文案编写 Agent
+
+| 项 | 内容 |
+|---|---|
+| **职责** | 已知数据 + 网络搜索经验信息 → 编写用户所需文案 |
+| **输入** | 文案用途/风格/受众 + 已知数据（数据底层或用户提供） |
+| **核心能力** | 联网补充信息、风格适配、多版本生成、字数/平台适配 |
+| **输出/回传** | `copywriting` → 流结束后同步写入数据底层（`done` 前完成），发布事件用于索引 |
+| **读依赖** | 数据底层（RAG 引用历史素材/客户数据）+ 网络搜索工具 |
+| **LLM 用法** | 生成式文案、风格迁移、平台化改写 |
+
+---
+
+## 8. Agent 交互与编排模型
+
+### 8.1 通信模式
+- **请求-响应**：网关 → 子 Agent → 数据底层的同步调用（CRUD 强一致、生成结果落库）。
+- **事件驱动**：业务落库后发布领域事件，仅用于衍生数据与通知（可丢、可重放）。
+- **流式推送**：LLM token 流、视频任务进度，经网关 SSE/WebSocket 推给前端/CLI。
+
+### 8.2 编排模型（LangGraph）
+- 简单任务：网关直接路由到单 Agent。
+- 复杂任务（跨 Agent 协作，如"用销售数据做一段口播视频"）：
+  1. 网关识别意图 → 交给编排引擎。
+  2. 编排引擎构建**图**：`数据底层取数 → 视频 Agent 写脚本 → 视频 Agent 合成 → 回传数据底层`。
+  3. 支持 checkpoint（断点续跑）、流式进度、失败重试。
+
+### 8.3 Agent 调用协议约定
+- **幂等**：写操作支持 `Idempotency-Key` 请求头；Redis 保存 24h，重复请求返回原响应（见 §13.5）。
+- **异步任务**：耗时任务返回 `task_id`，通过轮询或 SSE 取进度。
+- **契约版本化**：接口契约集中管理（见 §13），前后向兼容变更需评审。
+
+---
+
+## 9. 配置与密钥管理（含 LLM Gateway）
+
+### 9.1 直接结论
+1. **配置管理 ≠ 网关职责**。网关是"流量入口"，不是"配置中枢"；把配置塞进网关会制造"上帝组件"。
+2. **LLM 密钥等敏感配置统一纳管，但放「Secret + 独立 LLM Gateway」，不放网关，更不放子 Agent 各自持有**。
+3. **动态新增配置**用「命名空间隔离 + 能力注册表」解决，新增能力/密钥/领域配置都不经过网关。
+
+### 9.2 三层分离：三类配置，三种归宿
+
+| 类别 | 例子 | 归宿 |
+|---|---|---|
+| **密钥类** | LLM API key、第三方凭证、DB 密码、JWT 签名私钥 | **Secret 管理**（Vault / 云 Secret Manager / KMS） |
+| **平台公共配置** | LLM 端点、模型名、默认温度、搜索源白名单、全局开关 | **配置中心**（起步文件热重载 → 生产 Nacos/Consul） |
+| **领域配置** | 销售"客户来源"枚举、调研"引用格式"、文案"平台字符上限" | 配置中心**各自 namespace**，子 Agent 自管 |
+| **网关自身配置** | 路由规则、限流阈值、意图关键词、熔断参数 | 配置中心**网关 namespace**，网关自管 |
+
+> 判断准则：**"谁消费，谁订阅；敏感与否决定进不进 Secret"。**
+
+**三问决策规则**（配置来了先问三句）：
+1. **是密钥/凭证吗？**（密码、token、私钥、API key）→ 是 → **Secret 管理**，结束。
+2. **是 LLM / Embedding 模型的调用配置吗？**（provider、模型名、模型 key、fallback、配额）→ 是 → **LiteLLM**（key 由它从 Secret 拉取），结束。
+3. **是普通配置吗？**（端点、参数、开关、路径、枚举）→ 谁消费放谁的 namespace → **配置中心**，结束。
+
+**常见配置归类速查**：
+
+| 具体配置 | 非敏感部分 | 敏感部分 | 最终归宿 |
+|---|---|---|---|
+| 第三方 API（非 LLM：搜索/地图/支付） | 端点、参数、白名单 | API key/token | 端点→能力注册表；key→Secret |
+| 自建搜索（SearXNG） | 内网地址、引擎列表、超时、结果数 | — | 能力注册表（无 key） |
+| 第三方 API（LLM/Embedding 类） | provider、模型名、fallback | API key | LiteLLM（key 从 Secret 拉） |
+| 数据库连接 | host/port/db/连接池 | 密码 | 参数→数据底层 namespace；密码→Secret，运行期拼 DSN |
+| 对象存储（MinIO） | 端点、桶名 | access/secret key | 参数→数据底层 namespace；密钥→Secret |
+| 文件路径（日志/存储桶/本地路径） | 路径本身 | — | 配置中心各自 namespace / 环境变量 |
+| 网关路由/限流/关键词 | 全部非敏感 | — | 网关 namespace |
+
+### 9.3 LLM Gateway（LiteLLM）
+
+**三种做法对比**：
+
+| 做法 | 评价 |
+|---|---|
+| 放网关 | ❌ 职责错位，网关不该持有业务密钥，且职责会失控膨胀 |
+| 子 Agent 各自持有 | ❌ key 分散、难审计/轮换/统一配额、成本不可控、换 provider 要改 N 处 |
+| **独立 LLM Gateway（推荐）** | ✅ key 只在一处、统一轮换/审计/计费/限流、模型路由 + 多 provider fallback |
+
+**推荐实现**：
+- **优先用现成**：**LiteLLM**（Python 原生、兼容 OpenAI 协议、多 provider 网关）、OpenRouter、One API。后端是 Python，LiteLLM 天然契合。
+- 所有子 Agent **不接触任何 LLM key**，统一调 LLM Gateway 的"模型名"（如 `llm/deepseek-v4-pro`、`llm/gpt-6-luna`）。
+- LLM Gateway 负责：key 存储（从 Secret 拉取）、模型路由、配额、限流、fallback、成本核算、审计。
+- **边界（重点）**：LiteLLM 只纳管 LLM/Embedding 模型，**不是通用配置/密钥中心**——非 LLM 的第三方 API、DB 配置、文件路径一律不进它。
+
+**一期落地（OpenCode Go）**：
+
+- 端点：`https://opencode.ai/zen/go`（**Anthropic Messages API**，请求需携带 `x-opencode-session` 会话头与 `anthropic-version`）；后端适配器负责转换，业务只调统一接口。
+- LiteLLM 适配器仍按 **OpenAI 兼容协议**接入（端口 9564），作为备选 provider。
+- 密钥：`OPENCODE_API_KEY` 放 `.env` / Secret，**不入库、不进 `config/`、不进版本库**。（当前 `config/token api.txt` 中的明文 key 建议迁入 `.env` 后删除该文件；若曾外传，需轮换。）
+- 模型注册：同一 provider 下登记多个模型（`deepseek-v4-pro`、`gpt-6-luna`、`kimi-k3` 等），业务只认 `llm/<model>` 能力名，换模型不改业务代码。
+- 默认模型：意图分类与轻量任务用较快/便宜的模型；调研/文案默认 `llm/deepseek-v4-pro`，请求可用 `model` 字段覆盖（白名单校验）。
+- 模型自选：一期先固定默认；M1 开放 `GET /api/v1/models` 与前端选择器，用户只能选注册表内已启用的模型。
+
+**生产演进**：
+- LiteLLM 集群 + Vault 注入密钥，多 provider 配置为 fallback 链（如 OpenCode Go → 备用 provider）。
+
+### 9.4 配置中心选型（务实：不过度设计）
+
+| 阶段 | 方案 |
+|---|---|
+| **单机起步（docker-compose）** | 进程内**分层目录 + 文件 watch 热重载**（`config/{gateway,sales,research,...}/*.yaml`），不引入独立配置中心 |
+| **多实例/生产** | 抽象出**统一配置接口**后，无痛切换 **Nacos 或 Consul + etcd**（订阅变更、灰度、回滚） |
+
+> 关键：**先定义"配置加载器"接口**（`get(namespace, key)` / `subscribe(namespace, callback)`），起步用文件实现，生产换 Nacos/Consul 实现，业务代码零改动。
+
+### 9.5 动态新增配置的机制
+
+关键先分清**新增的是什么**，机制各不相同：
+
+| 新增内容 | 机制 | 是否经网关 |
+|---|---|---|
+| 新增一个模型 provider（如加一家 LLM 供应商） | **能力注册表**登记 + LLM Gateway 订阅刷新 | ❌ 不经网关 |
+| 新增一个第三方能力（如新搜索源） | **能力注册表**登记 + 消费方按"能力名"调用 | ❌ 不经网关 |
+| 新增某个子 Agent 的领域配置（如销售加"客户来源"枚举） | 落该 Agent **自己的 namespace**，Agent 订阅热更新 | ❌ 不经网关 |
+| 新增一个密钥（新 provider 的 key） | **Secret 新增条目**，LLM Gateway 拉取刷新 | ❌ 不经网关 |
+
+**能力注册表（Registry）**：
+
+```yaml
+# config/registry/llm_providers.yaml
+llm_providers:
+  - id: opencode-go
+    type: anthropic
+    base_url: https://opencode.ai/zen/go
+    key_ref: secret://opencode/api_key          # 实际值在 Secret/.env，不进本文件
+    models:
+      - alias: llm/deepseek-v4-pro               # 消费方只认这个"能力名"
+        model: deepseek-v4-pro
+        default_for: [research, copywriting, classifier]
+      - alias: llm/gpt-6-luna
+        model: gpt-6-luna
+      - alias: llm/kimi-k3
+        model: kimi-k3
+
+# config/registry/search_sources.yaml
+search_sources:
+  - id: searxng
+    type: searxng
+    enabled: true
+    base_url: http://searxng:8080        # docker-compose 内网服务
+    default_engines: [google, bing, duckduckgo]
+    # 自建无需 key
+  # 后续扩展示例（默认不启用）：
+  # - id: serper
+  #   type: serper
+  #   enabled: false
+  #   key_ref: secret://serper/api_key
+
+search_policy:
+  mode: aggregate             # aggregate（SearXNG 聚合引擎）| merge | switch | failover（多 provider 时）
+  max_results: 10
+  dedupe: url
+```
+
+- 新增能力 = 在注册表**加一条**，LLM Gateway / 编排引擎订阅后刷新，**业务代码与网关都不用改**。
+
+**搜索源编排（SearXNG 自建）**：
+
+- **部署**：docker-compose 增加 `searxng` 服务（仅内网），`settings.yml` 开启 JSON 输出（`search.formats: [html, json]`）。
+- **调用**：`GET http://searxng:8080/search?q=<query>&format=json&engines=google,bing,duckduckgo`；无 API key、无额度限制，由 SearXNG 聚合上游引擎。
+- **LangChain 接入**：封装为 LangChain Tool（`SearxSearchWrapper` 或自定义 `BaseTool`），在调研/文案的 LangGraph 节点中调用，返回统一 `{title, url, snippet}` 列表。
+- **降级**：SearXNG 不可用时该步骤降级为空结果，标注 `search_degraded`，调研/文案可基于已知数据继续生成。
+- **缓存与限流**：相同 query 结果缓存（Redis，TTL 可配）；对上游引擎保持礼貌频率，避免被封。
+- **扩展**：定义 `SearchProvider.search(query, top_k, engines)` 接口；后续新增 Serper/Tavily 只需实现适配器并在注册表登记，业务代码不改。
+
+**命名空间隔离 + 热更新**：
+
+```
+config/
+├── gateway/        # 路由规则、限流阈值、意图关键词（网关自管）
+├── sales/          # 销售领域配置（销售 Agent 自管，可动态增删）
+├── research/       # 调研领域配置
+├── copywriting/    # 文案领域配置
+├── registry/       # 能力注册表（provider / 搜索源 / 工具）
+└── secrets → 不进配置目录，走 Vault / .env（生产 Vault）
+```
+
+- 每个 Agent **只订阅自己的 namespace**，动态加配置只影响自己、热更新只刷新自己。
+
+### 9.6 各 Agent 配置归属清单
+
+| 组件 | 自身配置（自管 namespace） | 消费的公共配置 | 持有的密钥 |
+|---|---|---|---|
+| 网关 | 路由规则、限流阈值、意图关键词、熔断参数 | 无 | 无业务密钥（仅服务间 mTLS/JWT 签名） |
+| 登录 Agent | scopes 默认值、token 生命周期 | 无 | JWT 签名私钥（Secret）、Argon2 参数 |
+| 数据底层 Agent | 索引/检索参数、存储桶 | 无 | DB 密码、MinIO 凭证（Secret） |
+| 销售/调研/文案 Agent | 各自领域配置（可动态增） | LLM Gateway 路由、搜索源注册表 | 无（LLM key 归 LLM Gateway） |
+| LLM Gateway | 模型路由、fallback、配额 | — | **所有 LLM provider key（Secret）** |
+| 编排引擎 | 图定义、超时 | LLM Gateway 路由 | 无 |
+
+### 9.7 与网关的边界
+- 网关**只订阅自己的 namespace**（路由/限流/关键词），并**透传** `tenant_id/user_id/scopes` 给下游，**不承载任何业务配置或密钥的中转**。
+- 下游 Agent 需要配置时，**直连配置中心/Secret，不经过网关**。
+- 唯一例外：网关为做"意图路由"和"限流"，自身需要一份**只读的意图关键词表与限流阈值**——这属于网关自身配置，不是"替别人纳管"。
+
+---
+
+## 10. 全局约定与规则
+
+| 项 | 约定 |
+|---|---|
+| 表/列命名 | 表名 `snake_case` 单数；列名 `snake_case` |
+| JSON 字段命名 | `camelCase`（接口与事件 payload 内） |
+| 主键 ID | **UUID v7**（时间有序，利于 B-tree 索引与排序） |
+| 时间 | 数据库 `timestamptz` 存 UTC；接口返回 ISO8601 |
+| 租户 | 所有业务表含 `tenant_id`，默认值 `00000000-0000-0000-0000-000000000000`（单租户）；字段预留，本期不启用多租户逻辑 |
+| 乐观锁 | 会并发更新的实体带 `version int`，更新时 `WHERE version = ?` 并 `+1` |
+| 软删除 | 本期不做软删除；业务状态用 `status` 字段表达 |
+| 幂等 | 事件以 `event_id` 唯一；写接口支持 `Idempotency-Key` 请求头（Redis 24h，重复请求返回原响应） |
+| 分页 | cursor 分页：`limit` 默认 20、上限 100，`cursor` 不透明；响应 `{items, next_cursor, has_more}` |
+| 错误响应 | 统一 `{code, message, details, trace_id}`（见 §13.5） |
+| 用户隔离 | 所有业务读写强制 `user_id` 过滤，由仓储层统一注入 |
+
+---
+
+## 11. 数据模型（ER + 字段级 Schema）
+
+### 11.1 ER 图
+
+```mermaid
+erDiagram
+    USER ||--o{ API_KEY : owns
+    USER ||--o{ REFRESH_TOKEN : owns
+    USER ||--o{ CUSTOMER_CARD : owns
+    USER ||--o{ MATERIAL : uploads
+    USER ||--o{ AGENT_TASK : creates
+    CUSTOMER_CARD ||--o{ VISIT_PLAN : has
+    CUSTOMER_CARD ||--o{ VISIT_RECORD : has
+    VISIT_PLAN ||--o{ VISIT_RECORD : fulfilled_by
+    CUSTOMER_CARD }o--o| MATERIAL : avatar_ref
+    MATERIAL }o--o{ VISIT_RECORD : attachments
+    USER ||--o{ RESEARCH_REPORT : owns
+    USER ||--o{ COPYWRITING : owns
+    USER ||--o{ VIDEO_TASK : owns
+    USER ||--o{ AUDIT_LOG : performs
+```
+
+### 11.2 字段级 Schema
+
+#### user（账号）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | UUID v7 |
+| tenant_id | UUID | NOT NULL, default `00..0` | 租户预留 |
+| username | varchar(64) | UNIQUE NOT NULL | 登录名 |
+| email | varchar(255) | UNIQUE NULL | 选填 |
+| password_hash | varchar(255) | NOT NULL | Argon2id 编码串 |
+| role | varchar(16) | NOT NULL, default `user`, CHECK ∈(admin,user) | |
+| status | varchar(16) | NOT NULL, default `active`, CHECK ∈(active,disabled) | |
+| last_login_at | timestamptz | NULL | 审计 |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`UNIQUE(username)`、`UNIQUE(email)`
+
+#### api_key（CLI 凭证）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id | UUID | NOT NULL | 租户预留 |
+| user_id | UUID | NOT NULL FK→user.id | |
+| name | varchar(64) | NOT NULL | 备注名 |
+| key_prefix | varchar(12) | NOT NULL | `sk-` + 前 8 位，仅展示 |
+| key_hash | char(64) | UNIQUE NOT NULL | SHA-256 十六进制，完整 key 永不落库 |
+| scopes | jsonb | NOT NULL, default `[]` | 如 `["sales:rw","research:rw"]` |
+| status | varchar(16) | NOT NULL, default `active`, CHECK ∈(active,revoked) | |
+| expires_at | timestamptz | NOT NULL | `created_at + 7d` |
+| last_used_at | timestamptz | NULL | 审计（节流更新） |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`(user_id)`、`(tenant_id, user_id)`；`UNIQUE(key_hash)`
+
+#### refresh_token（默认存 Redis，不建表）
+
+Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}`，TTL=7d，便于即时撤销与水平扩展。
+
+若后续确需关系型存储，再启用下表（备选，一期不建表）：
+
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| user_id | UUID | NOT NULL FK→user.id | |
+| token_hash | char(64) | UNIQUE NOT NULL | 不透明随机串的 SHA-256 |
+| status | varchar(16) | default `active`, CHECK ∈(active,revoked) | 登出即 revoke |
+| expires_at | timestamptz | NOT NULL | 7 天 |
+| created_at | timestamptz | NOT NULL | |
+
+> 一期使用 Redis 方案；上表仅供二期需要关系型存储时参考。
+
+#### customer_card（客户名片）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL, user_id FK→user.id | |
+| name | varchar(128) | NOT NULL | 客户姓名 |
+| company | varchar(255) | NULL | |
+| title | varchar(128) | NULL | 职位 |
+| phone | varchar(32) | NULL | |
+| wechat | varchar(64) | NULL | |
+| email | varchar(255) | NULL | |
+| address | text | NULL | |
+| tags | jsonb | default `[]` | 标签数组 |
+| remark | text | NULL | 备注 |
+| source | varchar(16) | default `manual`, CHECK ∈(manual,ocr) | 录入方式 |
+| avatar_material_id | UUID | NULL FK→material.id | 名片图片 |
+| version | int | NOT NULL, default 1 | 乐观锁 |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`(user_id)`、`(user_id, name)`、`GIN(tags)`
+
+#### visit_plan（拜访行程）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| customer_id | UUID | NOT NULL FK→customer_card.id | |
+| planned_at | timestamptz | NOT NULL | 计划拜访时间 |
+| location | varchar(255) | NULL | |
+| purpose | text | NULL | 拜访目的 |
+| status | varchar(16) | default `planned`, CHECK ∈(planned,visited,cancelled) | |
+| version | int | NOT NULL, default 1 | 乐观锁 |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`(user_id, planned_at)`、`(customer_id)`
+
+#### visit_record（拜访记录）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| customer_id | UUID | NOT NULL FK→customer_card.id | |
+| plan_id | UUID | NULL FK→visit_plan.id | 可关联行程 |
+| visited_at | timestamptz | NOT NULL | |
+| content | text | NOT NULL | 拜访纪要 |
+| result | varchar(64) | NULL | 拜访结果 |
+| next_actions | jsonb | default `[]` | 跟进项 |
+| attachments | jsonb | default `[]` | 引用 material.id 列表 |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`(customer_id)`、`(user_id, visited_at)`
+
+#### material（素材/文件）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| type | varchar(16) | CHECK ∈(image,audio,video,text,document) | |
+| storage_key | varchar(512) | NOT NULL | MinIO 对象 key |
+| filename | varchar(255) | NULL | |
+| mime_type | varchar(128) | NULL | |
+| size_bytes | bigint | NULL | |
+| checksum | char(64) | NULL | SHA-256，用于去重 |
+| source | varchar(16) | CHECK ∈(user_upload,agent_generated) | |
+| meta | jsonb | default `{}` | 扩展元数据 |
+| created_at | timestamptz | NOT NULL | |
+
+索引：`(user_id)`、`(checksum)`
+
+#### video_task（视频任务，二期建表；一期仅设计）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| status | varchar(16) | CHECK ∈(queued,running,completed,failed) | |
+| input_material_ids | jsonb | default `[]` | |
+| script | text | NULL | 口播脚本 |
+| output_storage_key | varchar(512) | NULL | 成片 key |
+| progress | smallint | default 0 | 0–100 |
+| error | text | NULL | |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+#### research_report（调研报告）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| title | varchar(255) | NOT NULL | |
+| topic | text | NULL | 调研主题 |
+| summary | text | NULL | 摘要 |
+| content_md | text | NOT NULL | Markdown 正文 |
+| citations | jsonb | default `[]` | 引用来源 |
+| sources | jsonb | default `[]` | 检索来源记录 |
+| created_at | timestamptz | NOT NULL | |
+
+#### copywriting（文案）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| purpose | varchar(64) | NOT NULL | 用途（朋友圈/标题/推文…） |
+| style | varchar(64) | NULL | 风格 |
+| audience | varchar(128) | NULL | 受众 |
+| content_md | text | NOT NULL | 正文 |
+| citations | jsonb | default `[]` | |
+| platforms | jsonb | default `[]` | 目标平台 |
+| created_at | timestamptz | NOT NULL | |
+
+#### agent_task（编排/异步任务）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id / user_id | UUID | NOT NULL | |
+| type | varchar(32) | CHECK ∈(sales,research,copywriting,video,general) | |
+| input | jsonb | NOT NULL | 任务入参 |
+| status | varchar(16) | CHECK ∈(queued,running,completed,failed) | |
+| result | jsonb | NULL | 结果 |
+| trace_id | varchar(64) | NULL | 链路 ID |
+| idempotency_key | varchar(64) | UNIQUE NULL | 幂等键 |
+| created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`(user_id, created_at)`
+
+#### event_log（事件日志）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | bigserial | PK | |
+| event_id | UUID | UNIQUE NOT NULL | 幂等键 |
+| tenant_id | UUID | NULL | |
+| aggregate_type | varchar(64) | NOT NULL | 聚合类型 |
+| aggregate_id | UUID | NOT NULL | |
+| event_type | varchar(128) | NOT NULL | 如 `customer_card.created` |
+| payload | jsonb | NOT NULL | |
+| version | int | NOT NULL | 同实体递增 |
+| occurred_at | timestamptz | NOT NULL | |
+
+索引：`(aggregate_type, aggregate_id, version)`
+
+#### audit_log（审计日志）
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | UUID | PK | |
+| tenant_id | UUID | NOT NULL | 租户预留 |
+| user_id | UUID | NULL | 用户操作时记录；服务操作可空 |
+| actor_type | varchar(16) | CHECK ∈(user,service,system) | 操作主体类型 |
+| action | varchar(64) | NOT NULL | 如 `login.success`、`login.failed`、`apikey.created`、`apikey.revoked`、`apikey.rotated`、`password.changed`、`data.write` |
+| target_type | varchar(64) | NULL | 目标实体类型 |
+| target_id | UUID | NULL | 目标实体 id |
+| trace_id | varchar(64) | NULL | 链路 ID |
+| ip | inet | NULL | 来源 IP |
+| user_agent | varchar(255) | NULL | |
+| meta | jsonb | default `{}` | 附加信息 |
+| created_at | timestamptz | NOT NULL | |
+
+索引：`(user_id, created_at)`、`(action, created_at)`、`(created_at)`
+
+> **表数量**：设计共 12 张（`user / api_key / customer_card / visit_plan / visit_record / material / video_task / research_report / copywriting / agent_task / event_log / audit_log`）；M0 实际建 11 张（不含二期的 `video_task` 与备选 `refresh_token`）。
+
+---
+
+## 12. 消息事件 Schema（事件总线）
+
+### 12.1 主题命名
+
+`events.{domain}.{entity}.{action}.{version}`，如 `events.sales.customer_card.created.v1`
+
+### 12.2 公共信封（Envelope）
+
+```jsonc
+{
+  "event_id": "uuid",            // 幂等键
+  "event_type": "customer_card.created",
+  "aggregate_type": "customer_card",
+  "aggregate_id": "uuid",
+  "tenant_id": "uuid",
+  "user_id": "uuid",
+  "version": 1,                  // 同实体递增，用于排序
+  "occurred_at": "2026-11-30T02:00:00Z",
+  "trace_id": "string",
+  "payload": { /* 实体字段，camelCase */ }
+}
+```
+
+> 事件在业务数据**同步落库并 commit 之后**发布，只描述已落库的事实；消费者可随时从数据底层重建。
+
+### 12.3 关键事件清单
+
+| 主题 | 生产者 | 消费者 | payload 要点 |
+|---|---|---|---|
+| `events.sales.customer_card.created.v1` | 销售 Agent | 数据底层 | `{id, name, company, ..., tags}` |
+| `events.sales.customer_card.updated.v1` | 销售 Agent | 数据底层 | 变更字段 + `version` |
+| `events.sales.visit_plan.created.v1` | 销售 Agent | 数据底层 | `{id, customerId, plannedAt, purpose}` |
+| `events.sales.visit_plan.status_changed.v1` | 销售 Agent | 数据底层 | `{id, status}` |
+| `events.sales.visit_record.created.v1` | 销售 Agent | 数据底层 | `{id, customerId, content, nextActions}` |
+| `events.research.report.created.v1` | 调研 Agent | 数据底层 | `{id, title, contentMd, citations}` |
+| `events.copywriting.result.created.v1` | 文案 Agent | 数据底层 | `{id, purpose, contentMd, citations}` |
+| `events.video.task.completed.v1` | 视频 Agent | 数据底层 | `{id, outputStorageKey}`（二期） |
+
+### 12.4 消费约定
+
+- **幂等**：消费者以 `event_id` 去重。
+- **顺序**：同 `(aggregate_type, aggregate_id)` 按 `version` 排序处理。
+- **重试**：M0 走进程内有限重试 + 死信日志；M2 换 NATS JetStream 的 DLQ。
+- **重建**：事件可丢，索引类消费者须支持从 `event_log` 与业务表全量重建。
+
+---
+
+## 13. 接口契约与 OpenAPI 草案
+
+### 13.0 路径前缀约定
+
+- 对外端点统一前缀 **`/api/v1`**（13.1、13.2 的路径均相对该前缀），经网关进入。
+- 服务间内部端点前缀 **`/internal`**，不对外暴露，需 service JWT 鉴权。
+- 运维端点：`GET /health`（存活）、`GET /ready`（依赖就绪），见 §17。
+
+### 13.1 认证域（登录 Agent）
+
+| 方法 | 路径 | 说明 | 端 |
+|---|---|---|---|
+| POST | `/auth/login` | 账号密码登录 | Web |
+| POST | `/auth/refresh` | 刷新 Access Token（读 httpOnly Cookie） | Web |
+| POST | `/auth/logout` | 登出（作废 Refresh Token） | Web |
+| GET | `/auth/me` | 当前用户信息（id/username/role/scopes） | Web |
+| POST | `/auth/change-password` | 修改密码（校验旧密码，作废全部 Refresh Token） | Web |
+| POST | `/apikeys` | 生成 API Key（返回一次明文） | Web 账号管理 |
+| GET | `/apikeys` | 列出我的 Key（仅 prefix，分页） | Web 账号管理 |
+| POST | `/apikeys/{id}/revoke` | 作废 Key | Web 账号管理 |
+| POST | `/apikeys/{id}/rotate` | 重新生成（返回新明文一次，旧 Key 失效） | Web 账号管理 |
+| POST | `/internal/auth/introspect` | 令牌校验（内部） | 服务间 |
+
+> 一期不提供：自助注册、找回密码；账号由管理员创建（见 §17）。
+> CLI 使用 API Key（`Authorization: Bearer sk-...`）；`stone_cli auth login` 的语义是「粘贴并校验保存 Key」，不做账号密码登录。
+
+### 13.2 业务域（网关，前缀 `/api/v1`）
+
+**销售**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/agents/sales/cards` | 创建客户名片（201） |
+| GET | `/agents/sales/cards` | 名片列表（分页；筛选 q / tags / created_at 区间） |
+| GET | `/agents/sales/cards/{id}` | 名片详情 |
+| PATCH | `/agents/sales/cards/{id}` | 更新名片（带 `version` 乐观锁） |
+| POST | `/agents/sales/visits` | 创建拜访行程（201） |
+| GET | `/agents/sales/visits` | 行程列表（筛选 customer_id / status / planned_at 区间） |
+| GET | `/agents/sales/visits/{id}` | 行程详情 |
+| PATCH | `/agents/sales/visits/{id}` | 更新行程状态 |
+| POST | `/agents/sales/records` | 创建拜访记录（201） |
+| GET | `/agents/sales/records` | 拜访记录列表（筛选 customer_id / visited_at 区间） |
+
+**调研 / 文案（SSE）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/agents/research` | 生成调研报告（SSE，见 §13.6） |
+| GET | `/agents/research` | 历史报告列表（分页） |
+| GET | `/agents/research/{id}` | 报告详情 |
+| POST | `/agents/copywriting` | 生成文案（SSE，见 §13.6） |
+| GET | `/agents/copywriting` | 历史文案列表（分页） |
+| GET | `/agents/copywriting/{id}` | 文案详情 |
+
+**生成请求体（SSE）**
+
+| 端点 | 请求体 |
+|---|---|
+| `/agents/research` | `{"topic": "...", "model": "llm/deepseek-v4-pro"}`（`model` 可选，缺省用 registry 默认） |
+| `/agents/copywriting` | `{"purpose": "...", "style": "...", "audience": "...", "model": "llm/deepseek-v4-pro"}`（`model` 可选） |
+
+> `model` 必须在能力注册表白名单内，否则 400 `validation_error`；一期先固定默认，M1 开放用户自选与 `GET /models`。
+
+**视频（二期） / 任务 / 文件**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/agents/video/jobs` | 创建视频任务（二期） |
+| GET | `/tasks/{task_id}` | 查询任务状态/结果 |
+| GET | `/stream/{task_id}` | SSE 流式进度（异步任务） |
+| POST | `/files` | 上传文件（限大小/类型，见 §15） |
+| GET | `/files/{material_id}` | 下载文件（按 material id，避免 storage key 含 `/` 破坏路由） |
+| GET | `/files/{material_id}/meta` | 文件元数据 |
+
+> 一期不做删除接口；数据删除与保留策略见 §19 待办。
+
+### 13.3 数据域（数据底层 Agent，内部，前缀 `/internal`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/data/{entity}` | 同步写入（强一致，所有业务落库入口） |
+| PATCH | `/data/{entity}/{id}` | 同步更新（带 `version` 乐观锁） |
+| GET | `/data/{entity}` | 结构化查询（分页，强制 user_id 过滤） |
+| GET | `/data/{entity}/{id}` | 单条查询 |
+| POST | `/data/{entity}/search` | 混合检索（关键词；向量 M1 启用） |
+| GET | `/data/files/{key}/meta` | 文件元数据 |
+| POST | `/data/files` | 上传（写入 MinIO，返回 key） |
+
+> 所有写接口要求 service JWT，并在上下文中携带 `user_id/tenant_id`；仓储层强制按 `user_id` 过滤，禁止跨用户读取。
+> 服务间调用通过 `X-User-Id` / `X-Tenant-Id` 头传递用户上下文（网关或上层 Agent 注入）。
+
+### 13.4 OpenAPI 草案
+
+```yaml
+openapi: 3.0.3
+info:
+  title: Stone Agent API
+  version: 1.0.0
+servers:
+  - url: /api/v1
+security:
+  - BearerAuth: []
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    IdResponse:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+    TaskResponse:
+      type: object
+      properties:
+        task_id: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running, completed, failed] }
+        result: { type: object, nullable: true }
+    CustomerCardInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 128 }
+        company: { type: string }
+        title: { type: string }
+        phone: { type: string }
+        wechat: { type: string }
+        email: { type: string, format: email }
+        address: { type: string }
+        tags: { type: array, items: { type: string } }
+
+paths:
+  /auth/login:
+    post:
+      summary: 账号密码登录
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: 返回 access_token + refresh_token(httpOnly)
+  /auth/refresh:
+    post:
+      summary: 刷新 Access Token
+      security: []
+      responses:
+        "200": { description: 新 access_token }
+
+  /agents/sales/cards:
+    post:
+      summary: 录入客户名片
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CustomerCardInput" }
+      responses:
+        "201": { description: 创建成功，返回 IdResponse }
+  /agents/sales/visits:
+    post:
+      summary: 创建拜访行程
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, plannedAt]
+              properties:
+                customerId: { type: string, format: uuid }
+                plannedAt: { type: string, format: date-time }
+                location: { type: string }
+                purpose: { type: string }
+      responses:
+        "201": { description: 返回 IdResponse }
+
+  /tasks/{task_id}:
+    get:
+      summary: 查询任务状态
+      parameters:
+        - { name: task_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 任务状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskResponse" }
+  /stream/{task_id}:
+    get:
+      summary: SSE 流式进度
+      parameters:
+        - { name: task_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: text/event-stream
+```
+
+> 说明：调研/文案端点（`/agents/research`、`/agents/copywriting`）为 **SSE 流式**（`text/event-stream`），边生成边推 token；视频端点（`/agents/video/jobs`）为异步任务，返回 `TaskResponse` 后经 `/tasks/{id}` + `/stream/{id}` 轮询/订阅。
+>
+> 以上为节选草案；**正式契约以 FastAPI 生成的 `openapi.json` 为准**，CI 中导出并做前后向兼容检查。
+
+### 13.5 通用约定：分页、幂等、错误响应
+
+**分页（列表接口统一）**
+
+- 请求：`?limit=20&cursor=<opaque>&order_by=-created_at`（`limit` 默认 20、上限 100）。
+- 响应：
+
+```jsonc
+{ "items": [ /* ... */ ], "next_cursor": "opaque-string | null", "has_more": true }
+```
+
+- `cursor` 由 `(created_at, id)` 编码，保证翻页稳定、不重不漏。
+
+**幂等（写接口可选）**
+
+- Header：`Idempotency-Key: <客户端生成的唯一值>`。
+- 存储：Redis `idem:{user_id}:{key} → 序列化响应`，TTL 24h。
+- 重复请求：返回首次的响应（同状态码与 body）；首个请求仍在处理中时返回 `409 idempotency_in_progress`。
+
+**错误响应（所有非 2xx）**
+
+```jsonc
+{ "code": "api_key_expired", "message": "API Key 已过期，请重新生成", "details": null, "trace_id": "..." }
+```
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `validation_error` | 参数校验失败 |
+| 401 | `invalid_credentials` | 账号密码错误 |
+| 401 | `invalid_token` | Access Token 无效/过期 |
+| 401 | `api_key_expired` | API Key 过期（CLI 提示重新生成） |
+| 401 | `api_key_revoked` | API Key 已作废 |
+| 403 | `account_disabled` | 账号禁用 |
+| 403 | `insufficient_scope` | scope 不含所需能力 |
+| 404 | `not_found` | 资源不存在或不属于当前用户 |
+| 409 | `conflict` / `version_conflict` | 唯一冲突 / 乐观锁失败 |
+| 409 | `idempotency_in_progress` | 相同幂等键的请求处理中 |
+| 413 | `file_too_large` | 上传超限 |
+| 429 | `rate_limited` | 限流（带 `Retry-After`） |
+| 500 | `internal_error` | 未预期错误 |
+| 502 | `upstream_error` | 下游 Agent/LLM 错误 |
+| 503 | `service_unavailable` | 熔断/降级 |
+| 504 | `upstream_timeout` | 下游超时 |
+
+### 13.6 SSE 协议
+
+请求头：`Accept: text/event-stream`；响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`。
+
+帧格式（`event` + JSON `data`）：
+
+```
+event: meta
+data: {"task_id":"<uuid>","model":"llm/deepseek-v4-pro"}
+
+event: token
+data: {"delta":"调研","index":0}
+
+event: ping
+data: {}
+
+event: done
+data: {"task_id":"<uuid>","result_id":"<uuid>","finish_reason":"stop","usage":{"prompt_tokens":0,"completion_tokens":0}}
+
+event: error
+data: {"code":"upstream_timeout","message":"模型响应超时","retryable":true}
+```
+
+规则：
+
+- **开始流式时**创建 `agent_task`（status=running），首帧 `meta` 携带 `task_id`。
+- **流开始前失败**：返回普通 JSON 错误（§13.5），HTTP 4xx/5xx。
+- **结束前落库**：`done` 发出前，结果已同步写入数据底层并生成 `result_id`；历史列表随即可见。
+- **中途失败**：发 `event: error` 后关闭连接；`agent_task` 标记 `failed`，已生成片段不作为正式结果，客户端可重试。
+- **心跳**：无数据时每 15s 发 `event: ping`，防代理/浏览器断连。
+- **客户端断连**：服务端继续生成并落库（受 LLM 超时约束），结果可在历史中查询。
+- **认证**：Web 端使用 `fetch` + `ReadableStream`（可带 `Authorization` 头），**不使用 EventSource**；CLI 使用流式 HTTP 客户端。
+- **并发限制**：每用户同时进行的 SSE 生成任务默认上限 2，超出返回 `429`。
+
+---
+
+## 14. 关键时序图
+
+### 14.1 Web 登录
+```mermaid
+sequenceDiagram
+    participant U as 用户(Web)
+    participant G as 网关 Agent
+    participant A as 登录 Agent
+    U->>G: POST /auth/login {账号,密码}
+    G->>A: 转发凭证
+    A->>A: 校验 Argon2id 哈希
+    A-->>G: Access JWT(15min) + Refresh(7d,httpOnly)
+    G-->>U: 下发令牌
+```
+
+### 14.2 CLI API Key 生成与调用/过期
+```mermaid
+sequenceDiagram
+    participant U as 用户(Web账号管理)
+    participant A as 登录 Agent
+    participant C as CLI
+    participant G as 网关 Agent
+    U->>A: POST /apikeys
+    A->>A: 生成 sk-xxx, 存 SHA-256, expires=+7d
+    A-->>U: 明文(仅一次)
+    U->>C: 配置 sk-xxx
+    C->>G: 请求 + Bearer sk-xxx
+    G->>A: introspect(sk-xxx)
+    A-->>G: 有效(active & 未过期 & scope 匹配)
+    G-->>C: 放行
+    Note over A,G: 7天后 expires_at 过期
+    C->>G: 再次请求
+    G->>A: introspect
+    A-->>G: 401 api_key_expired
+    G-->>C: 提示重新生成/续期
+```
+
+### 14.3 跨 Agent 编排：用销售数据做口播视频
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant G as 网关 Agent
+    participant O as 编排引擎
+    participant D as 数据底层 Agent
+    participant V as 视频剪辑 Agent
+    U->>G: 用客户A的素材做口播视频
+    G->>G: 意图识别→复杂任务
+    G->>O: 触发编排
+    O->>D: 取客户A历史/素材(RAG)
+    D-->>O: 素材+数据
+    O->>V: 写脚本+合成(task_id)
+    V-->>O: 进度流
+    O-->>G: 进度→SSE
+    V->>D: 发布 events.video.task.completed
+    D->>D: 归档成片+元数据
+    G-->>U: 成片链接
+```
+
+### 14.4 同步写入（方案 A）
+
+```mermaid
+sequenceDiagram
+    participant U as 客户端
+    participant G as 网关 Agent
+    participant S as 销售 Agent
+    participant D as 数据底层 Agent
+    participant E as 事件总线
+    U->>G: POST /api/v1/agents/sales/cards
+    G->>G: 鉴权(scope sales:rw) + 限流
+    G->>S: 转发
+    S->>D: POST /internal/data/customer_card (service JWT, user_id)
+    D->>D: 落库（强制 user_id 过滤）
+    D-->>S: {id, version}
+    S-)E: 发布 customer_card.created.v1（commit 后）
+    S-->>G: 201 {id}
+    G-->>U: 201 {id}
+```
+
+### 14.5 生成类（调研/文案）SSE
+
+```mermaid
+sequenceDiagram
+    participant U as 客户端
+    participant G as 网关 Agent
+    participant A as 调研 Agent
+    participant L as LLM Gateway
+    participant D as 数据底层 Agent
+    U->>G: POST /api/v1/agents/research
+    G->>A: 启动任务（agent_task=running）
+    G-->>U: event: meta {task_id}
+    A->>L: 流式生成
+    L-->>A: token...
+    A-->>G: token
+    G-->>U: event: token
+    A->>D: 同步写入 research_report
+    D-->>A: {result_id}
+    A-)D: 发布 report.created.v1（索引）
+    A-->>G: 完成
+    G-->>U: event: done {result_id}
+```
+
+---
+
+## 15. 安全设计
+
+| 层面 | 措施 |
+|---|---|
+| 密码 | Argon2id 哈希，禁用明文 |
+| API Key | SHA-256 哈希存储、7 天过期、可作废、只显示一次 |
+| 传输 | 全链路 HTTPS / TLS |
+| 服务间 | 短期凭证（mTLS 或 service JWT），内部网络隔离 |
+| 鉴权集中 | 统一 introspect，避免多份校验逻辑 |
+| 限流 | 网关 Redis 滑动窗口（登录/API Key 维度） |
+| 审计 | 登录、Key 生命周期、令牌换发、数据变更全记录 |
+| 密钥管理 | 签名密钥入 KMS/Vault，不硬编码；LLM key 归 LiteLLM 从 Secret 拉取 |
+| 最小权限 | API Key 支持 scopes，按需授权；普通用户不可授予 `admin:*` / `data:read` |
+| 用户隔离 | 所有业务读写强制 `user_id` 过滤；越权访问返回 404（不泄露资源存在性） |
+| CSRF | Refresh Token Cookie 设 `SameSite=Strict`；`/auth/refresh` 校验 `Origin`；Access Token 只走 Authorization 头 |
+| CORS | 仅允许 Web 域名白名单（配置驱动） |
+| 日志脱敏 | 禁止记录 Authorization / X-API-Key / password / refresh token；Key 仅展示 prefix |
+| 上传限制 | 单文件默认 ≤20MB（可配），MIME 白名单，按用户配额；MinIO key `{tenant}/{user}/{yyyy}/{mm}/{uuid}{ext}` |
+| 提示注入 | 网络搜索内容以定界符隔离并声明为不可信数据；系统指令优先；不执行检索内容中的指令 |
+| 搜索服务 | SearXNG 仅内网访问，不暴露公网；限制聚合引擎与返回结果数，遵守上游条款 |
+| 成本控制 | 每用户 LLM 配额（LiteLLM 侧）、请求长度上限、每用户并发 SSE 上限 |
+| 密钥落盘 | 明文 key 不入 `config/` 与版本库，仅 `.env`/Secret；疑似泄露立即轮换 |
+
+---
+
+## 16. 可扩展性与性能
+
+- **水平扩展**：各 Agent 无状态（状态入 Redis/PG），可多副本；网关前置 LB。
+- **异步解耦**：耗时任务（视频渲染、调研）走队列，网关不被阻塞。
+- **I/O 优化**：LLM/HTTP 调用全 async；结果缓存（Redis）降低重复调用。
+- **流式**：LLM 输出 token 级流式推送，首字节延迟低。
+- **容量规划提示**：PG 分区（按时间/租户）、MinIO 生命周期（冷热分层）、向量索引增量更新。
+- **新增 Agent**：注册到网关路由表 + 订阅/发布事件主题 + 数据底层建 schema + 能力注册表登记，四处即可接入。
+
+**性能目标（初版，压测后校准）**
+
+| 指标 | 目标 |
+|---|---|
+| 登录/刷新 P95 | < 300 ms |
+| CRUD 写/查 P95 | < 150 ms |
+| SSE 首 token | < 1.5 s |
+| SSE token 间隔 P95 | < 200 ms（受模型影响） |
+| 单实例并发 SSE 连接 | ≥ 200 |
+| API 错误率 | < 1% |
+| 可用性 | 99.5% |
+
+---
+
+## 17. 部署架构
+
+- **M0（单机精简）**：后端 API 单进程（端口 9560）；PostgreSQL 使用本机 5432、Redis 使用本机 6379；MinIO 可选（compose 仅提供 MinIO，9561/9562）；**不引入 NATS / LangGraph / 可观测栈**，事件用进程内 EventBus。
+- **密钥注入**：`.env` 提供 `OPENCODE_API_KEY`；LiteLLM 从环境/Secret 读取，禁止硬编码。搜索使用自建 SearXNG，无需 key。
+- **M1 搜索服务**：docker-compose 增加 `searxng`（仅内网，不暴露公网），配置 `infra/searxng/settings.yml` 开启 JSON 输出与引擎列表。
+- **M0 账号初始化**：在 `backend/` 目录下执行 `python -m scripts.seed_admin --username <name>`（密码来自环境变量，幂等，已存在则跳过），创建首个管理员；一期无自助注册。
+- **健康检查**：`GET /health`（存活）与 `GET /ready`（依赖 DB/Redis/MinIO 就绪）供 LB/K8s 探针使用。
+- **扩展（M2+）**：K8s 部署，网关、编排引擎、各子 Agent、LiteLLM 独立 Deployment；PG 用托管/主从；MinIO 集群；NATS 集群。
+- **配置/密钥**：起步文件热重载 + `.env`/docker secrets；生产 Nacos/Consul + Vault/云 KMS。
+- **可观测**：M0 结构化日志 + trace_id；M2 引入 OpenTelemetry + Prometheus + Grafana + Loki。
+
+### 17.1 端口约定（本地开发）
+
+| 端口 | 组件 |
+|---|---|
+| 5432 | PostgreSQL（固定） |
+| 6379 | Redis（固定） |
+| **9560** | FastAPI 后端（固定） |
+| 9561-9599 | 其它三方组件（MinIO 9561/9562、SearXNG 9563、LiteLLM 9564、NATS 9565-9567、OTel 9568/9569、Prometheus 9570、Loki 9571、Grafana 9572） |
+| 3000 | Next.js Web（自有前端） |
+
+> 完整分配与预留规则见 `docs/端口分配.md`。新增三方组件前先登记端口。
+
+> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见，需改用 Redis Streams（复用现有 Redis）或直接上 NATS。
+
+---
+
+## 18. 模块与目录结构
+
+> 起步采用「单进程多模块」；各模块保持边界清晰，规模上来后可按模块拆独立服务。
+
+```
+stone-agent/
+├── apps/
+│   ├── web/                          # Next.js 前端（优美 UI）
+│   │   ├── app/                      # App Router 路由页
+│   │   │   ├── login/                # 登录页
+│   │   │   ├── (account)/apikeys/    # API Key 管理页
+│   │   │   ├── sales/                # 销售行程拜访
+│   │   │   ├── research/             # 调研
+│   │   │   ├── copywriting/          # 文案
+│   │   │   └── video/                # 视频（二期占位）
+│   │   ├── components/               # shadcn/ui 组件
+│   │   └── lib/api.ts                # 后端 client（fetch + SSE）
+│   └── cli/
+│       └── stone_cli/
+│           ├── main.py               # Typer 入口
+│           ├── config.py             # API Key / 服务器地址配置
+│           ├── client.py             # HTTP client + 流式
+│           └── commands/
+│               ├── auth.py           # API Key 保存/校验/状态
+│               ├── sales.py          # 名片/行程/拜访
+│               ├── research.py       # 调研
+│               └── copywriting.py    # 文案
+│
+├── backend/
+│   ├── app/
+│   │   ├── main.py                   # FastAPI app factory
+│   │   ├── core/                     # config / logging / security / tracing / llm client
+│   │   ├── common/                   # errors.py / pagination.py / sse.py / events.py / idempotency.py
+│   │   ├── auth/                     # 登录 Agent
+│   │   │   ├── models.py             # user / api_key（Refresh Token 存 Redis）
+│   │   │   ├── schemas.py            # Pydantic 模型
+│   │   │   ├── service.py            # 密码/密钥/token 生命周期
+│   │   │   ├── crypto.py             # Argon2 / SHA256 / JWT
+│   │   │   └── routes.py             # /api/v1/auth/*、/api/v1/apikeys、/internal/auth/introspect
+│   │   ├── gateway/                  # 网关 Agent
+│   │   │   ├── routes.py             # /api/v1/agents/*、/tasks/*、/stream/*、/files
+│   │   │   ├── router.py             # 两级路由编排
+│   │   │   ├── rules.py              # 规则表（配置驱动，可热更新）
+│   │   │   ├── llm_classifier.py     # LLM 兜底分类
+│   │   │   ├── middleware/           # auth / rate_limit / tracing
+│   │   │   └── stream.py             # SSE 聚合
+│   │   ├── data_layer/               # 数据底层 Agent
+│   │   │   ├── models.py             # customer_card / visit_* / material ...
+│   │   │   ├── event_handler.py      # 订阅事件（M0 进程内），更新索引/通知
+│   │   │   ├── repository.py         # 仓储
+│   │   │   ├── search.py             # RAG / 向量检索
+│   │   │   └── routes.py             # /internal/data/*（同步写 + 查询）
+│   │   ├── agents/
+│   │   │   ├── sales/                # 销售行程拜访 Agent
+│   │   │   ├── research/             # 问题调研 Agent
+│   │   │   ├── copywriting/          # 文案编写 Agent
+│   │   │   └── video/                # 口播视频剪辑 Agent（二期占位）
+│   │   ├── tools/                    # LangChain Tool 封装（searxng.py 等）
+│   │   ├── orchestration/            # LangGraph 图编排（M1+ 启用）
+│   │   │   ├── graphs.py
+│   │   │   └── nodes.py
+│   │   └── messaging/                # EventBus 接口（M0 进程内 / M2 NATS）
+│   ├── contracts/                    # 共享 Pydantic schema + OpenAPI 生成
+│   ├── migrations/                   # Alembic
+│   ├── scripts/                      # seed_admin.py 等运维脚本
+│   ├── tests/                        # unit / integration / contract / e2e(SSE)
+│   └── pyproject.toml
+│
+├── config/                           # 配置中心（文件热重载，见 §9）
+│   ├── gateway/                      # 路由/限流/关键词
+│   ├── sales/                        # 销售领域配置
+│   ├── research/                     # 调研领域配置
+│   ├── copywriting/                  # 文案领域配置
+│   └── registry/                     # 能力注册表（provider/搜索源）
+│
+├── infra/
+│   ├── docker-compose.yml            # M0：web / api / litellm / postgres / minio / redis（无 NATS）；M1：+ searxng
+│   ├── searxng/settings.yml          # 自建搜索配置（JSON 输出、聚合引擎列表）
+│   └── k8s/                          # 生产扩展（预留）
+└── docs/                             # 本文档
+```
+
+> 密钥不入库、不进 `config/`：走 `.env` / docker secrets（起步），生产迁 Vault/云 KMS。LiteLLM 作为独立服务容器，其 `config.yaml` 与 key 由 Secret 注入。
+
+> **测试与 CI（一期）**：`ruff` + `mypy` 静态检查；`pytest` 单测与集成测试（PG/Redis 用容器）；SSE 端到端测试（起服务 → 客户端逐帧断言 `meta/token/done`）；Alembic 迁移可逆性检查；前端 `eslint` + `tsc --noEmit`。CI 顺序：lint → type → migrate check → test → 构建镜像。
+
+> **模块边界（单进程）**：`agents/*` 只通过数据底层的服务接口读写，禁止直接 import `data_layer.repository` 或持有 DB session；用架构测试（import-linter）在 CI 中强制约束。
+
+---
+
+## 19. 风险与待确认项
+
+| # | 事项 | 状态 | 建议/结论 |
+|---|---|---|---|
+| 1 | API Key 过期方式 | ✅ 已确认 | 固定 7 天 + 重生成续期 |
+| 2 | 网关意图路由 | ✅ 已确认 | 规则优先 + LLM 兜底（两级） |
+| 3 | 视频剪辑 Agent 排期 | ✅ 已确认 | 第二期，方案待定 |
+| 4 | 多租户/配额预留 | ✅ 已确认 | 预留 tenant/scope 字段 |
+| 5 | LLM Gateway（LiteLLM） | ✅ 已确认 | 一期引入 |
+| 6 | 调研/文案改 SSE 流式 | ✅ 已确认 | 改为 SSE 流式（逐 token 输出） |
+| 7 | 网络搜索工具合规与授权 | ⏳ 待定 | 使用自建 SearXNG 聚合公开引擎；需遵守各引擎条款与 robots、控制请求频率 |
+| 8 | 部署形态（进程内 vs 微服务） | 默认 | 起步进程内，规模上来再拆 |
+| 9 | 配置中心起步方式 | 建议 | 文件热重载 + 抽象接口，生产切 Nacos/Consul |
+| 10 | Secret 演进 | 建议 | `.env` + docker secrets → Vault/云 KMS |
+| 11 | introspect 缓存 TTL | 建议 | 60s + Pub/Sub 秒级失效 |
+| 12 | 熔断阈值 | 建议 | N=5 或 50%，压测后调 |
+| 13 | LLM 兜底超时预算 | 建议 | 500ms，超时落 general |
+| 14 | 一期 LLM provider/模型 | ✅ 已确认 | OpenCode Go（Anthropic Messages API），多模型注册；默认 deepseek-v4-pro，可切换 |
+| 15 | 网络搜索源选型 | ✅ 已确认 | 自建 SearXNG（Docker）聚合 Google/Bing/DuckDuckGo；后续可扩展 Serper/Tavily 适配器 |
+| 16 | 事件总线实现 | ✅ 已确认 | M0 进程内 EventBus；多 worker 用 Redis Streams；M2 换 NATS |
+| 17 | 幂等存储 | ✅ 已确认 | Redis，TTL 24h |
+| 18 | Web 端 SSE 鉴权 | ✅ 已确认 | fetch + ReadableStream + Authorization 头 |
+
+---
+
+## 20. 演进路线
+
+**第一期（本期交付）**
+1. **M0（MVP）**：登录 Agent（Web 账号 + CLI Key + 改密）+ 网关（两级路由）+ 数据底层（同步写 + 读取接口）+ 销售 Agent（CRUD）+ LiteLLM 单链路跑通；基础设施精简（进程内事件总线 + PG/Redis/MinIO）。
+2. **M1**：接入调研/文案 Agent（自建 SearXNG 搜索 + SSE 流式），启用 pgvector 向量索引与统一检索，开放模型自选。
+3. **M2**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
+
+**第二期（视频剪辑 Agent）**
+4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
+5. **M4**：服务拆分、水平扩展、配额计费预留落地。
+
+---
+
+## 21. 验收清单
+
+- [ ] 数据模型 12 张表字段、约束、索引已定稿（M0 建 11 张，`video_task` 二期；含 tenant/scope 预留与 `audit_log`）
+- [ ] 写路径：CRUD 与生成结果同步写入数据底层；领域事件仅在 commit 后发布，仅用于衍生/通知
+- [ ] 读取接口：名片/行程/拜访/报告/文案的列表、详情、分页
+- [ ] 通用约定：cursor 分页、幂等（Redis 24h）、错误信封、用户隔离
+- [ ] SSE 协议：`meta/token/ping/done/error` 帧、`done` 前落库、断连语义、并发上限
+- [ ] LLM：OpenCode Go 接入、模型注册表与默认模型、请求级 `model` 覆盖
+- [ ] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、LangChain Tool 封装、降级与缓存
+- [ ] 鉴权契约：token 生命周期、API Key 生成/校验/作废/重生成、introspect 契约、scopes 枚举与授予规则
+- [ ] 账号能力：管理员建号、登录、改密（无注册/找回）
+- [ ] 网关两级路由：意图枚举、规则表、LLM prompt、confidence 阈值、伪代码
+- [ ] 网关 Pipeline：鉴权前置、限流/熔断、三种响应模式、流式聚合
+- [ ] 消息事件：主题命名、信封、关键事件 payload、幂等/顺序/重建约定
+- [ ] REST 接口：OpenAPI 以 FastAPI 生成为准，覆盖认证 + 销售读写 + 生成 + 任务/流式
+- [ ] 安全：CSRF/CORS、日志脱敏、上传限制、提示注入防护、成本控制
+- [ ] 配置/密钥：三层分离、LLM Gateway、能力注册表、namespace 隔离
+- [ ] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
+- [ ] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
+- [ ] 目录结构：细化到包/模块/文件
+
+---
+
+## 22. v1.1 变更记录
+
+- **写路径（方案 A）**：CRUD 与生成结果同步写入数据底层（强一致）；领域事件仅用于索引/通知（最终一致，可丢可重放）。补充 `/internal/data/*` 同步写接口、commit 后发布事件、索引重建兜底。
+- **模型与搜索**：LLM 接入 OpenCode Go（Anthropic Messages API，多模型注册、默认 `deepseek-v4-pro`、请求级可切换）；搜索改为自建 SearXNG（Docker，聚合 Google/Bing/DuckDuckGo），零额度成本，预留多 provider 扩展。
+- **基础设施精简**：M0 为进程内 EventBus + PG/Redis/MinIO；NATS、LangGraph、OpenTelemetry 栈后置到 M1/M2；pgvector 为唯一向量库；Refresh Token 存 Redis 不建表；`video_task` 二期建表。
+- **读取接口**：补齐名片/行程/拜访/报告/文案的列表、详情、分页；新增 `/files` 上传下载与元数据分离。
+- **账号能力**：管理员建号 + 登录 + 改密；不做注册/找回；新增 `/auth/me`、`/auth/change-password`。
+- **契约**：新增 §13.5 通用约定（分页/幂等/错误信封）与 §13.6 SSE 协议；统一对外前缀 `/api/v1`、内部前缀 `/internal`。
+- **数据**：新增 `audit_log` 表（设计 12 张、M0 建 11 张）；修正表数量、ER 图与事件主题命名。
+- **安全**：补充 CSRF/CORS、日志脱敏、上传限制、scope 授予规则、用户隔离、提示注入防护、成本控制。
+- **工程化**：新增测试与 CI、`seed_admin`、`/health` `/ready`、性能目标。
+- **文档修正**：introspect 统一为 `POST /internal/auth/introspect`；`events.copywriting.result.created.v1`；路径前缀统一；`/data/files` 元数据与下载拆分；rotate 明确返回新明文一次。
+
+---
+
+*本文档为整合版架构与详细设计稿（v1.1）；关键决策已确认，下一步进入 M0 实现。*

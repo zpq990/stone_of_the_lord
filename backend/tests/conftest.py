@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+import fakeredis.aioredis
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.agents.generation import GenerationRunner
+from app.auth.crypto import hash_password
+from app.auth.models import User
+from app.auth.service import AuthService
+from app.core.config import Settings
+from app.core.keys import load_keys
+from app.data_layer.service import DataLayerService
+from app.db.uow import uow_factory_from_session_factory
+from app.llm.mock import MockLLMClient
+from app.main import create_app
+from app.tools.search.mock import MockSearchProvider
+
+
+@pytest.fixture
+def settings(tmp_path) -> Settings:
+    base = Settings()
+    test_db = base.test_database_url or base.database_url
+    return base.model_copy(
+        update={
+            "env": "test",
+            "database_url": test_db,
+            "storage_backend": "local",
+            "local_storage_dir": tmp_path / "objects",
+        }
+    )
+
+
+@pytest.fixture
+def app(settings: Settings):
+    return create_app(settings)
+
+
+@dataclass
+class TestEnv:
+    app: Any
+    client: AsyncClient
+    session_factory: async_sessionmaker[AsyncSession]
+    redis: Any
+
+
+@pytest.fixture
+async def env(app) -> AsyncIterator[TestEnv]:
+    async with app.router.lifespan_context(app):
+        engine = app.state.engine
+        connection = await engine.connect()
+        transaction = await connection.begin()
+        session_factory = async_sessionmaker(
+            bind=connection,
+            expire_on_commit=False,
+            autoflush=False,
+            join_transaction_mode="create_savepoint",
+        )
+        uow_factory = uow_factory_from_session_factory(session_factory)
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        settings = app.state.settings
+        keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
+
+        app.state.uow_factory = uow_factory
+        app.state.redis = fake_redis
+        app.state.data_layer = DataLayerService(uow_factory, app.state.event_bus, app.state.clock)
+        app.state.auth_service = AuthService(
+            settings, fake_redis, uow_factory, app.state.clock, keys
+        )
+        app.state.llm_client = MockLLMClient()
+        app.state.search_provider = MockSearchProvider()
+        app.state.generation_runner = GenerationRunner(
+            settings=settings,
+            redis=fake_redis,
+            data_layer=app.state.data_layer,
+            registry=app.state.model_registry,
+            llm_client=app.state.llm_client,
+            clock=app.state.clock,
+        )
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            try:
+                yield TestEnv(
+                    app=app,
+                    client=client,
+                    session_factory=session_factory,
+                    redis=fake_redis,
+                )
+            finally:
+                await transaction.rollback()
+                await connection.close()
+                await fake_redis.aclose()
+
+
+@pytest.fixture
+def client(env: TestEnv) -> AsyncClient:
+    return env.client
+
+
+@pytest.fixture
+def create_user(env: TestEnv):
+    async def _create(
+        username: str,
+        password: str = "password123",
+        role: str = "user",
+    ) -> User:
+        async with env.session_factory() as session:
+            user = User(
+                tenant_id=env.app.state.settings.default_tenant_id,
+                username=username,
+                password_hash=hash_password(password),
+                role=role,
+                status="active",
+            )
+            session.add(user)
+            await session.commit()
+            await session.refresh(user)
+            return user
+
+    return _create
+
+
+@pytest.fixture
+def login(env: TestEnv):
+    async def _login(username: str, password: str = "password123") -> dict:
+        response = await env.client.post(
+            "/api/v1/auth/login",
+            json={"username": username, "password": password},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    return _login

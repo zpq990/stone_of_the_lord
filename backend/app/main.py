@@ -1,0 +1,244 @@
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.agents.copywriting.routes import router as copywriting_router
+from app.agents.generation import GenerationRunner
+from app.agents.research.routes import router as research_router
+from app.agents.sales.routes import router as sales_router
+from app.agents.tasks.routes import router as tasks_router
+from app.auth.routes import apikeys_router
+from app.auth.routes import internal_router as auth_internal_router
+from app.auth.routes import router as auth_router
+from app.auth.service import AuthService
+from app.common.errors import AppError, app_error_handler, error_body, get_trace_id
+from app.common.idempotency import CachedReplay
+from app.common.tracing import TraceMiddleware
+from app.core.clock import SystemClock
+from app.core.config import Settings, get_settings
+from app.core.keys import load_keys
+from app.core.logging import configure_logging
+from app.data_layer.files_routes import router as files_router
+from app.data_layer.routes import router as data_router
+from app.data_layer.service import DataLayerService
+from app.data_layer.storage import build_storage
+from app.data_layer.storage.minio_backend import MinioStorage
+from app.db.session import create_engine, create_session_factory
+from app.db.uow import uow_factory_from_session_factory
+from app.gateway.routes import router as gateway_router
+from app.gateway.rules import GatewayRouter, RuleRouter
+from app.llm.factory import build_llm_client, build_model_registry
+from app.llm.routes import router as models_router
+from app.messaging.inprocess import InProcessEventBus
+from app.tools.search.factory import build_search_provider
+
+logger = logging.getLogger(__name__)
+
+_HTTP_CODE_MAP = {
+    401: "invalid_token",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    429: "rate_limited",
+}
+
+
+def _validation_details(exc: RequestValidationError) -> list[dict[str, Any]]:
+    details = []
+    for error in exc.errors():
+        location = [str(part) for part in error.get("loc", ()) if part != "body"]
+        details.append(
+            {
+                "field": ".".join(location) or "body",
+                "message": error.get("msg", "invalid value"),
+            }
+        )
+    return details
+
+
+async def _http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    code = _HTTP_CODE_MAP.get(exc.status_code, f"http_{exc.status_code}")
+    message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=error_body(code, message, None, get_trace_id(request)),
+        headers=exc.headers or None,
+    )
+
+
+async def _validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content=error_body(
+            "validation_error",
+            "Request validation failed",
+            _validation_details(exc),
+            get_trace_id(request),
+        ),
+    )
+
+
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("unhandled exception", extra={"trace_id": get_trace_id(request)})
+    return JSONResponse(
+        status_code=500,
+        content=error_body("internal_error", "Internal server error", None, get_trace_id(request)),
+    )
+
+
+async def _cached_replay_handler(request: Request, exc: CachedReplay) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content=exc.body)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.log_level)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine: AsyncEngine = create_engine(settings)
+        session_factory = create_session_factory(engine)
+        from redis.asyncio import Redis
+
+        redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        storage = build_storage(settings)
+        if isinstance(storage, MinioStorage):
+            try:
+                await storage.ensure_bucket()
+            except Exception:  # MinIO may not be up yet; /ready reports it.
+                logger.warning("minio bucket check failed at startup", exc_info=True)
+        event_bus = InProcessEventBus()
+        clock = SystemClock()
+        uow_factory = uow_factory_from_session_factory(session_factory)
+        data_layer = DataLayerService(uow_factory, event_bus, clock)
+        model_registry = build_model_registry(settings)
+        llm_client = build_llm_client(settings)
+        search_provider = build_search_provider(settings)
+        generation_runner = GenerationRunner(
+            settings=settings,
+            redis=redis,
+            data_layer=data_layer,
+            registry=model_registry,
+            llm_client=llm_client,
+            clock=clock,
+        )
+        gateway_router = GatewayRouter(RuleRouter.from_yaml(settings.routing_rules_path))
+        try:
+            keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
+            auth_service: AuthService | None = AuthService(
+                settings, redis, uow_factory, clock, keys
+            )
+        except FileNotFoundError:
+            auth_service = None
+            logger.warning(
+                "JWT keys not found; auth endpoints are unavailable. "
+                "Run backend/scripts/gen_jwt_keys.py to generate them."
+            )
+
+        app.state.settings = settings
+        app.state.engine = engine
+        app.state.session_factory = session_factory
+        app.state.uow_factory = uow_factory
+        app.state.redis = redis
+        app.state.storage = storage
+        app.state.event_bus = event_bus
+        app.state.clock = clock
+        app.state.data_layer = data_layer
+        app.state.auth_service = auth_service
+        app.state.gateway_router = gateway_router
+        app.state.model_registry = model_registry
+        app.state.llm_client = llm_client
+        app.state.search_provider = search_provider
+        app.state.generation_runner = generation_runner
+
+        try:
+            yield
+        finally:
+            await event_bus.close()
+            await redis.aclose()
+            await engine.dispose()
+
+    app = FastAPI(
+        title="Stone Agent",
+        version=settings.app_version,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=[settings.trace_header],
+    )
+    app.add_middleware(TraceMiddleware, header_name=settings.trace_header)
+
+    app.add_exception_handler(AppError, app_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(RequestValidationError, _validation_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(CachedReplay, _cached_replay_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(Exception, _unhandled_exception_handler)
+
+    app.include_router(auth_router)
+    app.include_router(apikeys_router)
+    app.include_router(auth_internal_router)
+    app.include_router(data_router)
+    app.include_router(sales_router)
+    app.include_router(files_router)
+    app.include_router(gateway_router)
+    app.include_router(models_router)
+    app.include_router(research_router)
+    app.include_router(copywriting_router)
+    app.include_router(tasks_router)
+
+    @app.get("/health", tags=["ops"])
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "version": settings.app_version}
+
+    @app.get("/ready", tags=["ops"])
+    async def ready(request: Request) -> JSONResponse:
+        checks: dict[str, bool] = {}
+        engine: AsyncEngine = request.app.state.engine
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(text("SELECT 1"))
+            checks["db"] = True
+        except Exception:
+            checks["db"] = False
+
+        try:
+            checks["redis"] = bool(await request.app.state.redis.ping())
+        except Exception:
+            checks["redis"] = False
+
+        try:
+            checks["storage"] = bool(await request.app.state.storage.health())
+        except Exception:
+            checks["storage"] = False
+
+        healthy = all(checks.values())
+        return JSONResponse(
+            status_code=200 if healthy else 503,
+            content={"status": "ok" if healthy else "degraded", "checks": checks},
+        )
+
+    return app
+
+
+app = create_app()

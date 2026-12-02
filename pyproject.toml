@@ -1,0 +1,76 @@
+[project]
+name = "stone-agent-workspace"
+version = "0.1.0"
+description = "Stone Agent M0 workspace"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["backend", "apps/cli"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "pytest-cov>=5.0",
+  "fakeredis>=2.23",
+  "respx>=0.21",
+  "time-machine>=2.14",
+  "ruff>=0.6",
+  "mypy>=1.10",
+  "import-linter>=2.0",
+  "types-PyYAML>=6.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["backend", "apps/cli"]
+exclude = ["spike", "docs", "**/*.md", "backend/migrations/versions", "backend/contracts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+ignore = ["B008", "RUF001", "RUF002", "RUF003"]  # FastAPI Depends defaults; Chinese punctuation
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "stone_cli"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+exclude = "(^backend/migrations/|^backend/contracts/)"
+mypy_path = "backend:apps/cli"
+
+[[tool.mypy.overrides]]
+module = ["uuid_utils.*", "minio.*", "fakeredis.*", "importlinter.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["backend", "apps/cli"]
+testpaths = ["backend/tests", "apps/cli/tests"]
+markers = [
+  "e2e: end-to-end tests that need a real server and services",
+  "integration: tests that need PostgreSQL and Redis",
+]
+addopts = "-ra"
+
+[tool.importlinter]
+root_packages = ["app", "stone_cli"]
+
+[[tool.importlinter.contracts]]
+name = "agents/gateway must not import data-layer internals or ORM models"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = ["app.agents", "app.gateway"]
+forbidden_modules = [
+  "app.data_layer.repository",
+  "app.db",
+  "app.auth.models",
+  "app.data_layer.models",
+]

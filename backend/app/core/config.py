@@ -1,0 +1,130 @@
+"""Application settings (pydantic-settings, STONE_ prefix)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+from pydantic import AliasChoices, Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT_DIR = Path(__file__).resolve().parents[3]
+
+
+def _find_env_file() -> Path | None:
+    candidates = [Path.cwd() / ".env", ROOT_DIR / ".env"]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="STONE_",
+        env_file=_find_env_file(),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    env: Literal["dev", "test", "prod"] = "dev"
+    api_port: int = 9560
+    app_name: str = "stone-agent"
+    app_version: str = "0.1.0"
+    log_level: str = "INFO"
+
+    database_url: str = "postgresql+asyncpg://postgres@127.0.0.1:5432/stone_agent_dev"
+    redis_url: str = "redis://127.0.0.1:6379/0"
+
+    storage_backend: Literal["minio", "local"] = "minio"
+    minio_endpoint: str = "127.0.0.1:9561"
+    minio_access_key: str = "stone"
+    minio_secret_key: str = "stone-secret"
+    minio_bucket: str = "stone"
+    minio_secure: bool = False
+    local_storage_dir: Path = ROOT_DIR / "backend" / ".data" / "objects"
+
+    jwt_private_key_path: Path = ROOT_DIR / "backend" / ".secrets" / "jwt_private.pem"
+    jwt_public_key_path: Path = ROOT_DIR / "backend" / ".secrets" / "jwt_public.pem"
+    jwt_issuer: str = "stone-agent"
+    access_token_ttl_seconds: int = 900
+    refresh_token_ttl_seconds: int = 604800
+    service_token_ttl_seconds: int = 300
+    api_key_ttl_days: int = 7
+
+    cors_origins: str = "http://127.0.0.1:3000"
+    cookie_secure: bool = False
+    upload_max_bytes: int = 20 * 1024 * 1024
+
+    routing_rules_path: Path = ROOT_DIR / "config" / "gateway" / "routing_rules.yaml"
+    rate_limit_auth_per_min: int = 60
+    rate_limit_anon_per_min: int = 30
+    rate_limit_login_per_min: int = 5
+
+    default_tenant_id: UUID = UUID(int=0)
+    trace_header: str = "X-Trace-Id"
+
+    # LLM
+    llm_provider: Literal["opencode", "litellm", "mock"] = "opencode"
+    opencode_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OPENCODE_API_KEY", "STONE_OPENCODE_API_KEY"),
+    )
+    opencode_base_url: str = "https://opencode.ai/zen/go"
+    litellm_base_url: str = "http://127.0.0.1:9564/v1"
+    litellm_api_key: str | None = None
+    llm_default_model: str = "llm/deepseek-v4-pro"
+    llm_timeout_seconds: float = 120.0
+    llm_max_tokens: int = 4096
+    llm_temperature: float = 0.7
+    llm_providers_path: Path = ROOT_DIR / "config" / "registry" / "llm_providers.yaml"
+
+    # Search
+    search_provider: Literal["searxng", "mock", "none"] = "searxng"
+    searxng_base_url: str = "http://127.0.0.1:9563"
+    search_engines: str = "google,bing,duckduckgo"
+    search_timeout_seconds: float = 10.0
+    search_limit: int = 5
+    search_sources_path: Path = ROOT_DIR / "config" / "registry" / "search_sources.yaml"
+
+    # Generation / SSE
+    generation_max_concurrent: int = 2
+    sse_ping_seconds: float = 15.0
+
+    test_database_url: str | None = None
+    test_redis_url: str | None = None
+
+    @property
+    def search_engine_list(self) -> tuple[str, ...]:
+        return tuple(engine.strip() for engine in self.search_engines.split(",") if engine.strip())
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @model_validator(mode="after")
+    def _resolve_paths(self) -> Settings:
+        for name in (
+            "local_storage_dir",
+            "jwt_private_key_path",
+            "jwt_public_key_path",
+            "routing_rules_path",
+            "llm_providers_path",
+            "search_sources_path",
+        ):
+            value = getattr(self, name)
+            if not value.is_absolute():
+                setattr(self, name, ROOT_DIR / value)
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+def reset_settings_cache() -> None:
+    get_settings.cache_clear()

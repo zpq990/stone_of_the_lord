@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: stone
+          POSTGRES_PASSWORD: stone
+          POSTGRES_DB: stone_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U stone -d stone_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      STONE_ENV: test
+      STONE_DATABASE_URL: postgresql+asyncpg://stone:stone@127.0.0.1:5432/stone_test
+      STONE_TEST_DATABASE_URL: postgresql+asyncpg://stone:stone@127.0.0.1:5432/stone_test
+      STONE_REDIS_URL: redis://127.0.0.1:6379/0
+      STONE_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+      STONE_STORAGE_BACKEND: local
+      STONE_JWT_PRIVATE_KEY_PATH: backend/.secrets/jwt_private.pem
+      STONE_JWT_PUBLIC_KEY_PATH: backend/.secrets/jwt_public.pem
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --all-packages
+      - run: uv pip install -e ./backend -e ./apps/cli --no-deps
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy backend/app apps/cli/stone_cli
+      - run: PYTHONPATH=backend:apps/cli uv run lint-imports
+      - run: cd backend && uv run python -m scripts.gen_jwt_keys
+      - run: cd backend && uv run alembic upgrade head
+      - run: cd backend && uv run alembic check
+      - run: uv run pytest -q

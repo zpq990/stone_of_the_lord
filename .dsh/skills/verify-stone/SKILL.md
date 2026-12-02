@@ -1,0 +1,282 @@
+---
+name: verify-stone
+description: Stone Agent（多系统 Agent 交互系统）的提交前验证清单。启动 SSE/Web 服务检查健康检查与逐 token 流式输出，启动并调用 CLI 脚本检查 SSE 客户端与 API Key 生命周期（生成/过期/作废/重生成），每一步对照「预期结果」，全部通过才允许提交。修改代码后、git commit 之前，或用户说「验证一下 / 提交前检查 / 跑一遍 verify / 回归一下」时使用。
+---
+
+# verify-stone：Stone Agent 提交前验证清单
+
+> 目标：每次改完代码、提交之前，按本文档从「服务端/Web」到「CLI 客户端」逐项验证。每一步都必须看到对应的「预期结果」；任何一步对不上，先定位修复、重跑通过，再提交，**不要带病提交**。
+
+## 0. 当前项目状态（动手前先读）
+
+项目当前处于 **M0（后端 + CLI）已实现、Web UI 后置**：
+
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.1）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）。
+- **尚未实现**：Next.js Web UI、调研/文案 SSE、LLM、搜索（M1+）。
+
+因此验证分三档：
+
+| 档位 | 内容 | 状态 |
+|---|---|---|
+| 第 1 部分 | `spike/` 早期脚本（SSE / API Key 生命周期） | 可选回归 |
+| 第 2 部分 | **M0 后端 + CLI 验证清单** | ✅ 每次改代码后必跑 |
+| 第 3 部分 | 目标 Web（Next.js）验证清单 | ⏳ 待实现后启用 |
+
+## 前置准备
+
+- Python：项目 venv 在 `spike/.venv/Scripts/python.exe`（3.12）；系统另有 `python`（3.11）/ `py`（3.14）可用。
+- 纯标准库脚本（`01b`、`01_sse_client`、`02`）**零依赖**，任意 Python 都能跑。
+- FastAPI 脚本（`01_sse_streaming.py`）需要 `fastapi` + `uvicorn`，**当前 venv 未安装**；要用它先 `pip install fastapi uvicorn`，否则直接用零依赖的标准库版即可。
+
+---
+
+## 1. 当前可运行验证（Spike 阶段）
+
+### 1.1 Web 服务：SSE 流式（对应设计 §5.6 / §5.7）
+
+当前「Web 服务」就是 SSE 流式服务，验证点：**text/event-stream + data 帧 + 逐帧 flush，实现「边生成边推 token」**。
+
+**启动（纯标准库版，零依赖，推荐）：**
+
+```powershell
+& "spike\.venv\Scripts\python.exe" "spike\01b_sse_stdlib.py"
+```
+
+预期：控制台打印 `SSE server on http://127.0.0.1:8470`，进程保持前台运行、不退出（就是监听状态）。
+
+**启动（FastAPI 版，需先装依赖）：**
+
+```powershell
+& "spike\.venv\Scripts\python.exe" -m pip install fastapi uvicorn
+# 在 spike 目录下启动
+& "spike\.venv\Scripts\python.exe" -m uvicorn 01_sse_streaming:app --port 8470
+```
+
+**浏览器 / HTTP 检查点：**
+
+| 步骤 | 操作 | 预期结果 | 适用版本 |
+|---|---|---|---|
+| 1 | 浏览器打开 `http://127.0.0.1:8470/health` | 页面显示 `{"ok":true}` | 仅 FastAPI 版 |
+| 2 | 浏览器打开 `http://127.0.0.1:8470/docs` | 显示 Swagger 文档页，可见 `POST /agents/research`、`GET /health` | 仅 FastAPI 版 |
+
+> 纯标准库版（`01b`）只实现了 `POST /agents/research`，没有 GET 端点，浏览器直接打开首页看不到内容属正常；它的核心验证走下面 1.2 的 CLI 客户端。
+
+### 1.2 CLI：SSE 客户端（`spike/01_sse_client.py`）
+
+**启动/调用（先保持 1.1 的服务器运行，另开一个终端）：**
+
+```powershell
+& "spike\.venv\Scripts\python.exe" "spike\01_sse_client.py"
+```
+
+**预期结果（逐行对照）：**
+
+```text
+status=200 content-type=text/event-stream
+[  0.05s] 首token 调研
+[  0.20s] 后续     报告
+[  0.35s] 后续     ：
+[  0.50s] 后续     结论
+[  0.65s] 后续     是
+[  0.80s] 后续     A
+[  0.95s] 后续     方案
+[  1.10s] 后续     更
+[  1.25s] 后续     优
+[  1.40s] 后续     。
+[  1.55s] 后续     [DONE]
+[  1.55s] 流结束
+```
+
+**检查点：**
+
+- 首行 `status=200` 且 `content-type=text/event-stream`（服务端确实以 SSE 响应）。
+- 首 token 延迟约 0.05s，之后每个 token 间隔约 0.15s（证明「边生成边推」，非一次性返回）。
+- 结尾出现 `[DONE]` 帧，随后客户端打印 `流结束`。
+
+### 1.3 CLI：API Key 生命周期（`spike/02_apikey_lifecycle.py`）
+
+**启动/调用：**
+
+```powershell
+& "spike\.venv\Scripts\python.exe" "spike\02_apikey_lifecycle.py"
+```
+
+**预期结果（逐段对照）：**
+
+```text
+=== 生成 ===
+明文(仅返回一次)  : sk-...                      # 完整 key 只在这里出现一次
+key_prefix(可展示) : sk-XXXXXXXX                 # sk- + 前 8 位
+key_hash(落库)     : ce1b80caa0d67d55...         # 落库只存 SHA-256 哈希
+expires_at         : 2026-12-07T12:00:00+00:00  # 创建时间 + 7 天
+
+=== 校验场景 ===
+[有效期内 + scope 匹配] ok=True reason=ok
+[scope 不足(video:rw)] ok=False reason=insufficient_scope
+[第 7 天整(到期边界)] ok=False reason=api_key_expired
+[7 天 + 1 秒(过期)] ok=False reason=api_key_expired
+[作废后]             ok=False reason=revoked
+[重生成后] 旧 key 有效=False, 新 key 有效=True(ok)
+```
+
+**检查点（对应设计 §4.3 / §4.5）：**
+
+- 完整 key 只在生成时出现一次；落库只有哈希与 prefix。
+- 过期边界：第 7 天整即判过期（`api_key_expired`）。
+- 作废后立即失效（`revoked`）。
+- 重生成后旧 key 失效、新 key 生效。
+
+> 注：脚本内部 `now` 写死为 `2026-11-30T12:00:00Z`，所以 `expires_at` 恒为 `2026-12-07T12:00:00+00:00`，属预期，不是 bug。
+
+### 1.4 不可运行的参考项（跳过，不阻塞提交）
+
+- `spike/03_langgraph_stream.py`：需要 LangGraph + LiteLLM 端点 + LLM key，本环境无 key，无法运行，仅作参考。
+- `spike/04_pgvector_search.sql`：需要 PostgreSQL 16 + pgvector，无库则跳过。
+
+---
+
+## 2. M0 后端 + CLI 验证清单（每次改代码后必跑）
+
+### 2.1 前置准备
+
+- `.env` 使用独立的 `stone_agent_dev` / `stone_agent_test`，**不要复用本机已有的 `stone` 库**。
+- PostgreSQL 运行；Redis 运行（开发登录/限流需要，仅跑测试时可用 fakeredis）。
+- 无 MinIO 时设置 `STONE_STORAGE_BACKEND=local`。
+
+```bash
+cd backend
+uv run alembic upgrade head          # 预期：Running upgrade -> ...，无报错
+uv run python -m scripts.gen_jwt_keys
+uv run python -m scripts.seed_admin --username admin
+uv run alembic check                 # 预期：No new upgrade operations detected
+```
+
+启动（必须是单 worker，进程内事件总线）：
+
+```bash
+cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
+```
+
+### 2.2 健康检查
+
+| 步骤 | 操作 | 预期 |
+|---|---|---|
+| 1 | `GET /health` | `200 {"status":"ok","version":"0.1.0"}` |
+| 2 | `GET /ready` | `200 {"status":"ok","checks":{"db":true,"redis":true,"storage":true}}` |
+| 3 | 未知路径 | `404 {"code":"not_found","trace_id":"..."}`，响应头有 `X-Trace-Id` |
+
+### 2.3 认证链路
+
+```bash
+# 登录：预期 200；body 含 accessToken；Set-Cookie stone_refresh（HttpOnly; SameSite=strict）
+curl -s -i -X POST http://127.0.0.1:9560/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<你的密码>"}'
+
+# 当前用户：预期 username=admin，scopes 含 account:rw
+curl -s http://127.0.0.1:9560/api/v1/auth/me -H "Authorization: Bearer $TOKEN"
+
+# 创建 API Key：预期 201；plaintext 仅此一次返回；keyPrefix 为 sk- + 8 位
+curl -s -X POST http://127.0.0.1:9560/api/v1/apikeys \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"cli"}'
+```
+
+### 2.4 CLI：配置与销售全流程
+
+```bash
+uv run stone config set-url http://127.0.0.1:9560
+uv run stone auth set-key --key sk-...
+uv run stone auth status                 # 预期：username / role / scopes
+
+uv run stone sales cards create --name 张三 --company 某公司 --tags vip
+uv run stone sales cards list            # 预期：1 条
+uv run stone sales cards get <id>
+uv run stone sales cards update <id> --version 1 --phone 13800000000
+# 预期：version 变为 2；再次用 version=1 更新 -> 409 version_conflict
+
+uv run stone sales visits create --customer-id <id> --planned-at 2026-12-05T10:00:00Z
+uv run stone sales visits list --customer-id <id>     # 预期：status=planned
+uv run stone sales records create --customer-id <id> --content "沟通顺利"
+uv run stone sales records list --customer-id <id>
+```
+
+### 2.5 M1：调研 / 文案（SSE）
+
+前置：无真实 LLM key 时设置 `STONE_LLM_PROVIDER=mock`；无 SearXNG 时 `STONE_SEARCH_PROVIDER=none`（测试用 `mock`）。
+
+```bash
+# 模型白名单（需登录）
+curl -s http://127.0.0.1:9560/api/v1/models -H "Authorization: Bearer $TOKEN"
+
+# 调研 SSE：预期 meta -> token... -> done {result_id, search_degraded}
+curl -N -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"2026 年 AI Agent 行业趋势","model":"llm/deepseek-v4-pro"}'
+
+# 结果落库（done 前已 commit）与历史
+curl -s http://127.0.0.1:9560/api/v1/agents/research/<result_id> -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:9560/api/v1/agents/research -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $TOKEN"
+
+# CLI
+uv run stone models list
+uv run stone research create "2026 年 AI Agent 行业趋势"
+uv run stone research list
+uv run stone research get <result_id>
+uv run stone copywriting create "朋友圈新品推广" --style 轻松 --audience 老客户
+uv run stone copywriting list
+```
+
+检查点：
+
+| 场景 | 预期 |
+|---|---|
+| 未知 `model` | `400 validation_error`（流开始前） |
+| LLM 无 key / LiteLLM 不可用 | `503 service_unavailable`（流开始前） |
+| LLM 中途失败 | `event: error` + `agent_task.status=failed`，不落正式结果 |
+| 第 3 个并发生成 | `429 rate_limited` + `Retry-After` |
+| 客户端断连 | 后台继续生成并落库，历史可查 |
+| 用户 B 读用户 A 的报告/文案 | `404 not_found` |
+
+### 2.6 隔离、幂等与错误
+
+| 场景 | 预期 |
+|---|---|
+| 用户 B 读取用户 A 的名片/文件 | `404 not_found`（不泄露存在性） |
+| 同一 `Idempotency-Key` 重复 POST 建名片 | 两次相同 201 body，数据库只有 1 条 |
+| 错误密码登录 | `401 invalid_credentials` |
+| 已作废 API Key | `401 api_key_revoked` |
+| 过期 API Key | `401 api_key_expired` |
+| 认证接口超 60 次/分钟 | `429` + `Retry-After` |
+| 普通用户创建带 `account:rw` 的 API Key | `403 insufficient_scope` |
+
+### 2.7 质量门（全部通过才允许提交）
+
+```bash
+uv run pytest -q
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy backend/app apps/cli/stone_cli
+PYTHONPATH="backend;apps/cli" uv run lint-imports     # Linux/macOS 用冒号
+cd backend && uv run alembic check
+cd backend && uv run python -m scripts.export_openapi && git diff --exit-code backend/contracts/openapi.json
+```
+
+### 2.8 失败处理
+
+任一步不符：先定位修复、重跑通过；**不带病提交**。
+
+---
+
+## 3. 提交前检查清单（每次 commit 前过一遍）
+
+- [ ] 前置：M1 档位；`.env` 指向独立库，密钥文件未入库
+- [ ] 服务启动：`/health`、`/ready` 三项正常
+- [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
+- [ ] CLI 销售（名片/行程/记录）全流程通过
+- [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
+- [ ] 用户隔离、幂等、并发 429、断连继续
+- [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI）全绿
+- [ ] 任一步失败：先修复重跑，通过后再 `git add` + `git commit`

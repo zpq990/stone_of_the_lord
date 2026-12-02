@@ -1,0 +1,45 @@
+"""LLM client protocol and shared types."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+Role = Literal["system", "user", "assistant"]
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: Role
+    content: str
+
+    def to_openai(self) -> dict[str, str]:
+        return {"role": self.role, "content": self.content}
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    alias: str
+    provider: str
+    model: str
+    default_for: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PreparedGeneration:
+    messages: list[ChatMessage]
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    degraded: bool = False
+
+
+class LLMClient(Protocol):
+    def stream_chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        model: ModelInfo,
+        temperature: float,
+        max_tokens: int,
+    ) -> AsyncIterator[str]: ...

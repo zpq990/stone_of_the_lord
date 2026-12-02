@@ -1,0 +1,13 @@
+# LLM 能力注册表（M1：OpenCode Go，Anthropic Messages API）
+llm_providers:
+  - id: opencode-go
+    type: opencode
+    base_url: https://opencode.ai/zen/go
+    models:
+      - alias: llm/deepseek-v4-pro
+        model: deepseek-v4-pro
+        default_for: [research, copywriting]
+      - alias: llm/gpt-6-luna
+        model: gpt-6-luna
+      - alias: llm/kimi-k3
+        model: kimi-k3

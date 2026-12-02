@@ -1,0 +1,137 @@
+# Stone Agent
+
+多系统 Agent 交互系统。当前处于 **M1**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）。Web UI、pgvector、LangGraph、NATS 在后续阶段。
+
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.1）。
+
+## 目录
+
+```
+backend/          FastAPI 后端（app/、migrations/、scripts/、tests/）
+apps/cli/         Typer CLI（stone）
+config/           网关规则等非敏感配置
+infra/            docker-compose 与本地回退说明
+docs/             设计文档
+spike/            早期技术验证脚本
+```
+
+## 环境要求
+
+- Python 3.12（`uv` 管理，`uv sync` 会自动准备）
+- PostgreSQL 16+（本机 18 亦可）
+- Redis 7+（登录/刷新令牌/限流/生成并发使用；仅跑测试时可用 fakeredis 替代）
+- 可选：MinIO（默认本地文件存储，`STONE_STORAGE_BACKEND=local` 即可不装）
+
+## 快速开始（本机 PostgreSQL）
+
+```bash
+# 1. 依赖（uv sync + editable 安装；Windows 建议直接跑 bootstrap）
+bash scripts/bootstrap.sh          # Windows PowerShell: ./scripts/bootstrap.ps1
+
+# 2. 配置：复制模板并填入 DSN
+cp .env.example .env
+#   STONE_DATABASE_URL=postgresql+asyncpg://postgres:<password>@127.0.0.1:5432/stone_agent_dev
+#   STONE_TEST_DATABASE_URL=.../stone_agent_test
+#   注意：不要复用其它项目已有的 stone 库
+
+# 3. 建库（示例）
+psql -U postgres -h 127.0.0.1 -p 5432 -c "CREATE DATABASE stone_agent_dev;"
+psql -U postgres -h 127.0.0.1 -p 5432 -c "CREATE DATABASE stone_agent_test;"
+
+# 4. 迁移 + JWT 密钥 + 管理员
+cd backend
+uv run alembic upgrade head
+uv run python -m scripts.gen_jwt_keys
+uv run python -m scripts.seed_admin --username admin
+cd ..
+
+# 5. 启动（单 worker：进程内事件总线；端口约定见 docs/端口分配.md）
+cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
+```
+
+> 没有 Redis 且无管理员权限时，可用开发用的 fakeredis TCP 服务（**不要用于生产**）：
+>
+> ```bash
+> cd backend && uv run python -m scripts.run_fake_redis --port 6379
+> ```
+
+健康检查：
+
+```bash
+curl -s http://127.0.0.1:9560/health
+curl -s http://127.0.0.1:9560/ready   # db/redis/storage
+```
+
+## Docker Compose（仅 MinIO）
+
+PostgreSQL 使用本机 **5432**、Redis 使用本机 **6379**，不放进 compose。
+
+```bash
+docker compose -f infra/docker-compose.yml up -d
+# MinIO API 9561 / 控制台 9562
+```
+
+## CLI
+
+```bash
+# 安装为命令（uv workspace 内）
+uv run stone --help
+
+stone config set-url http://127.0.0.1:9560
+stone auth set-key            # 交互粘贴 API Key（需先在账号下创建 Key）
+stone auth status
+stone sales cards create --name 张三 --company 某公司
+stone sales cards list
+stone sales visits create --customer-id <id> --planned-at 2026-12-05T10:00:00Z
+stone sales records create --customer-id <id> --content "沟通顺利"
+
+# M1：调研 / 文案（SSE 流式）
+stone research create "2026 年 AI Agent 行业趋势"
+stone research list
+stone research get <result_id>
+stone copywriting create "朋友圈新品推广" --style 轻松 --audience 老客户 --platforms 朋友圈
+stone copywriting list
+stone models list
+```
+
+## M1 生成接口（SSE）
+
+```bash
+curl -N -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"2026 年 AI Agent 行业趋势","model":"llm/deepseek-v4-pro"}'
+# 预期：event: meta -> event: token ... -> event: done {result_id}
+
+curl -s http://127.0.0.1:9560/api/v1/agents/research -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $TOKEN"
+```
+
+- **没有 LLM key** 时可用 `STONE_LLM_PROVIDER=mock` 验证完整链路。
+- `STONE_LLM_DEFAULT_MODEL` 可写别名（`llm/deepseek-v4-pro`）或真实模型名（`deepseek-v4-pro`），两种都支持。
+- **没有 SearXNG** 时保持 `STONE_SEARCH_PROVIDER=none`（或 `mock` 仅测试），生成会自动降级并在 `done.search_degraded` 标注。
+- `purpose` 最长 64 字符（与数据库一致）。
+- 每用户并发生成上限默认 2，超出返回 429。
+
+## 测试与质量门
+
+```bash
+uv run pytest -q                     # 单元 + 集成 + 契约 + CLI
+uv run ruff check . && uv run ruff format --check .
+uv run mypy backend/app apps/cli/stone_cli
+PYTHONPATH="backend;apps/cli" uv run lint-imports   # Windows
+# Linux/macOS: PYTHONPATH=backend:apps/cli
+```
+
+> 若 `uv run stone` 或 `import app` 提示找不到模块（editable 安装异常），执行：
+>
+> ```bash
+> uv pip install -e ./backend -e ./apps/cli
+> ```
+
+集成测试使用独立的 `STONE_TEST_DATABASE_URL` 与 fakeredis，不依赖本机 Redis。
+
+## 安全
+
+- `.env`、`backend/.secrets/`、`backend/.data/` 均不入版本库。
+- `config/token api.txt` 为历史明文 key 文件，已在 `.gitignore`；请尽快迁入 `.env` 并从磁盘删除。
+- 生产部署用 Vault/云 KMS 注入密钥，不硬编码。
