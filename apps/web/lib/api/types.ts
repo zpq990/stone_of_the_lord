@@ -386,6 +386,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/stream/{task_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream Task
+         * @description Stream task status changes (meta/status/ping/done/error).
+         *
+         *     The task is checked before the stream opens so 404 / cross-user access
+         *     stays a normal JSON error. Tokens are not replayed; this is a progress
+         *     stream for asynchronous tasks.
+         */
+        get: operations["stream_task_api_v1_stream__task_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{task_id}": {
         parameters: {
             query?: never;
@@ -449,6 +473,26 @@ export interface paths {
         put?: never;
         /** Create Entity */
         post: operations["create_entity_internal_data__entity__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/internal/data/{entity}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Search Entity
+         * @description Keyword search over an entity's configured searchable fields.
+         */
+        post: operations["search_entity_internal_data__entity__search_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -881,6 +925,20 @@ export interface components {
             layer: string;
             /** Matched */
             matched?: string | null;
+        };
+        /** SearchRequest */
+        SearchRequest: {
+            /** Cursor */
+            cursor?: string | null;
+            /**
+             * Limit
+             * @default 20
+             */
+            limit: number;
+            /** Query */
+            query: string;
+            /** Tag */
+            tag?: string | null;
         };
         /** TaskOut */
         TaskOut: {
@@ -2033,6 +2091,37 @@ export interface operations {
             };
         };
     };
+    stream_task_api_v1_stream__task_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_task_api_v1_tasks__task_id__get: {
         parameters: {
             query?: never;
@@ -2181,6 +2270,46 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    search_entity_internal_data__entity__search_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-User-Id": string;
+                "X-Tenant-Id": string;
+            };
+            path: {
+                entity: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SearchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };

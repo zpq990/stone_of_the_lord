@@ -75,7 +75,9 @@ export function intentDescription(intent: string): string {
 }
 
 export function layerLabel(layer: string): string {
-  return layer === "rule" ? "规则命中" : "兜底";
+  if (layer === "rule") return "规则命中";
+  if (layer === "llm") return "LLM 兜底";
+  return "兜底";
 }
 
 export function confidenceLabel(confidence: number): string {

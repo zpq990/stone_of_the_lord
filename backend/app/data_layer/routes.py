@@ -7,16 +7,25 @@ from typing import Annotated, Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Request
+from pydantic import Field
 
 from app.auth.deps import get_user_context, require_service_jwt
 from app.common.casing import camelize
 from app.common.errors import ValidationError, get_trace_id
 from app.common.pagination import PageParams, page_params
+from app.common.schemas import CamelModel
 from app.data_layer.deps import get_data_layer
 from app.data_layer.registry import FilterSet, get_spec
 from app.data_layer.service import DataLayerService
 
 router = APIRouter(prefix="/internal/data", tags=["internal"])
+
+
+class SearchRequest(CamelModel):
+    query: str = Field(min_length=1, max_length=200)
+    limit: int = Field(default=20, ge=1, le=100)
+    cursor: str | None = None
+    tag: str | None = None
 
 
 def _parse_datetime(raw: str) -> datetime:
@@ -81,6 +90,40 @@ async def create_entity(
         actor_type="service",
     )
     return {"id": str(result["id"]), "version": int(result.get("version", 1))}
+
+
+@router.post("/{entity}/search")
+async def search_entity(
+    entity: str,
+    payload: SearchRequest,
+    _principal: Annotated[object, Depends(require_service_jwt)],
+    context: Annotated[tuple[UUID, UUID], Depends(get_user_context)],
+    service: Annotated[DataLayerService, Depends(get_data_layer)],
+) -> dict[str, Any]:
+    """Keyword search over an entity's configured searchable fields."""
+    spec = get_spec(entity)
+    if not spec.searchable:
+        raise ValidationError(
+            "Free-text search is not supported for this entity",
+            details={"entity": entity},
+        )
+
+    user_id, tenant_id = context
+    result = await service.list(
+        entity,
+        tenant_id,
+        user_id,
+        PageParams(limit=payload.limit, cursor=payload.cursor),
+        FilterSet(
+            q=payload.query,
+            tag=payload.tag if entity == "customer_card" else None,
+        ),
+    )
+    return {
+        "items": [camelize(item) for item in result.items],
+        "nextCursor": result.next_cursor,
+        "hasMore": result.has_more,
+    }
 
 
 @router.get("/{entity}")

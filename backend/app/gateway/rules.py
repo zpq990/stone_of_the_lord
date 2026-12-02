@@ -1,11 +1,18 @@
-"""Rule-based intent routing (M0; LLM fallback arrives in M1)."""
+"""Rule-based intent routing with an optional LLM fallback."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
+
+if TYPE_CHECKING:
+    from app.gateway.classifier import GatewayClassifier
+
+logger = logging.getLogger(__name__)
 
 INTENTS = {"sales", "research", "copywriting", "video", "query", "general"}
 
@@ -69,10 +76,44 @@ class RuleRouter:
 
 
 class GatewayRouter:
-    """Two-level router placeholder; only rules are active in M0."""
+    """Two-level router: deterministic rules first, optional LLM fallback."""
 
-    def __init__(self, rule_router: RuleRouter) -> None:
+    def __init__(
+        self,
+        rule_router: RuleRouter,
+        *,
+        classifier: GatewayClassifier | None = None,
+        confidence_threshold: float = 0.6,
+    ) -> None:
         self.rule_router = rule_router
+        self.classifier = classifier
+        self.confidence_threshold = confidence_threshold
 
-    def route(self, text: str) -> RouteDecision:
-        return self.rule_router.route(text)
+    async def route(self, text: str) -> RouteDecision:
+        decision = self.rule_router.route(text)
+        if decision.layer == "rule" or self.classifier is None:
+            return decision
+
+        try:
+            classification = await self.classifier.classify(text)
+        except Exception:  # pragma: no cover - classifier should not raise
+            logger.warning("gateway classifier raised", exc_info=True)
+            return decision
+
+        if classification is None:
+            return decision
+
+        if classification.confidence < self.confidence_threshold:
+            return RouteDecision(
+                intent="general",
+                layer="fallback",
+                matched=None,
+                confidence=classification.confidence,
+            )
+
+        return RouteDecision(
+            intent=classification.intent,
+            layer="llm",
+            matched=None,
+            confidence=classification.confidence,
+        )

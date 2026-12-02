@@ -178,3 +178,71 @@ async def test_internal_data_api_with_service_token(env, create_user):
         headers={"Authorization": f"Bearer {token}"},
     )
     assert missing_context.status_code == 400
+
+
+async def test_internal_search_api(env, create_user):
+    user = await create_user("search_user")
+    other = await create_user("search_other")
+    token, _ = await env.app.state.auth_service.issue_service_token("test-service")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-User-Id": str(user.id),
+        "X-Tenant-Id": str(user.tenant_id),
+    }
+    other_headers = {
+        "Authorization": f"Bearer {token}",
+        "X-User-Id": str(other.id),
+        "X-Tenant-Id": str(other.tenant_id),
+    }
+
+    for name, company in (("张三", "某某科技"), ("李四", "另一家公司")):
+        created = await env.client.post(
+            "/internal/data/customer_card",
+            headers=headers,
+            json={"name": name, "company": company},
+        )
+        assert created.status_code == 201, created.text
+
+    by_name = await env.client.post(
+        "/internal/data/customer_card/search",
+        headers=headers,
+        json={"query": "张三"},
+    )
+    assert by_name.status_code == 200, by_name.text
+    assert [item["name"] for item in by_name.json()["items"]] == ["张三"]
+
+    by_company = await env.client.post(
+        "/internal/data/customer_card/search",
+        headers=headers,
+        json={"query": "某某"},
+    )
+    assert [item["name"] for item in by_company.json()["items"]] == ["张三"]
+
+    no_match = await env.client.post(
+        "/internal/data/customer_card/search",
+        headers=headers,
+        json={"query": "王五"},
+    )
+    assert no_match.json()["items"] == []
+
+    wildcard = await env.client.post(
+        "/internal/data/customer_card/search",
+        headers=headers,
+        json={"query": "%"},
+    )
+    assert wildcard.json()["items"] == []
+
+    other_user = await env.client.post(
+        "/internal/data/customer_card/search",
+        headers=other_headers,
+        json={"query": "张三"},
+    )
+    assert other_user.json()["items"] == []
+
+    unsupported = await env.client.post(
+        "/internal/data/agent_task/search",
+        headers=headers,
+        json={"query": "x"},
+    )
+    assert unsupported.status_code == 400
+    assert unsupported.json()["code"] == "validation_error"

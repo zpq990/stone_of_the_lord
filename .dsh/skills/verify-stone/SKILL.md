@@ -11,9 +11,9 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 项目当前处于 **M1 + Web UI 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.4）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）。
-- **尚未实现**：视频的 Web 页面、pgvector/统一检索、网关 LLM 兜底、`GET /stream/{task_id}`（后续阶段）。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.5）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）、网关 LLM 兜底、内部关键词检索、任务状态 SSE、Origin 校验与日志脱敏。
+- **尚未实现**：全量网关 Pipeline（三响应模式/熔断/流式聚合）、视频的 Web 页面、pgvector/统一检索、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -282,6 +282,41 @@ cd apps/web && npm run gen:api && git diff --exit-code lib/api/types.ts
 
 任一步不符：先定位修复、重跑通过；**不带病提交**。
 
+### 2.9 M1 增量项（网关/检索/任务流/安全）
+
+```bash
+# 网关：规则命中
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"明天去拜访客户"}'
+# 预期：intent=sales, layer=rule
+
+# 网关：未命中。LLM 可用时 layer=llm；无 key/超时/非法 JSON 时 fallback
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"帮我看看这个行业的最新趋势"}'
+
+# 内部关键词检索（service token + 用户上下文）
+cd backend && TOKEN=$(uv run python -m scripts.issue_service_token --service-id verify)
+curl -s -X POST http://127.0.0.1:9560/internal/data/customer_card/search \
+  -H "Authorization: Bearer $TOKEN" -H "X-User-Id: $USER_ID" -H "X-Tenant-Id: $TENANT_ID" \
+  -H 'Content-Type: application/json' -d '{"query":"张三"}'
+# 预期：{items,nextCursor,hasMore}；无 searchable 的实体（agent_task）返回 400
+
+# 任务状态流（用一次生成返回的 taskId）
+curl -N http://127.0.0.1:9560/api/v1/stream/$TASK_ID \
+  -H "Authorization: Bearer $TOKEN"
+# 预期：event: meta -> status/ping -> event: done（或 event: error）
+
+# Origin 校验
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:9560/api/v1/auth/refresh \
+  -H 'Origin: http://evil.example'
+# 预期：403；body.code=invalid_origin。无 Origin 的 CLI 请求正常。
+```
+
+- 日志脱敏单测：`uv run pytest backend/tests/unit/test_logging_redaction.py -q`。
+- 网关 LLM 兜底可在 `.env` 设置 `STONE_GATEWAY_LLM_FALLBACK_ENABLED=false` 关闭后回归。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -347,6 +382,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
 - [ ] 调研/文案 Web：流式、模型选择、停止接收/后台完成、历史/详情
+- [ ] 网关 LLM/内部检索/任务状态流/Origin/日志脱敏（第 2.9 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

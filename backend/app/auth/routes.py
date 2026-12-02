@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Annotated
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -28,7 +29,7 @@ from app.auth.schemas import (
 )
 from app.auth.service import AuthService
 from app.common.deps import get_redis, get_settings_dep
-from app.common.errors import Unauthorized, get_trace_id
+from app.common.errors import AppError, Unauthorized, get_trace_id
 from app.common.pagination import PageParams, page_params
 from app.common.principal import Principal
 from app.common.rate_limit import check_rate_limit
@@ -36,6 +37,47 @@ from app.core.config import Settings
 
 REFRESH_COOKIE = "stone_refresh"
 REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _normalize_origin(value: str) -> str | None:
+    raw = value.strip()
+    if not raw or raw.lower() == "null":
+        return None
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    if not scheme or not netloc:
+        return None
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    return f"{scheme}://{netloc}"
+
+
+def _validate_origin(request: Request, settings: Settings) -> None:
+    """Reject browser requests whose Origin is not in the configured allowlist.
+
+    Missing Origin is allowed for CLI/non-browser clients. A wildcard origin is
+    not accepted for cookie-authenticated endpoints.
+    """
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    normalized = _normalize_origin(origin)
+    allowed = {
+        value for value in (_normalize_origin(item) for item in settings.cors_origin_list) if value
+    }
+    if normalized is None or normalized not in allowed:
+        raise AppError(
+            "Origin is not allowed",
+            code="invalid_origin",
+            status_code=403,
+        )
+
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 apikeys_router = APIRouter(prefix="/api/v1/apikeys", tags=["apikeys"])
@@ -76,6 +118,7 @@ async def login(
     redis: Annotated[Redis, Depends(get_redis)],
     settings: Annotated[Settings, Depends(get_settings_dep)],
 ) -> LoginResponse:
+    _validate_origin(request, settings)
     ip = _client_ip(request)
     await check_rate_limit(
         redis,
@@ -104,6 +147,7 @@ async def refresh(
     service: Annotated[AuthService, Depends(get_auth_service)],
     settings: Annotated[Settings, Depends(get_settings_dep)],
 ) -> LoginResponse:
+    _validate_origin(request, settings)
     refresh_token = request.cookies.get(REFRESH_COOKIE)
     if not refresh_token:
         raise Unauthorized("Missing refresh token", code="invalid_token")
@@ -125,7 +169,9 @@ async def refresh(
 async def logout(
     request: Request,
     service: Annotated[AuthService, Depends(get_auth_service)],
+    settings: Annotated[Settings, Depends(get_settings_dep)],
 ) -> Response:
+    _validate_origin(request, settings)
     refresh_token = request.cookies.get(REFRESH_COOKIE)
     if refresh_token:
         await service.logout(refresh_token)

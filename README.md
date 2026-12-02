@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。视频页面、pgvector、LangGraph、NATS 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。M1 增量补齐：网关规则未命中支持 **LLM 兜底**、内部**关键词检索**（`POST /internal/data/{entity}/search`）、任务**状态 SSE**（`GET /api/v1/stream/{task_id}`）、Cookie 端点 **Origin 校验**与**日志脱敏**。pgvector、全量网关 Pipeline、LangChain Tool/搜索缓存、视频页面、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.2）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.5）。
 
 ## 目录
 

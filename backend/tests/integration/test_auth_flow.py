@@ -91,3 +91,49 @@ async def test_change_password_revokes_refresh_but_not_api_key(env, create_user,
     # New password works.
     new_login = await login("dave", "new-password-123")
     assert new_login["accessToken"]
+
+
+async def test_origin_validation_for_cookie_endpoints(env, create_user):
+    await create_user("origin_user", "password123")
+    allowed_origin = env.app.state.settings.cors_origin_list[0]
+
+    bad_login = await env.client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": "http://evil.example"},
+        json={"username": "origin_user", "password": "password123"},
+    )
+    assert bad_login.status_code == 403
+    assert bad_login.json()["code"] == "invalid_origin"
+
+    null_login = await env.client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": "null"},
+        json={"username": "origin_user", "password": "password123"},
+    )
+    assert null_login.status_code == 403
+    assert null_login.json()["code"] == "invalid_origin"
+
+    good_login = await env.client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": allowed_origin},
+        json={"username": "origin_user", "password": "password123"},
+    )
+    assert good_login.status_code == 200, good_login.text
+
+    bad_refresh = await env.client.post(
+        "/api/v1/auth/refresh",
+        headers={"Origin": "http://evil.example"},
+    )
+    assert bad_refresh.status_code == 403
+    assert bad_refresh.json()["code"] == "invalid_origin"
+
+    bad_logout = await env.client.post(
+        "/api/v1/auth/logout",
+        headers={"Origin": "http://evil.example"},
+    )
+    assert bad_logout.status_code == 403
+    assert bad_logout.json()["code"] == "invalid_origin"
+
+    # Missing Origin (CLI/tests) is allowed.
+    refresh = await env.client.post("/api/v1/auth/refresh")
+    assert refresh.status_code == 200, refresh.text

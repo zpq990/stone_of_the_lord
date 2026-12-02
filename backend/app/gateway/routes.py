@@ -1,4 +1,4 @@
-"""Gateway HTTP routes (M0: rules-only routing)."""
+"""Gateway HTTP routes (rules first, optional LLM fallback)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ async def route(
     request: Request,
     _principal: Annotated[Principal, Depends(get_principal)],
 ) -> RouteResponse:
-    decision = request.app.state.gateway_router.route(payload.input)
+    decision = await request.app.state.gateway_router.route(payload.input)
     return RouteResponse(
         intent=decision.intent,
         layer=decision.layer,

@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     rate_limit_anon_per_min: int = 30
     rate_limit_login_per_min: int = 5
 
+    # Gateway LLM fallback (rules miss only)
+    gateway_llm_fallback_enabled: bool = True
+    gateway_llm_confidence_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+    gateway_llm_timeout_seconds: float = Field(default=8.0, gt=0)
+    gateway_llm_max_tokens: int = Field(default=1024, ge=1)
+    gateway_llm_model: str | None = None
+
     default_tenant_id: UUID = UUID(int=0)
     trace_header: str = "X-Trace-Id"
 

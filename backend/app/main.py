@@ -20,6 +20,7 @@ from app.agents.generation import GenerationRunner
 from app.agents.research.routes import router as research_router
 from app.agents.sales.routes import router as sales_router
 from app.agents.tasks.routes import router as tasks_router
+from app.agents.tasks.routes import stream_router as task_stream_router
 from app.auth.routes import apikeys_router
 from app.auth.routes import internal_router as auth_internal_router
 from app.auth.routes import router as auth_router
@@ -38,6 +39,7 @@ from app.data_layer.storage import build_storage
 from app.data_layer.storage.minio_backend import MinioStorage
 from app.db.session import create_engine, create_session_factory
 from app.db.uow import uow_factory_from_session_factory
+from app.gateway.classifier import LLMGatewayClassifier
 from app.gateway.routes import router as gateway_router
 from app.gateway.rules import GatewayRouter, RuleRouter
 from app.llm.factory import build_llm_client, build_model_registry
@@ -137,7 +139,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             llm_client=llm_client,
             clock=clock,
         )
-        gateway_router = GatewayRouter(RuleRouter.from_yaml(settings.routing_rules_path))
+        classifier = None
+        if settings.gateway_llm_fallback_enabled and llm_client is not None:
+            classifier = LLMGatewayClassifier(
+                llm_client=llm_client,
+                registry=model_registry,
+                timeout_seconds=settings.gateway_llm_timeout_seconds,
+                max_tokens=settings.gateway_llm_max_tokens,
+                model_alias=settings.gateway_llm_model or None,
+            )
+        gateway_router = GatewayRouter(
+            RuleRouter.from_yaml(settings.routing_rules_path),
+            classifier=classifier,
+            confidence_threshold=settings.gateway_llm_confidence_threshold,
+        )
         try:
             keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
             auth_service: AuthService | None = AuthService(
@@ -211,6 +226,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(research_router)
     app.include_router(copywriting_router)
     app.include_router(tasks_router)
+    app.include_router(task_stream_router)
 
     @app.get("/health", tags=["ops"])
     async def health() -> dict[str, str]:

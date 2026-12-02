@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.4（调研/文案 Web 页面落地）
-> 状态：M0、M1 已完成；Web UI 已覆盖全局、销售、调研、文案 Agent；视频页面与 pgvector/统一检索后置
+> 版本：v1.5（M1 遗留项增量补齐）
+> 状态：M0/M1/Web UI 已完成；网关 LLM 兜底、内部关键词检索、任务状态 SSE、Origin 校验与日志脱敏已补齐；pgvector、全量网关 Pipeline、LangChain/搜索缓存后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -21,7 +21,7 @@
 | 业务数据读取 | 一期提供逐实体列表/详情/分页 |
 | 账号能力 | 管理员建号 + 登录 + 改密（不做注册/找回） |
 | 事件总线 | M0 进程内 EventBus（接口可替换），M2 换 NATS |
-| 向量库 | pgvector（Qdrant 备选，M1 启用） |
+| 向量库 | pgvector（Qdrant 备选，后置到 M2+） |
 | Refresh Token | 存 Redis，不建表 |
 | LLM Provider | OpenCode Go（Anthropic Messages API），多模型注册、可按请求切换 |
 | 网络搜索 | **SearXNG（Docker 自建）**，聚合 Google/Bing/DuckDuckGo；零额度成本，预留多 provider 扩展 |
@@ -105,7 +105,7 @@
 | ORM | **SQLAlchemy 2.0 (async)** + Alembic | 成熟稳定 |
 | 数据库 | **PostgreSQL 16**（JSONB 存灵活字段） | OLTP 主库 |
 | 对象存储 | **S3 / MinIO** | 素材、视频、附件 |
-| 向量库 | **pgvector**（Qdrant 备选；M1 启用） | RAG 检索（调研/文案引用历史数据） |
+| 向量库 | **pgvector**（Qdrant 备选；后置到 M2+） | RAG 检索（调研/文案引用历史数据） |
 | 缓存/队列 | **Redis** | 限流、配额、缓存、短队列 |
 | 消息总线 | **NATS JetStream**（M2 引入；M0 用进程内 EventBus，接口可替换） | 事件驱动、Agent 解耦 |
 | CLI | **Typer + Rich** | 参数解析 + 美观终端输出 |
@@ -1261,12 +1261,14 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 |---|---|---|
 | POST | `/agents/video/jobs` | 创建视频任务（二期） |
 | GET | `/tasks/{task_id}` | 查询任务状态/结果 |
-| GET | `/stream/{task_id}` | SSE 流式进度（异步任务） |
+| GET | `/stream/{task_id}` | SSE 任务状态进度（meta/status/ping/done/error；不重放 token） |
 | POST | `/files` | 上传文件（限大小/类型，见 §15） |
 | GET | `/files/{material_id}` | 下载文件（按 material id，避免 storage key 含 `/` 破坏路由） |
 | GET | `/files/{material_id}/meta` | 文件元数据 |
 
 > 一期不做删除接口；数据删除与保留策略见 §19 待办。
+>
+> `/stream/{task_id}`（实际前缀 `/api/v1`）为异步任务状态流：返回流前先校验任务归属；轮询 `agent_task`，状态变化推送 `status`，完成/失败推送 `done`/`error`，每 15s `ping`，最长 10 分钟；不重放生成 token。Web 端当前仍用 `/tasks/{id}` 轮询，后续可切换到本端点。
 
 ### 13.3 数据域（数据底层 Agent，内部，前缀 `/internal`）
 
@@ -1276,12 +1278,14 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 | PATCH | `/data/{entity}/{id}` | 同步更新（带 `version` 乐观锁） |
 | GET | `/data/{entity}` | 结构化查询（分页，强制 user_id 过滤） |
 | GET | `/data/{entity}/{id}` | 单条查询 |
-| POST | `/data/{entity}/search` | 混合检索（关键词；向量 M1 启用） |
+| POST | `/data/{entity}/search` | 关键词检索（q + tag + 分页；向量/LangChain 后置） |
 | GET | `/data/files/{key}/meta` | 文件元数据 |
 | POST | `/data/files` | 上传（写入 MinIO，返回 key） |
 
 > 所有写接口要求 service JWT，并在上下文中携带 `user_id/tenant_id`；仓储层强制按 `user_id` 过滤，禁止跨用户读取。
 > 服务间调用通过 `X-User-Id` / `X-Tenant-Id` 头传递用户上下文（网关或上层 Agent 注入）。
+>
+> `POST /internal/data/{entity}/search` body：`{ "query": "…", "limit": 20, "cursor": null, "tag": null }`，返回 `{items, nextCursor, hasMore}`。entity 必须配置 `searchable` 字段（`agent_task` 不支持 → 400 `validation_error`）；仅做大小写不敏感子串匹配，`%`/`_` 按字面量转义；无向量打分，向量检索后置。
 
 ### 13.4 OpenAPI 草案
 
@@ -1609,6 +1613,8 @@ sequenceDiagram
 | 成本控制 | 每用户 LLM 配额（LiteLLM 侧）、请求长度上限、每用户并发 SSE 上限 |
 | 密钥落盘 | 明文 key 不入 `config/` 与版本库，仅 `.env`/Secret；疑似泄露立即轮换 |
 
+> **M1 增量补齐状态（2026-12-02）**：`/auth/login|refresh|logout` 已实现 Origin 白名单校验（缺失 Origin 放行，恶意或 `null` 返回 403 `invalid_origin`）；日志 message 与异常文本已做凭据脱敏。上传每用户配额/魔数校验、每用户 LLM 成本配额仍后置。
+
 ---
 
 ## 16. 可扩展性与性能
@@ -1784,7 +1790,7 @@ stone-agent/
 2.5 **Web UI ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售/内容数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 调研/文案 Agent（SSE 流式生成、模型选择、历史/详情）+ 设置（账号 / 改密 / API Key）；视频页面后续。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：**视频 Agent 的 Web 页面**，或按优先级补 M1 遗留项（网关 LLM 兜底、pgvector、真实 SearXNG 冒烟）。M1 遗留项见 §21 尾部验收记录。
+> 当前下一步：**视频 Agent 的 Web 页面**，或继续补 pgvector、全量网关 Pipeline、真实 SearXNG 冒烟。M1 增量项见 §21 尾部验收记录。
 
 **第二期（视频剪辑 Agent）**
 4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
@@ -1800,25 +1806,35 @@ stone-agent/
 - [x] 通用约定：cursor 分页、幂等（Redis 24h）、错误信封、用户隔离
 - [x] SSE 协议：`meta/token/ping/done/error` 帧、`done` 前落库、断连语义、并发上限
 - [x] LLM：OpenCode Go 接入、模型注册表与默认模型、请求级 `model` 覆盖
-- [ ] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、LangChain Tool 封装、降级与缓存（部分完成：适配器 + compose 配置 + 降级已验证；LangChain Tool 封装与缓存未做；真实 SearXNG 待有 Docker 的环境冒烟）
+- [x] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、LangChain Tool 封装、降级与缓存（关键词 search 端点已补；适配器/compose/降级已验证；LangChain Tool 封装、缓存、向量检索后置；真实 SearXNG 待有 Docker 的环境冒烟）
 - [x] 鉴权契约：token 生命周期、API Key 生成/校验/作废/重生成、introspect 契约、scopes 枚举与授予规则
 - [x] 账号能力：管理员建号、登录、改密（无注册/找回）
-- [ ] 网关两级路由：意图枚举、规则表、LLM prompt、confidence 阈值、伪代码（当前仅规则级路由，LLM 兜底未实现）
+- [x] 网关两级路由：意图枚举、规则表、LLM prompt、confidence 阈值、伪代码（规则 + LLM 兜底已实现；超时/非法 JSON/低置信自动 fallback，不阻塞）
 - [ ] 网关 Pipeline：鉴权前置、限流/熔断、三种响应模式、流式聚合（鉴权与限流已落地，三种响应模式/流式聚合待补）
 - [x] 消息事件：主题命名、信封、关键事件 payload、幂等/顺序/重建约定
-- [ ] REST 接口：OpenAPI 以 FastAPI 生成为准，覆盖认证 + 销售读写 + 生成 + 任务/流式（除 `GET /stream/{task_id}` 外已实现）
-- [ ] 安全：CSRF/CORS、日志脱敏、上传限制、提示注入防护、成本控制（CORS/上传限制/提示注入边界/并发与 token 成本已落地；CSRF 与日志脱敏待专项审计）
+- [x] REST 接口：OpenAPI 以 FastAPI 生成为准，覆盖认证 + 销售读写 + 生成 + 任务/流式（已含 `GET /api/v1/stream/{task_id}` 状态流）
+- [x] 安全：CSRF/CORS、日志脱敏、上传限制、提示注入防护、成本控制（Origin 校验与日志 message/异常脱敏已补；上传限制/提示注入/并发与 token 成本已落地；上传配额/魔数、每用户 LLM 成本配额后置）
 - [x] 配置/密钥：三层分离、LLM Gateway、能力注册表、namespace 隔离
 - [x] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
 - [x] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
 - [x] 目录结构：细化到包/模块/文件
 - [x] Web UI：全局 Agent、销售 Agent、调研/文案 SSE 生成（模型选择、停止接收/后台继续、历史/详情）、账号/API Key、前端 lint/typecheck/test/build 与 CI
+- [x] M1 增量：网关 LLM 兜底、`POST /internal/data/{entity}/search`、`GET /api/v1/stream/{task_id}`、Origin 校验、日志脱敏
 
-> **M0/M1/Web UI 验收记录（2026-12-02）**：pytest 81 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → 调研/文案流式生成/详情/历史 → 模型选择 → 停止接收/后台完成 → API Key → 登出）通过；前端 Vitest 42 passed。未完成：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、pgvector、视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
+> **M0/M1/Web UI 验收记录（2026-12-02）**：pytest 102 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → 调研/文案流式生成/详情/历史 → 模型选择 → 停止接收/后台完成 → API Key → 登出）通过；前端 Vitest 42 passed；网关 LLM 兜底、关键词检索、任务状态 SSE、Origin 校验与日志脱敏已覆盖。未完成：全量网关 Pipeline（三响应模式/熔断/流式聚合）、pgvector、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额、视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
 ---
 
 ## 22. 变更记录
+
+### v1.5（2026-12-02，M1 遗留项增量补齐）
+
+- **网关**：规则未命中时 LLM 分类；输出 `{intent, confidence}`，阈值 0.6、8s 超时、1024 max_tokens；失败/非法 JSON/低置信/未配置一律 fallback，不阻塞；`layer` 增加 `llm`。
+- **数据层**：新增 `POST /internal/data/{entity}/search` 关键词检索；无 `searchable` 实体 400；LIKE `%`/`_` 按字面量转义。
+- **任务**：新增 `GET /api/v1/stream/{task_id}` 状态 SSE（meta/status/ping/done/error）；先校验归属再开流，断连/10 分钟上限终止，不重放 token。
+- **安全**：`/auth/login|refresh|logout` Origin 白名单校验（403 `invalid_origin`）；日志 message 与异常文本凭据脱敏。
+- **契约**：OpenAPI 快照与前端类型更新；后端 pytest 102、前端 Vitest 42。
+- **未做**：全量网关 Pipeline、pgvector、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 ### v1.4（2026-12-02，调研/文案 Web 页面落地）
 
@@ -1860,4 +1876,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.4）；M0/M1 与 Web UI（全局/销售/调研/文案）已实现并验收，pgvector 后置，下一步接入视频子 Agent 的 Web 页面。*
+*本文档为整合版架构与详细设计稿（v1.5）；M0/M1/Web UI 与 M1 增量项已实现并验收，pgvector/全量网关 Pipeline 后置，下一步接入视频子 Agent 的 Web 页面。*

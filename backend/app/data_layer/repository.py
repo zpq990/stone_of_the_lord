@@ -14,6 +14,11 @@ from app.data_layer.registry import EntitySpec, FilterSet, serialize_model
 from app.data_layer.types import PageResult
 
 
+def _escape_like(value: str) -> str:
+    """Escape LIKE wildcards so user input is matched literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class Repository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -141,11 +146,11 @@ class Repository:
                     "Free-text search is not supported for this entity",
                     details={"q": "unsupported"},
                 )
-            pattern = f"%{filters.q}%"
+            pattern = f"%{_escape_like(filters.q.lower())}%"
             stmt = stmt.where(
                 or_(
                     *(
-                        func.lower(getattr(model, name)).like(pattern.lower())
+                        func.lower(getattr(model, name)).like(pattern, escape="\\")
                         for name in spec.searchable
                     )
                 )

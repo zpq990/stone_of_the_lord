@@ -32,6 +32,7 @@ def settings(tmp_path) -> Settings:
             "database_url": test_db,
             "storage_backend": "local",
             "local_storage_dir": tmp_path / "objects",
+            "gateway_llm_fallback_enabled": False,
         }
     )
 

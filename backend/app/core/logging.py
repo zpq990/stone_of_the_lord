@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
@@ -20,6 +21,26 @@ SENSITIVE_KEY_PARTS = (
     "private_key",
 )
 
+_SECRET_TEXT_PATTERNS = (
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer ***"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-***"),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|password|secret|access_token|refresh_token)\b"
+            r"(\s*[:=]\s*)[^\s,;'\"]+"
+        ),
+        r"\1\2***",
+    ),
+)
+
+
+def redact_text(value: str) -> str:
+    """Redact credential-shaped substrings without touching ordinary words."""
+    result = value
+    for pattern, replacement in _SECRET_TEXT_PATTERNS:
+        result = pattern.sub(replacement, result)
+    return result
+
 
 def _is_sensitive(key: str) -> bool:
     lowered = key.lower()
@@ -34,6 +55,8 @@ def redact(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple)):
         return [redact(item) for item in value]
+    if isinstance(value, str):
+        return redact_text(value)
     return value
 
 
@@ -43,14 +66,14 @@ class JsonFormatter(logging.Formatter):
             "ts": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_text(record.getMessage()),
         }
         for key, value in record.__dict__.items():
             if key in _STANDARD_ATTRS or key.startswith("_"):
                 continue
-            payload[key] = redact(value)
+            payload[key] = REDACTED if _is_sensitive(key) else redact(value)
         if record.exc_info:
-            payload["exc_info"] = self.formatException(record.exc_info)
+            payload["exc_info"] = redact_text(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
