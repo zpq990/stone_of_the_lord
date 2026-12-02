@@ -11,12 +11,18 @@ import type {
   ApiKey,
   ApiKeyCreated,
   ApiKeyList,
+  CopywritingPage,
+  CopywritingResult,
   CustomerCard,
   CustomerCardCreate,
   CustomerCardPage,
   CustomerCardUpdate,
+  ModelOut,
+  ResearchReport,
+  ResearchReportPage,
   RouteRequest,
   RouteResponse,
+  TaskOut,
   VisitPlan,
   VisitPlanCreate,
   VisitPlanPage,
@@ -35,6 +41,7 @@ import { toIsoFromInput } from "@/lib/format";
 import { useAuth } from "@/lib/auth/session";
 
 const SALES = "/api/v1/agents/sales";
+const AGENTS = "/api/v1/agents";
 
 export interface CardFilters {
   q?: string;
@@ -342,6 +349,117 @@ export function useRotateApiKey() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["apikeys"] });
     },
+  });
+}
+
+export interface ResearchFilters {
+  q?: string;
+  limit?: number;
+}
+
+export interface CopywritingFilters {
+  q?: string;
+  limit?: number;
+}
+
+export function useModels() {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["models"],
+    queryFn: ({ signal }) =>
+      client.get<ModelOut[]>("/api/v1/models", { signal }),
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useResearchInfinite(filters: ResearchFilters = {}) {
+  const { client } = useAuth();
+  return useInfiniteQuery({
+    queryKey: ["research", "infinite", filters],
+    queryFn: ({ pageParam, signal }) =>
+      client.get<ResearchReportPage>(`${AGENTS}/research`, {
+        query: {
+          q: filters.q,
+          limit: filters.limit ?? 10,
+          cursor: pageParam ?? undefined,
+        },
+        signal,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
+}
+
+export function useResearchReport(id: string | undefined) {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["research", "detail", id],
+    queryFn: ({ signal }) =>
+      client.get<ResearchReport>(`${AGENTS}/research/${id}`, { signal }),
+    enabled: Boolean(id),
+  });
+}
+
+export function useRecentResearch() {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["research", "recent"],
+    queryFn: ({ signal }) =>
+      client.get<ResearchReportPage>(`${AGENTS}/research`, {
+        query: { limit: 5 },
+        signal,
+      }),
+  });
+}
+
+export function useCopywritingInfinite(filters: CopywritingFilters = {}) {
+  const { client } = useAuth();
+  return useInfiniteQuery({
+    queryKey: ["copywriting", "infinite", filters],
+    queryFn: ({ pageParam, signal }) =>
+      client.get<CopywritingPage>(`${AGENTS}/copywriting`, {
+        query: {
+          q: filters.q,
+          limit: filters.limit ?? 10,
+          cursor: pageParam ?? undefined,
+        },
+        signal,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
+}
+
+export function useCopywritingDetail(id: string | undefined) {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["copywriting", "detail", id],
+    queryFn: ({ signal }) =>
+      client.get<CopywritingResult>(`${AGENTS}/copywriting/${id}`, { signal }),
+    enabled: Boolean(id),
+  });
+}
+
+export function useRecentCopywriting() {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["copywriting", "recent"],
+    queryFn: ({ signal }) =>
+      client.get<CopywritingPage>(`${AGENTS}/copywriting`, {
+        query: { limit: 5 },
+        signal,
+      }),
+  });
+}
+
+export function useTask(id: string | undefined) {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["task", id],
+    queryFn: ({ signal }) =>
+      client.get<TaskOut>(`/api/v1/tasks/${id}`, { signal }),
+    enabled: Boolean(id),
+    staleTime: 0,
   });
 }
 

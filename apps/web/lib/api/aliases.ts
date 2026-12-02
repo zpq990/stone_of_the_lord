@@ -27,6 +27,17 @@ export type ApiKeyList = Schemas["ApiKeyListResponse"];
 export type RouteRequest = Schemas["RouteRequest"];
 export type RouteResponse = Schemas["RouteResponse"];
 
+export type ResearchRequest = Schemas["ResearchRequest"];
+export type ResearchReport = Schemas["ResearchReportOut"];
+export type ResearchReportPage = Schemas["ResearchReportPage"];
+
+export type CopywritingRequest = Schemas["CopywritingRequest"];
+export type CopywritingResult = Schemas["CopywritingOut"];
+export type CopywritingPage = Schemas["CopywritingPage"];
+
+export type ModelOut = Schemas["ModelOut"];
+export type TaskOut = Schemas["TaskOut"];
+
 export type VisitStatus = "planned" | "visited" | "cancelled";
 export type Intent =
   | "sales"

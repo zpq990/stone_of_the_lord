@@ -8,6 +8,7 @@ import {
   ArrowRight,
   Bot,
   CalendarClock,
+  FilePenLine,
   Loader2,
   Search,
   Sparkles,
@@ -170,6 +171,44 @@ function IntentActions({ intent }: { intent: string }) {
     );
   }
 
+  if (intent === "research") {
+    return (
+      <div className="flex flex-wrap gap-2">
+        <Button asChild size="sm">
+          <Link href="/research">
+            <Search className="size-4" />
+            打开调研 Agent
+          </Link>
+        </Button>
+        <Button asChild variant="outline" size="sm">
+          <Link href="/research">
+            查看历史报告
+            <ArrowRight className="size-4" />
+          </Link>
+        </Button>
+      </div>
+    );
+  }
+
+  if (intent === "copywriting") {
+    return (
+      <div className="flex flex-wrap gap-2">
+        <Button asChild size="sm">
+          <Link href="/copywriting">
+            <FilePenLine className="size-4" />
+            打开文案 Agent
+          </Link>
+        </Button>
+        <Button asChild variant="outline" size="sm">
+          <Link href="/copywriting">
+            查看历史文案
+            <ArrowRight className="size-4" />
+          </Link>
+        </Button>
+      </div>
+    );
+  }
+
   if (intent === "query" || intent === "general") {
     return (
       <div className="flex flex-wrap gap-2">
@@ -185,9 +224,7 @@ function IntentActions({ intent }: { intent: string }) {
 
   return (
     <div className="rounded-lg border border-dashed bg-background px-3 py-2 text-sm text-muted-foreground">
-      该子 Agent 尚未接入 Web。当前可通过 CLI 使用，例如
-      <span className="mx-1 font-mono text-xs">stone {intent} create</span>
-      ；后续版本会开放 Web 页面。
+      该子 Agent 尚未接入 Web，后续版本会开放。
     </div>
   );
 }

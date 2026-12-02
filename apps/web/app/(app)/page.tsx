@@ -1,5 +1,6 @@
 import { PageHeader } from "@/components/common/page-header";
 import { AgentStatusGrid } from "@/components/global/agent-status";
+import { RecentGenerations } from "@/components/global/recent-generations";
 import { RecentLists } from "@/components/global/recent-lists";
 import { RouteConsole } from "@/components/global/route-console";
 
@@ -8,7 +9,7 @@ export default function GlobalAgentPage() {
     <div className="space-y-6">
       <PageHeader
         title="全局 Agent"
-        description="输入一句话识别意图。销售 Agent 已可用；调研、文案、视频等子 Agent 将在后续版本接入。"
+        description="输入一句话识别意图。销售、调研、文案 Agent 已可用；视频 Agent 将在后续版本接入。"
       />
 
       <div className="grid items-start gap-4 xl:grid-cols-[1.6fr_1fr]">
@@ -24,6 +25,16 @@ export default function GlobalAgentPage() {
           </p>
         </div>
         <RecentLists />
+      </section>
+
+      <section className="space-y-3">
+        <div>
+          <h2 className="text-sm font-medium">内容生成</h2>
+          <p className="text-xs text-muted-foreground">
+            最近生成的调研报告与营销文案。
+          </p>
+        </div>
+        <RecentGenerations />
       </section>
     </div>
   );

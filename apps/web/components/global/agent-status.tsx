@@ -40,13 +40,13 @@ const AGENTS: AgentStatus[] = [
   {
     name: "调研 Agent",
     description: "行业调研与引用",
-    status: "planned",
+    status: "active",
     icon: Search,
   },
   {
     name: "文案 Agent",
     description: "营销文案生成",
-    status: "planned",
+    status: "active",
     icon: FilePenLine,
   },
   {
@@ -96,7 +96,7 @@ export function AgentStatusGrid() {
         })}
         <p className="flex items-center gap-1.5 pt-1 text-[11px] text-muted-foreground">
           <CalendarClock className="size-3" />
-          调研/文案/视频页面将在后续版本接入
+          视频页面将在后续版本接入
         </p>
       </CardContent>
     </Card>

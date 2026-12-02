@@ -1,7 +1,9 @@
 import {
   Bot,
   CalendarClock,
+  FilePenLine,
   NotebookPen,
+  Search,
   Settings,
   Users,
   type LucideIcon,
@@ -33,6 +35,13 @@ export const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    label: "内容 Agent",
+    items: [
+      { href: "/research", label: "调研", icon: Search },
+      { href: "/copywriting", label: "文案", icon: FilePenLine },
+    ],
+  },
+  {
     label: "系统",
     items: [{ href: "/settings", label: "设置", icon: Settings }],
   },
@@ -45,6 +54,10 @@ export function isNavActive(pathname: string, item: NavItem): boolean {
 
 export function pageTitle(pathname: string): string {
   if (pathname === "/") return "全局 Agent";
+  if (pathname.startsWith("/research/")) return "调研报告";
+  if (pathname === "/research") return "调研 Agent";
+  if (pathname.startsWith("/copywriting/")) return "文案详情";
+  if (pathname === "/copywriting") return "文案 Agent";
   if (pathname.startsWith("/sales/cards/")) return "名片详情";
   if (pathname === "/sales/cards") return "客户名片";
   if (pathname.startsWith("/sales/visits/")) return "拜访详情";

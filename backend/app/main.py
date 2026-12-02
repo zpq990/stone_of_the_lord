@@ -185,7 +185,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=[settings.trace_header],
+        expose_headers=[
+            settings.trace_header,
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+        ],
     )
     app.add_middleware(TraceMiddleware, header_name=settings.trace_header)
 

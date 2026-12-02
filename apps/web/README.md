@@ -1,12 +1,14 @@
 # Stone Agent Web UI
 
-Next.js 16 + React 19 + Tailwind CSS 4 + shadcn/ui。V1 覆盖：
+Next.js 16 + React 19 + Tailwind CSS 4 + shadcn/ui。当前覆盖：
 
-- 全局 Agent：指令路由控制台、最近销售数据、Agent 状态
+- 全局 Agent：指令路由控制台、最近销售/内容数据、Agent 状态
 - 销售 Agent：客户名片、拜访计划、拜访记录
+- 调研 Agent：SSE 流式生成、模型选择、历史与详情
+- 文案 Agent：SSE 流式生成、平台/风格/受众、历史与详情
 - 设置：账号信息、改密、API Key 管理
 
-调研 / 文案 / 视频页面后续开放。
+视频页面后续开放。
 
 ## 本地启动
 

@@ -69,6 +69,40 @@ export const apiKeyFormSchema = z.object({
   name: z.string().trim().min(1, "请输入名称").max(64, "名称过长"),
 });
 
+export function splitPlatforms(value: string): string[] {
+  return value
+    .split(/[,，\n]+/)
+    .map((platform) => platform.trim())
+    .filter(Boolean);
+}
+
+export const researchFormSchema = z.object({
+  topic: z
+    .string()
+    .trim()
+    .min(1, "请输入调研主题")
+    .max(2000, "主题不能超过 2000 个字符"),
+  model: z.string().trim().optional(),
+  useSearch: z.boolean(),
+});
+
+export const copywritingFormSchema = z.object({
+  purpose: z
+    .string()
+    .trim()
+    .min(1, "请输入文案目的")
+    .max(64, "目的不能超过 64 个字符"),
+  style: z.string().trim().max(64, "风格不能超过 64 个字符"),
+  audience: z.string().trim().max(128, "受众不能超过 128 个字符"),
+  platforms: z
+    .string()
+    .trim()
+    .max(200, "平台不能超过 200 个字符")
+    .refine((value) => splitPlatforms(value).length <= 5, "最多 5 个平台"),
+  model: z.string().trim().optional(),
+  useSearch: z.boolean(),
+});
+
 export type LoginValues = z.infer<typeof loginSchema>;
 export type RouteInputValues = z.infer<typeof routeInputSchema>;
 export type CardFormValues = z.infer<typeof cardFormSchema>;
@@ -76,3 +110,5 @@ export type VisitFormValues = z.infer<typeof visitFormSchema>;
 export type RecordFormValues = z.infer<typeof recordFormSchema>;
 export type ChangePasswordValues = z.infer<typeof changePasswordSchema>;
 export type ApiKeyFormValues = z.infer<typeof apiKeyFormSchema>;
+export type ResearchFormValues = z.infer<typeof researchFormSchema>;
+export type CopywritingFormValues = z.infer<typeof copywritingFormSchema>;

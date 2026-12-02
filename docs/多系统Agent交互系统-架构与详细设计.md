@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.3（Web UI V1 落地）
-> 状态：M0、M1 已完成；Web UI V1（全局 Agent + 销售 Agent）已完成并通过浏览器端到端冒烟；调研/文案/视频页面、pgvector/统一检索后置
+> 版本：v1.4（调研/文案 Web 页面落地）
+> 状态：M0、M1 已完成；Web UI 已覆盖全局、销售、调研、文案 Agent；视频页面与 pgvector/统一检索后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -1781,10 +1781,10 @@ stone-agent/
 **第一期（本期交付）**
 1. **M0（MVP）✅ 已完成（2026-12-02）**：登录 Agent（Web 账号 + CLI Key + 改密）+ 网关（规则级路由）+ 数据底层（同步写 + 读取接口）+ 销售 Agent（CRUD）；基础设施精简（进程内事件总线 + PG/Redis/MinIO）。
 2. **M1 ✅ 已完成（2026-12-02）**：接入调研/文案 Agent（SearXNG 适配 + SSE 流式）、OpenCode Go 真实调用、模型注册表；pgvector 向量索引与统一检索后置。
-2.5 **Web UI V1 ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 设置（账号 / 改密 / API Key）；调研、文案、视频页面后续。
+2.5 **Web UI ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售/内容数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 调研/文案 Agent（SSE 流式生成、模型选择、历史/详情）+ 设置（账号 / 改密 / API Key）；视频页面后续。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：**调研/文案/视频子 Agent 的 Web 页面**，或按优先级补 M1 遗留项。M1 遗留项见 §21 尾部验收记录。
+> 当前下一步：**视频 Agent 的 Web 页面**，或按优先级补 M1 遗留项（网关 LLM 兜底、pgvector、真实 SearXNG 冒烟）。M1 遗留项见 §21 尾部验收记录。
 
 **第二期（视频剪辑 Agent）**
 4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
@@ -1812,13 +1812,23 @@ stone-agent/
 - [x] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
 - [x] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
 - [x] 目录结构：细化到包/模块/文件
-- [x] Web UI V1：登录/会话恢复、全局 Agent 路由控制台、销售名片/拜访计划/拜访记录、账号与 API Key 管理、前端 lint/typecheck/test/build 与 CI
+- [x] Web UI：全局 Agent、销售 Agent、调研/文案 SSE 生成（模型选择、停止接收/后台继续、历史/详情）、账号/API Key、前端 lint/typecheck/test/build 与 CI
 
-> **M0/M1/Web UI V1 验收记录（2026-12-02）**：pytest 80 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI V1 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → API Key → 登出）通过。未完成：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、pgvector、调研/文案/视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
+> **M0/M1/Web UI 验收记录（2026-12-02）**：pytest 81 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → 调研/文案流式生成/详情/历史 → 模型选择 → 停止接收/后台完成 → API Key → 登出）通过；前端 Vitest 42 passed。未完成：网关 LLM 兜底与 Pipeline 细化、`GET /stream/{task_id}`、`POST /data/{entity}/search`、pgvector、视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
 ---
 
 ## 22. 变更记录
+
+### v1.4（2026-12-02，调研/文案 Web 页面落地）
+
+- **新增页面**：`/research`、`/research/[id]`、`/copywriting`、`/copywriting/[id]`；支持 SSE 逐字流式生成、模型选择、Markdown 渲染、历史与详情。
+- **SSE 客户端**：`parseSseStream` 字节级解码（跨 chunk 中文安全）、CRLF/多行 data/注释兼容；`ApiClient.stream()`、`StreamError`、首字节前 401 单飞刷新；EOF 无 `done/error` 视为失败。
+- **流式状态机**：50ms 批量 flush；流中纯文本、done 后 Markdown；停止只停止接收，使用 `meta.task_id` 轮询 `/tasks/{id}` 展示后台结果；runId 守卫与清理。
+- **全局集成**：侧边栏新增“内容 Agent”；Agent 状态调研/文案可用；路由控制台跳转；概览新增最近调研/文案。
+- **后端小改动**：CORS 暴露 `Retry-After`、`X-RateLimit-*`；新增 CORS 断言测试。
+- **工程化**：前端 Vitest 42 passed；`search_degraded` 文案区分“未使用搜索或搜索无结果”；`defaultFor` 用于模型预选。
+- **后续**：视频 Web 页面、网关 LLM 兜底、`GET /stream/{task_id}`、pgvector、真实 SearXNG 冒烟。
 
 ### v1.3（2026-12-02，Web UI V1 落地）
 
@@ -1850,4 +1860,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.3）；M0/M1 与 Web UI V1 已实现并验收，pgvector 后置，下一步接入调研/文案/视频子 Agent 的 Web 页面。*
+*本文档为整合版架构与详细设计稿（v1.4）；M0/M1 与 Web UI（全局/销售/调研/文案）已实现并验收，pgvector 后置，下一步接入视频子 Agent 的 Web 页面。*

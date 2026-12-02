@@ -112,3 +112,12 @@ export function truncate(text: string, max = 80): string {
   const normalized = text.replace(/\s+/g, " ").trim();
   return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
 }
+
+/** Strip leading Markdown heading markers from a summary snippet. */
+export function stripMarkdownPrefix(text?: string | null): string {
+  if (!text) return "";
+  return text
+    .replace(/^#{1,6}\s*/, "")
+    .replace(/\*\*/g, "")
+    .trim();
+}

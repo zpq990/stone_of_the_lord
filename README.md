@@ -1,6 +1,6 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI V1**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）；Web UI V1 覆盖**全局 Agent 工作台 + 销售 Agent**（名片 / 拜访计划 / 拜访记录）与账号 / API Key 管理。调研、文案、视频页面、pgvector、LangGraph、NATS 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go（Anthropic Messages API，保留 LiteLLM 适配器）与 SearXNG 搜索适配（本地用 Mock/降级）；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。视频页面、pgvector、LangGraph、NATS 在后续阶段。
 
 设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.2）。
 
@@ -9,7 +9,7 @@
 ```
 backend/          FastAPI 后端（app/、migrations/、scripts/、tests/）
 apps/cli/         Typer CLI（stone）
-apps/web/         Next.js Web UI（V1：全局 Agent + 销售 Agent）
+apps/web/         Next.js Web UI（全局 / 销售 / 调研 / 文案）
 config/           网关规则等非敏感配置
 infra/            docker-compose 与本地回退说明
 docs/             设计文档
@@ -106,7 +106,7 @@ stone models list
 
 ## Web UI（Next.js，端口 3000）
 
-V1 覆盖全局 Agent 与销售 Agent；调研/文案/视频页面后续开放。
+已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent；视频页面后续开放。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。
 
 ```bash
 cd apps/web

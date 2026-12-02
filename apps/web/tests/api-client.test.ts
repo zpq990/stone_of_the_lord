@@ -147,6 +147,24 @@ describe("createApiClient", () => {
     });
   });
 
+  it("captures Retry-After on 429", async () => {
+    server.use(
+      http.post(`${BASE}/rate`, () =>
+        HttpResponse.json(
+          { code: "rate_limited", message: "too many concurrent generations" },
+          { status: 429, headers: { "Retry-After": "30" } },
+        ),
+      ),
+    );
+
+    const client = makeClient();
+    await expect(client.post("/rate", {})).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limited",
+      retryAfterSeconds: 30,
+    });
+  });
+
   it("returns undefined for 204", async () => {
     server.use(
       http.post(`${BASE}/logout`, () => new HttpResponse(null, { status: 204 })),
