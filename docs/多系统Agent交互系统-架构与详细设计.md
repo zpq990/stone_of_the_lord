@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.7（全量网关 Pipeline：单意图分发 + 三响应模式 + 熔断/审计）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；多子流聚合、LangChain/搜索缓存、视频 Web 页面与 NL 销售执行后置
+> 版本：v1.8（视频子 Agent：图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 + 视频 Web 页面）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent（真实 ffmpeg 合成）与视频 Web 页面已落地**；多子流聚合、LangChain/搜索缓存、NL 销售执行后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -11,7 +11,7 @@
 |---|---|
 | 技术栈 | FastAPI + Next.js + Typer CLI（置信度 88） |
 | API Key 过期 | 固定 7 天 + 重生成续期 |
-| 视频剪辑 Agent | 第二期 |
+| 视频剪辑 Agent | v1.8 已落地：图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成（真实渲染） |
 | 网关意图路由 | 规则优先 + LLM 兜底（两级） |
 | 多租户/配额 | 预留 tenant/scope 字段 |
 | LLM 密钥纳管 | 引入 LiteLLM（LLM Gateway），一期即用 |
@@ -395,18 +395,19 @@ async def handle(request) -> Response:
         if mode == ASYNC:   return JSON202(await enqueue(intent, auth, body))
 ```
 
-**已实现口径（v1.7）**：
+**已实现口径（v1.8）**：
 
 - 统一入口 `POST /api/v1/gateway/dispatch`，`intent` 可显式指定（layer=`explicit`），缺省走规则 + LLM 兜底。
 - `responseMode`：`auto | sync | stream | async`；与意图不兼容返回 400。
   - `research` / `copywriting`：默认 stream（转发子 Agent SSE），可 `async` 返回 `202 {taskId,statusUrl,streamUrl}`；不支持 sync。
   - `query`：sync，按 scope 合并销售名片关键词检索与历史 RAG 引用。
   - `sales`：sync，返回 `needs_structured_request` + 结构化端点链接（不猜测自然语言写操作）。
-  - `general`：sync，`status=unrouted`；`video`：501 `agent_not_available`。
-- 生成类 ASYNC 在进程内 drain 子流并继续落库；断连不取消 producer；进程重启不恢复任务（后续由队列/NATS 解决）。
-- 每个 intent 一个内存熔断器，仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`。
+  - `general`：sync，`status=unrouted`。
+  - `video`：仅 async（`auto`/`async` → 202 `{taskId,jobId,statusUrl,streamUrl,jobUrl}`；`sync`/`stream` → 400）。
+- 生成类 ASYNC 在进程内 drain 子流并继续落库；断连不取消 producer；视频任务为进程内异步 runner（单 worker），重启后遗留 queued/running 置 failed，不自动恢复。
+- 每个 intent 一个内存熔断器，仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`；video 不参与熔断。
 - 每次分发写 `audit_log gateway.dispatch`（intent/layer/mode/agent/status，不含输入原文）；service token 不允许调用。
-- 多子流聚合、NL→销售执行、视频异步任务仍后置。
+- 多子流聚合、NL→销售执行仍后置。
 
 ### 5.3 鉴权前置（阶段 1）
 
@@ -688,17 +689,17 @@ pgvector 索引更新 / 其它 Agent 响应 / 审计
 | **读依赖** | 从数据底层读取客户历史、拜访历史（生成计划时） |
 | **LLM 用法** | 名片字段抽取、拜访纪要摘要、"开展计划"生成 |
 
-### 7.2 口播视频剪辑 Agent（二期）
+### 7.2 口播视频剪辑 Agent（v1.8 已落地）
 
 | 项 | 内容 |
 |---|---|
-| **职责** | 将已知数据整合后制作视频或剪辑；数据来自数据底层或用户上传 |
-| **输入** | 用户上传素材（图片/音频/视频）或数据底层的历史素材/客户数据 |
-| **核心能力** | 素材整合 → 生成口播脚本 → 配音/字幕 → 成片/剪辑（调 ffmpeg/第三方） |
-| **输出/回传** | `video_task`、成片文件入 MinIO → 同步写入数据底层 + 事件通知 |
-| **读依赖** | 数据底层（素材、历史脚本、客户资料） |
-| **LLM 用法** | 口播脚本撰写、分镜/字幕生成、素材挑选 |
-| **注** | 重活（渲染/转码）走异步队列 + ffmpeg 子进程，不阻塞请求 |
+| **职责** | 将用户上传的图片与配音合成为口播视频；v1.8 不读取数据底层历史素材（后置） |
+| **输入** | `brief`（主题/要求）+ 1–10 张图片（PNG/JPEG/WebP，单张 ≤20MB）+ 可选音频配音（MP3/WAV/M4A/OGG/FLAC/AAC，≤100MB）+ 可选模型 |
+| **核心能力** | LLM 生成口播脚本（仅展示/复制）→ ffmpeg 合成 H.264+AAC MP4：分辨率/方向跟随首图（长边 ≤1920），其余图片等比缩放 + 黑边填充；有音频时时长跟随音频，无音频时每图 3 秒并混入静音 AAC；不烧字幕、不做 TTS |
+| **输出/回传** | `video_task`（进度/脚本/成片 key）+ `material`（成片，`agent_generated`）→ 数据底层 + `video_task.created/updated/completed` 事件 |
+| **读依赖** | 素材归属校验（`material` 表）；历史素材/客户资料读取后置 |
+| **LLM 用法** | 口播脚本撰写（`video_script_max_tokens` 限制；失败任务置 failed，不重跑） |
+| **注** | 重活走异步任务 + ffmpeg 子进程，不阻塞请求；单 worker、单用户并发 1；启动时把遗留 `queued/running` 置 failed（`server_restarted`），不自动重跑 |
 
 ### 7.3 问题调研 Agent
 
@@ -946,6 +947,7 @@ erDiagram
     USER ||--o{ RESEARCH_REPORT : owns
     USER ||--o{ COPYWRITING : owns
     USER ||--o{ VIDEO_TASK : owns
+    AGENT_TASK ||--o| VIDEO_TASK : tracks
     USER ||--o{ AUDIT_LOG : performs
 ```
 
@@ -1069,18 +1071,25 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 索引：`(user_id)`、`(checksum)`
 
-#### video_task（视频任务，二期建表；一期仅设计）
+#### video_task（视频任务，v1.8 建表；迁移 0003）
 | 列 | 类型 | 约束 | 说明 |
 |---|---|---|---|
-| id | UUID | PK | |
-| tenant_id / user_id | UUID | NOT NULL | |
-| status | varchar(16) | CHECK ∈(queued,running,completed,failed) | |
-| input_material_ids | jsonb | default `[]` | |
-| script | text | NULL | 口播脚本 |
-| output_storage_key | varchar(512) | NULL | 成片 key |
-| progress | smallint | default 0 | 0–100 |
-| error | text | NULL | |
+| id | UUID | PK | 公开 `jobId` |
+| tenant_id / user_id | UUID | NOT NULL | 用户隔离 |
+| agent_task_id | UUID | UNIQUE NOT NULL | 1:1 关联 `agent_task`（`taskId`） |
+| status | varchar(16) | NOT NULL, default `queued`, CHECK ∈(queued,running,completed,failed) | |
+| brief | text | NOT NULL | 用户主题/要求（网关 `input`） |
+| input_material_ids | jsonb | NOT NULL, default `[]` | 有序图片 material id |
+| audio_material_id | UUID | NULL | 可选配音素材 |
+| script | text | NULL | 口播脚本（仅展示，不做 TTS） |
+| output_storage_key | varchar(512) | NULL | 成片对象 key（不对外暴露） |
+| output_material_id | UUID | NULL | 成片 material，供下载/播放 |
+| progress | smallint | NOT NULL, default 0, CHECK 0–100 | 渲染进度真源 |
+| error | text | NULL | 人类可读失败原因 |
 | created_at / updated_at | timestamptz | NOT NULL | |
+
+索引：`ix_video_task_user_created (user_id, created_at)`；唯一约束 `uq_video_task_agent_task_id`。
+`agent_task.result` 完成时写 `{resultId: jobId, outputMaterialId, model, durationSeconds, width, height, imageCount, hasAudio, progress:100}`。
 
 #### research_report（调研报告）
 | 列 | 类型 | 约束 | 说明 |
@@ -1156,7 +1165,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 索引：`(user_id, created_at)`、`(action, created_at)`、`(created_at)`
 
-> **表数量**：设计共 12 张（`user / api_key / customer_card / visit_plan / visit_record / material / video_task / research_report / copywriting / agent_task / event_log / audit_log`）；M0 实际建 11 张（不含二期的 `video_task` 与备选 `refresh_token`）。
+> **表数量**：设计共 12 张（`user / api_key / customer_card / visit_plan / visit_record / material / video_task / research_report / copywriting / agent_task / event_log / audit_log`）；M0 建 11 张，v1.8 迁移 0003 补齐 `video_task`（备选 `refresh_token` 仍不建表）。
 
 ---
 
@@ -1255,10 +1264,10 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 - `research` / `copywriting` + `stream` → 子 Agent SSE（meta/token/ping/done/error）；`async` → `202 {taskId, status:"running", statusUrl:"/api/v1/tasks/{id}", streamUrl:"/api/v1/stream/{id}", intent, layer, agent, mode}`；不支持 sync。
 - `query` + sync → `{intent, layer, mode:"sync", agent:"data", result:{cards, references, degraded}}`；按 scope（`sales:rw` / `research:rw` / `copywriting:rw`）过滤可查数据。
 - `sales` + sync → `{status:"needs_structured_request", links:{cards, visits, records}}`，每项含 `method/path/requiredScope`；不执行自然语言写操作。
-- `general` → `{status:"unrouted"}`；`video` → 501 `agent_not_available`。
-- scope 不足 403；熔断 503 + `Retry-After`；每次分发审计 `gateway.dispatch`（不记录输入原文）。
-
-> `payload` 映射：research 取 `topic`（缺省 input）、`model`、`useSearch`；copywriting 取 `purpose`（缺省 input 前 64 字）、`style`、`audience`、`platforms`、`model`、`useSearch`。
+- `general` → `{status:"unrouted"}`。
+- `video` + `auto`/`async` → 202 `{taskId, jobId, status:"queued", statusUrl:"/api/v1/tasks/{taskId}", streamUrl:"/api/v1/stream/{taskId}", jobUrl:"/api/v1/agents/video/jobs/{jobId}", intent, layer, agent, mode:"async"}`；`sync`/`stream` → 400 `mode_not_supported`（allowed `["async"]`）；需要 `video:rw`。
+- scope 不足 403；熔断 503 + `Retry-After`；每次分发审计 `gateway.dispatch`（不记录输入原文）。video 不参与熔断（失败多来自 ffmpeg/素材/存储，非上游 LLM）。
+- `payload` 映射：research 取 `topic`（缺省 input）、`model`、`useSearch`；copywriting 取 `purpose`（缺省 input 前 64 字）、`style`、`audience`、`platforms`、`model`、`useSearch`；video 取 `input` 作 `brief`，以及 `imageMaterialIds`（兼容 snake_case）、`audioMaterialId`、`model`。
 
 **销售**
 
@@ -1295,20 +1304,39 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 > `model` 必须在能力注册表白名单内，否则 400 `validation_error`；一期先固定默认，M1 开放用户自选与 `GET /models`。
 
-**视频（二期） / 任务 / 文件**
+**视频 / 任务 / 文件**
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/agents/video/jobs` | 创建视频任务（二期） |
-| GET | `/tasks/{task_id}` | 查询任务状态/结果 |
-| GET | `/stream/{task_id}` | SSE 任务状态进度（meta/status/ping/done/error；不重放 token） |
-| POST | `/files` | 上传文件（限大小/类型，见 §15） |
+| POST | `/agents/video/jobs` | 创建视频任务（202，需 `video:rw`） |
+| GET | `/agents/video/jobs` | 视频任务列表（分页；`status/q/createdFrom/createdTo/limit/cursor`） |
+| GET | `/agents/video/jobs/{job_id}` | 任务详情（脚本/进度/输入素材/成片下载 URL） |
+| GET | `/agents/video/jobs/{job_id}/status` | 轻量状态（轮询用） |
+| GET | `/tasks/{task_id}` | 查询任务状态/结果（`TaskOut.progress` 同步视频进度） |
+| GET | `/stream/{task_id}` | SSE 任务状态进度（meta/status/progress/ping/done/error；不重放 token） |
+| POST | `/files` | 上传文件（按类型限大小，见 §15） |
 | GET | `/files/{material_id}` | 下载文件（按 material id，避免 storage key 含 `/` 破坏路由） |
 | GET | `/files/{material_id}/meta` | 文件元数据 |
 
+**创建视频任务请求体**
+
+```json
+{
+  "brief": "用图片做一段口播",
+  "imageMaterialIds": ["<material-id-1>", "<material-id-2>"],
+  "audioMaterialId": "<material-id-audio>",
+  "model": "llm/deepseek-v4-pro"
+}
+```
+
+- `imageMaterialIds` 1–10 个、有序、不可重复；首图决定分辨率/方向；`audioMaterialId` 可选；`model` 必须在注册表白名单内。
+- 素材须属于当前用户且类型匹配（图片 PNG/JPEG/WebP；音频 MP3/WAV/M4A/OGG/FLAC/AAC），大小超限 413/400。
+- 成功 202 `{jobId, taskId, status:"queued", statusUrl, streamUrl, jobUrl}`；并发超限 429；renderer 不可用 503 `video_renderer_unavailable`；service token 403。
+- 详情不暴露 `output_storage_key`；`downloadUrl` 使用 `outputMaterialId`；`inputs[]` 含 `{id,type,role,filename,mimeType,sizeBytes,downloadUrl}`。
+
 > 一期不做删除接口；数据删除与保留策略见 §19 待办。
 >
-> `/stream/{task_id}`（实际前缀 `/api/v1`）为异步任务状态流：返回流前先校验任务归属；轮询 `agent_task`，状态变化推送 `status`，完成/失败推送 `done`/`error`，每 15s `ping`，最长 10 分钟；不重放生成 token。Web 端当前仍用 `/tasks/{id}` 轮询，后续可切换到本端点。
+> `/stream/{task_id}`（实际前缀 `/api/v1`）为异步任务状态流：返回流前先校验任务归属；轮询 `agent_task`，状态变化推送 `status`，视频任务额外在 `(progress, stage)` 变化时推送 `progress`，完成/失败推送 `done`/`error`，每 15s `ping`，最长 15 分钟；不重放生成 token。Web 端视频详情页用 `/agents/video/jobs/{id}` 每 1.5 秒轮询。
 
 ### 13.3 数据域（数据底层 Agent，内部，前缀 `/internal`）
 
@@ -1650,7 +1678,7 @@ sequenceDiagram
 | CSRF | Refresh Token Cookie 设 `SameSite=Strict`；`/auth/refresh` 校验 `Origin`；Access Token 只走 Authorization 头 |
 | CORS | 仅允许 Web 域名白名单（配置驱动） |
 | 日志脱敏 | 禁止记录 Authorization / X-API-Key / password / refresh token；Key 仅展示 prefix |
-| 上传限制 | 单文件默认 ≤20MB（可配），MIME 白名单，按用户配额；MinIO key `{tenant}/{user}/{yyyy}/{mm}/{uuid}{ext}` |
+| 上传限制 | 按类型单文件上限：图片 20MB / 音频 100MB / 视频 200MB / 其他回退 20MB（`STONE_UPLOAD_MAX_BYTES_*` 可配），MIME 白名单，按用户配额；上传按 1MB 分块读取并用 `put_stream` 流式落存储，避免大文件整块进内存；MinIO key `{tenant}/{user}/{yyyy}/{mm}/{uuid}{ext}` |
 | 提示注入 | 网络搜索内容以定界符隔离并声明为不可信数据；系统指令优先；不执行检索内容中的指令 |
 | 搜索服务 | SearXNG 仅内网访问，不暴露公网；限制聚合引擎与返回结果数，遵守上游条款 |
 | 成本控制 | 每用户 LLM 配额（LiteLLM 侧）、请求长度上限、每用户并发 SSE 上限 |
@@ -1830,20 +1858,21 @@ stone-agent/
 **第一期（本期交付）**
 1. **M0（MVP）✅ 已完成（2026-12-02）**：登录 Agent（Web 账号 + CLI Key + 改密）+ 网关（规则级路由）+ 数据底层（同步写 + 读取接口）+ 销售 Agent（CRUD）；基础设施精简（进程内事件总线 + PG/Redis/MinIO）。
 2. **M1 ✅ 已完成（2026-12-02）**：接入调研/文案 Agent（SearXNG 适配 + SSE 流式）、OpenCode Go 真实调用、模型注册表；pgvector 向量索引与统一检索已落地（fastembed bge-small-zh 512 维 + 历史 RAG 引用）。
-2.5 **Web UI ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售/内容数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 调研/文案 Agent（SSE 流式生成、模型选择、历史/详情）+ 设置（账号 / 改密 / API Key）；视频页面后续。
+2.5 **Web UI ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售/内容数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 调研/文案 Agent（SSE 流式生成、模型选择、历史/详情）+ 设置（账号 / 改密 / API Key）。
+2.6 **v1.8 视频子 Agent ✅ 已完成（2026-12-03）**：图片 + 可选配音 → LLM 口播脚本 → 真实 ffmpeg 异步合成 MP4；`dispatch` 与 `/agents/video/jobs` 双入口；视频 Web 页面（上传、进度、脚本、播放/下载）。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：**v1.8 视频子 Agent 与视频 Web 页面**（`video_task` 表 + dispatch async 接入）；之后是多子流聚合、NL→销售执行、LangChain Tool/搜索缓存。真实 Redis 复跑与真实 SearXNG 冒烟见 §21 验收记录。
+> 当前下一步：多子流聚合、NL→销售执行、LangChain Tool/搜索缓存、视频增强（TTS/字幕/数据底层素材编排）。真实 Redis 复跑与真实 SearXNG 冒烟见 §21 验收记录。
 
-**第二期（视频剪辑 Agent）**
-4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
+**第二期（视频剪辑 Agent 增强）**
+4. **M3**：视频增强（脚本→配音 TTS → 字幕/分镜 → 数据底层素材挑选与编排）。
 5. **M4**：服务拆分、水平扩展、配额计费预留落地。
 
 ---
 
 ## 21. 验收清单
 
-- [x] 数据模型 12 张表字段、约束、索引已定稿（M0 建 11 张，`video_task` 二期；含 tenant/scope 预留与 `audit_log`；另加 `embedding_doc` 辅助索引表）
+- [x] 数据模型 12 张表字段、约束、索引已定稿（M0 建 11 张，v1.8 迁移 0003 补齐 `video_task`；含 tenant/scope 预留与 `audit_log`；另加 `embedding_doc` 辅助索引表）
 - [x] 写路径：CRUD 与生成结果同步写入数据底层；领域事件仅在 commit 后发布，仅用于衍生/通知
 - [x] 读取接口：名片/行程/拜访/报告/文案的列表、详情、分页
 - [x] 通用约定：cursor 分页、幂等（Redis 24h）、错误信封、用户隔离
@@ -1862,17 +1891,30 @@ stone-agent/
 - [x] 部署：M0 compose（无 NATS）、`seed_admin`、`/health` `/ready`
 - [x] 测试与 CI：lint / 类型检查 / 迁移检查 / 单测与集成测试 / SSE e2e
 - [x] 目录结构：细化到包/模块/文件
-- [x] Web UI：全局 Agent、销售 Agent、调研/文案 SSE 生成（模型选择、停止接收/后台继续、历史/详情）、账号/API Key、前端 lint/typecheck/test/build 与 CI
+- [x] Web UI：全局 Agent、销售 Agent、调研/文案 SSE 生成（模型选择、停止接收/后台继续、历史/详情）、视频生成/进度/播放/下载、账号/API Key、前端 lint/typecheck/test/build 与 CI
 - [x] M1 增量：网关 LLM 兜底、`POST /internal/data/{entity}/search`、`GET /api/v1/stream/{task_id}`、Origin 校验、日志脱敏
+- [x] v1.8 视频子 Agent：`video_task` + 真实 ffmpeg 合成（H.264+AAC）、图片/音频上传、`dispatch` async 与 `/agents/video/jobs` 双入口、进度帧、启动 reconciliation、视频 Web 页面
 
 > **M0/M1/Web UI 验收记录（2026-12-02）**：pytest 108 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → 调研/文案流式生成/详情/历史 → 模型选择 → 停止接收/后台完成 → API Key → 登出）通过；前端 Vitest 42 passed；网关 LLM 兜底、关键词检索、任务状态 SSE、Origin 校验与日志脱敏已覆盖；真实 fastembed（bge-small-zh 512）+ pgvector 索引/检索与调研历史 RAG 引用通过。未完成：全量网关 Pipeline（三响应模式/熔断/流式聚合）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额、视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
 > **v1.7 网关 Pipeline 验收记录（2026-12-02）**：pytest 123 passed；ruff / mypy / import-linter / alembic / OpenAPI 全绿；前端 lint/typecheck/Vitest 42/build 全绿；真实 HTTP 冒烟（mock LLM、fakeredis TCP 替代本机缺失的 Redis）覆盖 dispatch 的 research stream/async、query、sales、general、video、400 模式冲突、403 scope、401 认证与 `audit_log gateway.dispatch`。本机无真实 Redis，服务端冒烟使用 `fakeredis.TcpFakeServer` 临时替代，未改变产品代码。未做：多子流聚合、NL→销售执行、视频异步 Agent、真实 OpenCode dispatch 冒烟（可选）。
 > **2026-12-03 真实 Redis 复跑**：本机安装 Redis 8.12.0（Windows 服务 `Redis`，`127.0.0.1:6379`，无密码，AOF）后，`/ready` 的 db/redis/storage 全绿；dispatch HTTP 冒烟 35 项全通过（research stream/async、query、sales、general、video、400/403/401、`audit_log gateway.dispatch`）；Redis 中可见 `rt:*`、`rl:*`、`apikey:*` 键，生成并发槽 `gen:active:*` 已正常释放。
+> **v1.8 视频子 Agent 验收记录（2026-12-03）**：pytest 140 passed；ruff check / ruff format / mypy / import-linter / alembic check 全绿；OpenAPI 与前端类型已重生成；前端 lint / typecheck / Vitest 49 passed / build 全绿。真实 ffmpeg 冒烟（ffmpeg n4.4.1，真实 Redis + mock LLM）：上传 2 图（1280×720 首图 + 720×1280 次图）+ 10s AAC 配音 → 202 → completed / progress=100 / 脚本落库 → 成片 ffprobe 为 h264 1280×720 + aac + 10.00s + 无字幕流；无音频单图任务 3.00s 且含静音 AAC 音轨；dispatch video async 202、sync/stream 400、scope 403、启动 reconciliation（`server_restarted`）均由集成测试覆盖。未做：TTS、字幕烧录、数据底层素材编排、视频任务索引、Range 拖动播放。
 
 ---
 
 ## 22. 变更记录
+
+### v1.8（2026-12-03，视频子 Agent + 视频 Web 页面）
+
+- **数据**：迁移 `0003_video_task`；`video_task` 与 `agent_task` 1:1（`agent_task_id` 唯一），新增 `brief/audio_material_id/output_material_id/progress` 与索引；Registry 注册 `video_task`，完成事件 `video_task.completed`。
+- **渲染**：新增 `FfmpegVideoRenderer`（ffprobe 读首图尺寸/旋转，scale+pad+concat，`anullsrc` 静音轨，libx264+aac+faststart，`-progress pipe:1` 上报，超时 kill、临时目录清理）；`MockVideoRenderer` 供 CI。
+- **上传/存储**：`ObjectStorage` 增加 `put_stream`/`get_to_file`；`/files` 按图片/音频/视频类型限制（20/100/200MB）并 1MB 分块计算 SHA-256，大文件不整块进内存。
+- **API**：`POST/GET /api/v1/agents/video/jobs`、`GET /jobs/{id}`、`/jobs/{id}/status`；`dispatch` 的 `video` 仅 async（auto→async，sync/stream 400），202 携带 jobId/taskId/URL；video 不参与熔断，审计在创建成功后写入。
+- **进度**：`TaskOut.progress` 与 `/stream/{taskId}` 的 `progress` 帧（仅 `(progress, stage)` 变化时推送）；任务流上限 900s。
+- **可靠性**：Redis 槽 `video:active:{user_id}`（默认 1 并发）；单 worker；启动时将遗留 `queued/running` 置 failed（`server_restarted`），不自动重跑。
+- **前端**：`/video` 上传（多图 + 可选音频、文件校验、逐张上传进度）与历史；`/video/{id}` 进度条、脚本复制、成片 Blob 播放/下载、输入素材；导航/概览/路由控制台接入 video。
+- **未做**：TTS、字幕烧录、数据底层素材编排、视频任务索引检索、上传百分比与 Range 拖动播放。
 
 ### v1.7（2026-12-02，全量网关 Pipeline）
 

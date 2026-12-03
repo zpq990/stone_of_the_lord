@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI 已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.7）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline（`/api/v1/gateway/dispatch`，三响应模式/按 intent 熔断/审计）**。
-- **尚未实现**：多子流聚合、NL→销售执行、视频的 Web 页面与异步 Agent、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.8）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline（`/api/v1/gateway/dispatch`，三响应模式/按 intent 熔断/审计）**、**视频子 Agent（图片 + 可选配音 → 脚本 → 真实 ffmpeg 异步合成，`/agents/video/jobs` 与 dispatch async 双入口）**。
+- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕/数据底层素材编排、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -380,8 +380,11 @@ curl -s -X POST ... -d '{"input":"帮我安排拜访客户","intent":"sales"}'
 # 预期：status=needs_structured_request，links.{cards,visits,records}.path 指向 /api/v1/agents/sales/*
 curl -s -X POST ... -d '{"input":"你好","intent":"general"}'
 # 预期：status=unrouted
-curl -s -X POST ... -d '{"input":"剪个视频","intent":"video"}'
-# 预期：501，code=agent_not_available
+# 视频：需先传图片拿到 $IMG_ID（见 2.12）；auto/async 都返回 202
+curl -s -X POST ... -d '{"input":"用图片做一段口播","intent":"video","payload":{"imageMaterialIds":["'$IMG_ID'"]}}'
+# 预期：202 {taskId,jobId,status:"queued",statusUrl,streamUrl,jobUrl,intent:"video",layer:"explicit",agent:"video",mode:"async"}
+curl -s -X POST ... -d '{"input":"剪个视频","intent":"video","responseMode":"sync"}'
+# 预期：400，code=mode_not_supported（allowed:["async"]）
 
 # 不兼容模式 / scope / 认证
 curl -s -X POST ... -d '{"input":"调研一下","intent":"research","responseMode":"sync"}'
@@ -393,6 +396,51 @@ curl -s -X POST ... -d '{"input":"调研一下","intent":"research","responseMod
 - 审计落库：`SELECT action, meta FROM audit_log WHERE action='gateway.dispatch' ORDER BY created_at DESC LIMIT 3;`，meta 含 intent/layer/mode/agent/status，不含输入原文。
 - 熔断单测：`uv run pytest backend/tests/unit/test_gateway_breaker.py backend/tests/integration/test_gateway_dispatch.py -q`。
 - 真实 HTTP 冒烟失败时，按「三轮熔断」停止盲试，报告现象、已试方法与日志。
+
+### 2.12 视频子 Agent（异步 ffmpeg）
+
+> 前置：本机 `ffmpeg` / `ffprobe`（4.4+）可用，或设置 `STONE_FFMPEG_PATH` / `STONE_FFPROBE_PATH`；`STONE_VIDEO_RENDERER=ffmpeg`。CI / 无 ffmpeg 环境改用 `tests/integration/test_video_jobs.py` 的 FakeVideoRenderer，并跳过本节真实渲染断言。
+
+```bash
+# 0. 生成素材（首图 1280x720、次图 720x1280、10s AAC 配音）
+ffmpeg -v error -y -f lavfi -i color=c=red:s=1280x720:d=1 -frames:v 1 first.png
+ffmpeg -v error -y -f lavfi -i color=c=blue:s=720x1280:d=1 -frames:v 1 second.png
+ffmpeg -v error -y -f lavfi -i sine=frequency=440:duration=10 -c:a aac voice.m4a
+
+# 1. 上传（需 video:rw；audio >1MB 仍应成功，验证分块流式上传）
+curl -s -X POST http://127.0.0.1:9560/api/v1/files -H "Authorization: Bearer $TOKEN" \
+  -F "file=@first.png;type=image/png"     # 201 {id,type:"image",...}
+curl -s -X POST ... -F "file=@second.png;type=image/png"
+curl -s -X POST ... -F "file=@voice.m4a;type=audio/mp4"   # type:"audio"
+
+# 2. 创建任务（202），轮询到 completed
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"用图片做一段口播","imageMaterialIds":["'$IMG1'","'$IMG2'"],"audioMaterialId":"'$AUDIO'"}'
+# 预期：202 {jobId,taskId,status:"queued",statusUrl,streamUrl,jobUrl}
+curl -s http://127.0.0.1:9560/api/v1/agents/video/jobs/$JOB_ID -H "Authorization: Bearer $TOKEN"
+# 预期：status queued → running → completed；progress 0→100；script 非空；outputMaterialId/downloadUrl 非空
+curl -s http://127.0.0.1:9560/api/v1/tasks/$TASK_ID -H "Authorization: Bearer $TOKEN"
+# 预期：status=completed，result.progress=100，result.resultId=jobId
+
+# 3. 下载 + ffprobe 断言
+curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/$OUTPUT_MATERIAL_ID -H "Authorization: Bearer $TOKEN"
+ffprobe -v error -show_entries stream=codec_name,codec_type,width,height:format=duration -of json out.mp4
+# 预期：h264 1280x720（跟随首图方向）、aac、duration≈10s、无 subtitle 流
+
+# 4. 无音频：每图 3 秒 + 静音 AAC
+curl -s -X POST ... -d '{"brief":"静音","imageMaterialIds":["'$IMG1'"]}'
+# 预期：completed；下载后 duration≈3s，仍含 aac 音轨（anullsrc）
+
+# 5. 错误路径
+# 11 张图 / 不存在的素材 / 他人素材 -> 400 或 404（不泄露他人数据）
+# 同一用户并发第二个任务 -> 429 rate_limited
+# 停掉 ffmpeg 可执行文件后创建任务 -> 503 video_renderer_unavailable
+# 仅含 sales:rw 的 Key -> 403 insufficient_scope；无凭证 -> 401
+```
+
+- 服务重启后遗留 `queued/running` 任务应变为 `failed`，`error` 含 `server_restarted`（`STONE_VIDEO_RECONCILE_ON_STARTUP=true`）。
+- 自动化：`uv run pytest tests/unit/test_video_renderer.py tests/integration/test_video_jobs.py -q`。
 
 ---
 
@@ -446,8 +494,13 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 17 | 退出登录，再访问 `/` | 回到 `/login`，受保护页面重定向 |
 | 18 | 停后端后刷新页面 | 错误态展示 message 与 trace；重启后重试恢复 |
 | 19 | 窄屏（<1024px）打开 | 侧边栏收起，可通过菜单打开导航 |
+| 20 | 视频页选择 1–3 张图片 + 可选音频 → 创建 | 逐张上传提示；成功后跳 `/video/{id}`；首图提示“决定分辨率/方向” |
+| 21 | 视频详情轮询 | 状态 queued→running→completed，进度条递增；完成后 `<video>` 可播放 |
+| 22 | 检查成片与脚本 | 成片分辨率/方向跟随首图；脚本完整展示且可复制；无字幕 |
+| 23 | 返回 `/video` 历史 | 新任务出现在历史列表；状态/时间/缩略图正确；点击回到详情 |
+| 24 | 上传非法类型/超大文件 | 前端即时提示；不会发起创建请求 |
 
-> 视频的 Web 页面尚未实现，不在本清单；CLI 仍按第 2 部分验证。
+> 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。
 
 ---
 
@@ -461,7 +514,8 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 调研/文案 Web：流式、模型选择、停止接收/后台完成、历史/详情
 - [ ] 网关 LLM/内部检索/任务状态流/Origin/日志脱敏（第 2.9 部分）通过
 - [ ] pgvector 扩展/索引、统一检索、历史 RAG 引用（第 2.10 部分）通过
-- [ ] 网关 Pipeline：stream/async/query/sales/general/video、scope、熔断（第 2.11 部分）通过
+- [ ] 网关 Pipeline：stream/async/query/sales/general、video async、scope、熔断（第 2.11 部分）通过
+- [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

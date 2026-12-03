@@ -1,15 +1,15 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、视频页面、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.7）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.8）。
 
 ## 目录
 
 ```
 backend/          FastAPI 后端（app/、migrations/、scripts/、tests/）
 apps/cli/         Typer CLI（stone）
-apps/web/         Next.js Web UI（全局 / 销售 / 调研 / 文案）
+apps/web/         Next.js Web UI（全局 / 销售 / 调研 / 文案 / 视频）
 config/           网关规则等非敏感配置
 infra/            docker-compose 与本地回退说明
 docs/             设计文档
@@ -22,6 +22,7 @@ spike/            早期技术验证脚本
 - PostgreSQL 16+（本机 18 亦可）
 - Redis 7+（登录/刷新令牌/限流/生成并发使用；仅跑测试时可用 fakeredis 替代）
 - 可选：MinIO（默认本地文件存储，`STONE_STORAGE_BACKEND=local` 即可不装）
+- 可选：ffmpeg / ffprobe 4.4+（视频合成需要；不在 PATH 时用 `STONE_FFMPEG_PATH` / `STONE_FFPROBE_PATH` 指定绝对路径）
 
 ## 快速开始（本机 PostgreSQL）
 
@@ -106,7 +107,7 @@ stone models list
 
 ## Web UI（Next.js，端口 3000）
 
-已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent；视频页面后续开放。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。
+已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音上传、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。
 
 ```bash
 cd apps/web
@@ -186,10 +187,37 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
   -d '{"input":"张三","intent":"query"}'
 ```
 
-- `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`。
-- `sales` 返回 `needs_structured_request` 与结构化端点链接，不基于自然语言直接写入；`video` 返回 501。
+- `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`；`video`：仅 `async`（`auto`/`async` 都返回 202，`sync`/`stream` 返回 400）。
+- `sales` 返回 `needs_structured_request` 与结构化端点链接，不基于自然语言直接写入。
 - 每个 intent 独立内存熔断器，只统计上游错误；OPEN 时 503 + `Retry-After`。每次分发写 `audit_log gateway.dispatch`。
 - 配置：`STONE_GATEWAY_BREAKER_ENABLED/FAILURE_THRESHOLD/COOLDOWN_SECONDS/HALF_OPEN_PROBES`。
+
+## 视频子 Agent（异步 ffmpeg）
+
+图片（1–10 张，PNG/JPEG/WebP，单张 ≤20MB）+ 可选配音（MP3/WAV/M4A/OGG/FLAC/AAC，≤100MB）→ LLM 口播脚本（仅展示，不做 TTS）→ ffmpeg 合成 H.264 + AAC MP4。分辨率/方向跟随首图（长边上限 1920），其余图片等比缩放 + 黑边填充；有音频时时长跟随音频，无音频时每图 3 秒并混入静音 AAC；不烧字幕。
+
+```bash
+# 1. 上传素材（返回 material id；需 video:rw）
+curl -s -X POST http://127.0.0.1:9560/api/v1/files \
+  -H "Authorization: Bearer $TOKEN" -F "file=@first.png;type=image/png"
+
+# 2. 创建任务（202）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"用图片做一段口播","imageMaterialIds":["<id1>","<id2>"],"audioMaterialId":"<audio-id>"}'
+# -> {jobId, taskId, status:"queued", statusUrl, streamUrl, jobUrl}
+
+# 3. 轮询详情 / 任务状态（也可走 /api/v1/stream/{taskId} 的 progress 帧）
+curl -s http://127.0.0.1:9560/api/v1/agents/video/jobs/<jobId> -H "Authorization: Bearer $TOKEN"
+
+# 4. 下载成片（detail 的 downloadUrl）
+curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/<outputMaterialId> -H "Authorization: Bearer $TOKEN"
+```
+
+- 也可从统一网关进入：`POST /api/v1/gateway/dispatch`，body `{"input":"...","intent":"video","responseMode":"async","payload":{"imageMaterialIds":[...],"audioMaterialId":"..."}}`。
+- 单用户同时 1 个视频任务（超出 429）；未安装 ffmpeg 时提交返回 503 `video_renderer_unavailable`。
+- 单 worker 部署；服务启动时把遗留 `queued/running` 视频任务置为 failed（`server_restarted`），不自动重跑。
+- 配置见 `.env.example` 的 `STONE_VIDEO_*` / `STONE_FFMPEG_PATH`；上传上限按类型由 `STONE_UPLOAD_MAX_BYTES_IMAGE/AUDIO/VIDEO` 控制。
 
 ## 测试与质量门
 

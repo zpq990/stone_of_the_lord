@@ -72,9 +72,9 @@ Stone Agent × Chrome 浏览器插件：互动可行性分析
 
 | 功能                     | 阻塞原因 |
 |--------------------------|----------|
-| 视频页面分析插件          | README 明确「视频页面后续开放」，后端还没有 |
-| 知识库语义检索问答        | pgvector / LangChain 工具 / 搜索缓存还在后续阶段 |
-| 全量网关 Pipeline 可视化 | 全量网关 Pipeline 未落地 |
+| 视频页面分析插件          | 已不阻塞：视频 Web 页面与 `/api/v1/agents/video/jobs` 已落地（v1.8），可直接做页面视频生成入口 |
+| 知识库语义检索问答        | pgvector 统一检索已落地（v1.6）；LangChain Tool / 搜索缓存仍待做 |
+| 全量网关 Pipeline 可视化 | 已不阻塞：全量网关 Pipeline 已落地（v1.7），可接 `gateway/route` 做可视化 |
 
 
 四、推荐插件架构（MV3）
