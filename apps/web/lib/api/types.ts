@@ -39,6 +39,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agents/orchestration/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Orchestration Runs */
+        get: operations["list_orchestration_runs_api_v1_agents_orchestration_runs_get"];
+        put?: never;
+        /** Create Orchestration Run */
+        post: operations["create_orchestration_run_api_v1_agents_orchestration_runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/orchestration/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Orchestration Run */
+        get: operations["get_orchestration_run_api_v1_agents_orchestration_runs__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/orchestration/runs/{run_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Orchestration Run */
+        post: operations["cancel_orchestration_run_api_v1_agents_orchestration_runs__run_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/orchestration/runs/{run_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry Orchestration Run */
+        post: operations["retry_orchestration_run_api_v1_agents_orchestration_runs__run_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/orchestration/runs/{run_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Orchestration Run Status */
+        get: operations["get_orchestration_run_status_api_v1_agents_orchestration_runs__run_id__status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents/research": {
         parameters: {
             query?: never;
@@ -967,6 +1053,194 @@ export interface components {
             /** Provider */
             provider: string;
         };
+        /** OrchestrationRunCreate */
+        OrchestrationRunCreate: {
+            /** Audiomaterialid */
+            audioMaterialId?: string | null;
+            /**
+             * Brief
+             * @default 根据客户资料生成口播视频
+             */
+            brief: string;
+            /** Customercardids */
+            customerCardIds: string[];
+            /** Imagematerialids */
+            imageMaterialIds: string[];
+            /**
+             * Kind
+             * @default data_video
+             * @constant
+             */
+            kind: "data_video";
+            /** Model */
+            model?: string | null;
+            /**
+             * Visitlimitpercustomer
+             * @default 5
+             */
+            visitLimitPerCustomer: number;
+            /** Visitrecordids */
+            visitRecordIds?: string[] | null;
+        };
+        /** OrchestrationRunCreated */
+        OrchestrationRunCreated: {
+            /**
+             * Runid
+             * Format: uuid
+             */
+            runId: string;
+            /** Runurl */
+            runUrl: string;
+            /** Status */
+            status: string;
+            /** Statusurl */
+            statusUrl: string;
+            /** Streamurl */
+            streamUrl: string;
+            /**
+             * Taskid
+             * Format: uuid
+             */
+            taskId: string;
+        };
+        /** OrchestrationRunDetail */
+        OrchestrationRunDetail: {
+            /**
+             * Attempts
+             * @default 0
+             */
+            attempts: number;
+            /** Audiomaterialid */
+            audioMaterialId?: string | null;
+            /** Brief */
+            brief: string;
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Downloadurl */
+            downloadUrl?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Imagematerialids */
+            imageMaterialIds?: string[];
+            /** Kind */
+            kind: string;
+            /** Outputmaterialid */
+            outputMaterialId?: string | null;
+            /**
+             * Progress
+             * @default 0
+             */
+            progress: number;
+            sources?: components["schemas"]["SourceSnapshotOut"];
+            /** Stage */
+            stage?: string | null;
+            /** Status */
+            status: string;
+            /** Steps */
+            steps?: components["schemas"]["OrchestrationStepOut"][];
+            /**
+             * Taskid
+             * Format: uuid
+             */
+            taskId: string;
+            /**
+             * Updatedat
+             * Format: date-time
+             */
+            updatedAt: string;
+            /** Videoagenttaskid */
+            videoAgentTaskId?: string | null;
+            /** Videojobid */
+            videoJobId?: string | null;
+        };
+        /** OrchestrationRunOut */
+        OrchestrationRunOut: {
+            /**
+             * Attempts
+             * @default 0
+             */
+            attempts: number;
+            /** Brief */
+            brief: string;
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Downloadurl */
+            downloadUrl?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Outputmaterialid */
+            outputMaterialId?: string | null;
+            /**
+             * Progress
+             * @default 0
+             */
+            progress: number;
+            /** Stage */
+            stage?: string | null;
+            /** Status */
+            status: string;
+            /**
+             * Taskid
+             * Format: uuid
+             */
+            taskId: string;
+            /**
+             * Updatedat
+             * Format: date-time
+             */
+            updatedAt: string;
+            /** Videoagenttaskid */
+            videoAgentTaskId?: string | null;
+            /** Videojobid */
+            videoJobId?: string | null;
+        };
+        /** OrchestrationRunPage */
+        OrchestrationRunPage: {
+            /**
+             * Hasmore
+             * @default false
+             */
+            hasMore: boolean;
+            /** Items */
+            items: components["schemas"]["OrchestrationRunOut"][];
+            /** Nextcursor */
+            nextCursor?: string | null;
+        };
+        /** OrchestrationStepOut */
+        OrchestrationStepOut: {
+            /** Error */
+            error?: string | null;
+            /** Finishedat */
+            finishedAt?: string | null;
+            /** Name */
+            name: string;
+            /** Progress */
+            progress: number;
+            /** Seq */
+            seq: number;
+            /** Startedat */
+            startedAt?: string | null;
+            /** Status */
+            status: string;
+        };
         /** ResearchReportOut */
         ResearchReportOut: {
             /** Citations */
@@ -1036,7 +1310,7 @@ export interface components {
         /** RetrievalSearchRequest */
         RetrievalSearchRequest: {
             /** Entities */
-            entities?: ("research_report" | "copywriting")[] | null;
+            entities?: ("research_report" | "copywriting" | "orchestration_run")[] | null;
             /**
              * Mode
              * @default hybrid
@@ -1087,6 +1361,59 @@ export interface components {
             query: string;
             /** Tag */
             tag?: string | null;
+        };
+        /** SourceCustomerOut */
+        SourceCustomerOut: {
+            /** Company */
+            company?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Title */
+            title?: string | null;
+            /**
+             * Visitcount
+             * @default 0
+             */
+            visitCount: number;
+        };
+        /** SourceSnapshotOut */
+        SourceSnapshotOut: {
+            /** Customers */
+            customers?: components["schemas"]["SourceCustomerOut"][];
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /** Visits */
+            visits?: components["schemas"]["SourceVisitOut"][];
+        };
+        /** SourceVisitOut */
+        SourceVisitOut: {
+            /**
+             * Customerid
+             * Format: uuid
+             */
+            customerId: string;
+            /**
+             * Excerpt
+             * @default
+             */
+            excerpt: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Result */
+            result?: string | null;
+            /** Visitedat */
+            visitedAt: string;
         };
         /** TaskOut */
         TaskOut: {
@@ -1535,6 +1862,200 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CopywritingOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_orchestration_runs_api_v1_agents_orchestration_runs_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                q?: string | null;
+                createdFrom?: string | null;
+                createdTo?: string | null;
+                limit?: number;
+                cursor?: string | null;
+                order_by?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrchestrationRunPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_orchestration_run_api_v1_agents_orchestration_runs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrchestrationRunCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrchestrationRunCreated"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_orchestration_run_api_v1_agents_orchestration_runs__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrchestrationRunDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_orchestration_run_api_v1_agents_orchestration_runs__run_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrchestrationRunOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_orchestration_run_api_v1_agents_orchestration_runs__run_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrchestrationRunCreated"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_orchestration_run_status_api_v1_agents_orchestration_runs__run_id__status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrchestrationRunOut"];
                 };
             };
             /** @description Validation Error */

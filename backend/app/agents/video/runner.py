@@ -65,6 +65,8 @@ class VideoJobRunner:
         self.renderer = renderer
         self.settings.video_temp_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task[None]] = set()
+        self._job_tasks: dict[UUID, asyncio.Task[None]] = {}
+        self._job_slots: dict[UUID, GenerationSlot] = {}
 
     @property
     def available(self) -> bool:
@@ -92,6 +94,7 @@ class VideoJobRunner:
         inputs: ResolvedInputs,
         model: ModelInfo,
         trace_id: str | None,
+        data_context: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         slot = await acquire_generation_slot(
             self.redis,
@@ -111,6 +114,7 @@ class VideoJobRunner:
                         "imageMaterialIds": [str(item.id) for item in inputs.images],
                         "audioMaterialId": str(inputs.audio.id) if inputs.audio else None,
                         "model": model.alias,
+                        "dataContext": data_context,
                     },
                     "status": "queued",
                     "trace_id": trace_id,
@@ -156,11 +160,45 @@ class VideoJobRunner:
                 model=model,
                 slot=slot,
                 trace_id=trace_id,
+                data_context=data_context,
             )
         )
         self._tasks.add(background)
+        self._job_tasks[job_id] = background
+        self._job_slots[job_id] = slot
         background.add_done_callback(self._tasks.discard)
+        background.add_done_callback(lambda _: self._job_tasks.pop(job_id, None))
         return task, job
+
+    async def cancel(self, principal: Principal, job_id: UUID) -> bool:
+        """Cancel a running video job and release its concurrency slot."""
+        task = self._job_tasks.pop(job_id, None)
+        slot = self._job_slots.pop(job_id, None)
+        active = task is not None and not task.done()
+        if active and task is not None:
+            task.cancel()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        try:
+            row = await self.data_layer.get(
+                "video_task", job_id, principal.tenant_id, principal.user_id
+            )
+        except Exception:
+            row = None
+        if row is not None and row.get("status") in {"queued", "running"}:
+            task_id = row.get("agent_task_id")
+            if task_id is not None:
+                await self._fail(
+                    principal,
+                    job_id,
+                    UUID(str(task_id)),
+                    "cancelled",
+                    "Video task cancelled",
+                    None,
+                )
+        if slot is not None:
+            await slot.release()
+        return active
 
     async def _run(
         self,
@@ -173,6 +211,7 @@ class VideoJobRunner:
         model: ModelInfo,
         slot: GenerationSlot,
         trace_id: str | None,
+        data_context: str | None = None,
     ) -> None:
         temp_dir = Path(
             tempfile.mkdtemp(prefix=f"video-{job_id.hex[:12]}-", dir=self.settings.video_temp_dir)
@@ -209,6 +248,7 @@ class VideoJobRunner:
                 has_audio=audio_path is not None,
                 duration_seconds=total_duration,
                 model=model,
+                data_context=data_context,
             )
             await self._set_job(
                 principal,
@@ -348,6 +388,7 @@ class VideoJobRunner:
             )
         finally:
             await slot.release()
+            self._job_slots.pop(job_id, None)
             await asyncio.to_thread(shutil.rmtree, temp_dir, True)
 
     async def _download_inputs(
@@ -371,6 +412,7 @@ class VideoJobRunner:
         has_audio: bool,
         duration_seconds: float,
         model: ModelInfo,
+        data_context: str | None = None,
     ) -> str:
         llm = self.require_llm()
         messages = build_script_messages(
@@ -378,6 +420,7 @@ class VideoJobRunner:
             image_count=image_count,
             has_audio=has_audio,
             duration_seconds=duration_seconds,
+            data_context=data_context,
         )
         parts: list[str] = []
         async for delta in llm.stream_chat(

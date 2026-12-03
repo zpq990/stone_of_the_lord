@@ -36,6 +36,8 @@ from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
 from app.gateway.rules import INTENTS, GatewayRouter, RouteDecision
 from app.orchestration.breaker import CircuitBreaker
+from app.orchestration.run_schemas import OrchestrationRunCreate
+from app.orchestration.run_service import OrchestrationService
 from app.orchestration.schemas import DispatchRequest
 from app.retrieval.service import RetrievalService
 from app.tools.search.base import SearchProvider
@@ -50,7 +52,7 @@ QUERY_SCOPES = (RESEARCH_SCOPE, COPYWRITING_SCOPE, SALES_SCOPE)
 
 _STREAMABLE = frozenset({"research", "copywriting"})
 _SYNC_ONLY = frozenset({"query", "sales", "general"})
-_ASYNC_ONLY = frozenset({"video"})
+_ASYNC_ONLY = frozenset({"video", "orchestration"})
 _EXECUTABLE = frozenset({"research", "copywriting", "query"})
 _UPSTREAM_FAILURE_CODES = frozenset({"upstream_error", "upstream_timeout"})
 
@@ -133,6 +135,7 @@ class GatewayPipeline:
         search: SearchProvider,
         retrieval: RetrievalService | None,
         video_runner: VideoJobRunner | None = None,
+        orchestration_service: OrchestrationService | None = None,
         on_complete: CompleteCallback | None = None,
     ) -> DispatchOutcome:
         if principal.is_service:
@@ -165,6 +168,7 @@ class GatewayPipeline:
                 search=search,
                 retrieval=retrieval,
                 video_runner=video_runner,
+                orchestration_service=orchestration_service,
                 breaker=breaker,
                 on_complete=on_complete,
             )
@@ -253,6 +257,7 @@ class GatewayPipeline:
         search: SearchProvider,
         retrieval: RetrievalService | None,
         video_runner: VideoJobRunner | None,
+        orchestration_service: OrchestrationService | None,
         breaker: CircuitBreaker,
         on_complete: CompleteCallback | None,
     ) -> DispatchOutcome:
@@ -297,6 +302,15 @@ class GatewayPipeline:
                 trace_id,
                 data_layer,
                 video_runner,
+                on_complete,
+            )
+        if intent == "orchestration":
+            return await self._dispatch_orchestration(
+                decision,
+                request,
+                principal,
+                trace_id,
+                orchestration_service,
                 on_complete,
             )
         return self._dispatch_general(decision)
@@ -441,6 +455,8 @@ class GatewayPipeline:
             entity_types.append("research_report")
         if principal.has_scopes((COPYWRITING_SCOPE,)):
             entity_types.append("copywriting")
+        if principal.has_scopes((SALES_SCOPE,)) and principal.has_scopes((VIDEO_SCOPE,)):
+            entity_types.append("orchestration_run")
 
         references: list[dict[str, Any]] = []
         degraded = False
@@ -565,6 +581,54 @@ class GatewayPipeline:
             await on_complete(outcome)
         return outcome
 
+    async def _dispatch_orchestration(
+        self,
+        decision: RouteDecision,
+        request: DispatchRequest,
+        principal: Principal,
+        trace_id: str | None,
+        orchestration_service: OrchestrationService | None,
+        on_complete: CompleteCallback | None,
+    ) -> DispatchOutcome:
+        if not principal.has_scopes((SALES_SCOPE, VIDEO_SCOPE)):
+            raise Forbidden(
+                "Insufficient scope",
+                details={
+                    "required": [SALES_SCOPE, VIDEO_SCOPE],
+                    "granted": list(principal.scopes),
+                },
+            )
+        if orchestration_service is None:
+            raise ServiceUnavailable(
+                "Orchestration engine is not configured",
+                details={"intent": "orchestration"},
+            )
+        agent_request = self._orchestration_request(request)
+        created = await orchestration_service.create_run(principal, agent_request, trace_id)
+        outcome = DispatchOutcome(
+            intent=decision.intent,
+            layer=decision.layer,
+            mode="async",
+            agent="orchestration",
+            status="accepted",
+            status_code=202,
+            body={
+                "taskId": str(created.task_id),
+                "runId": str(created.run_id),
+                "status": created.status,
+                "statusUrl": created.status_url,
+                "streamUrl": created.stream_url,
+                "runUrl": created.run_url,
+                "intent": decision.intent,
+                "layer": decision.layer,
+                "agent": "orchestration",
+                "mode": "async",
+            },
+        )
+        if on_complete is not None:
+            await on_complete(outcome)
+        return outcome
+
     def _dispatch_general(self, decision: RouteDecision) -> DispatchOutcome:
         return DispatchOutcome(
             intent=decision.intent,
@@ -638,6 +702,31 @@ class GatewayPipeline:
         except PydanticValidationError as exc:
             raise ValidationError(
                 "Invalid video payload",
+                details=_pydantic_details(exc),
+            ) from exc
+
+    def _orchestration_request(self, request: DispatchRequest) -> OrchestrationRunCreate:
+        payload = request.payload
+        try:
+            return OrchestrationRunCreate(
+                brief=payload.get("brief", request.input),
+                kind=payload.get("kind", "data_video"),
+                customer_card_ids=payload.get(
+                    "customerCardIds", payload.get("customer_card_ids", [])
+                ),
+                visit_record_ids=payload.get("visitRecordIds", payload.get("visit_record_ids")),
+                visit_limit_per_customer=payload.get(
+                    "visitLimitPerCustomer", payload.get("visit_limit_per_customer", 5)
+                ),
+                image_material_ids=payload.get(
+                    "imageMaterialIds", payload.get("image_material_ids", [])
+                ),
+                audio_material_id=payload.get("audioMaterialId", payload.get("audio_material_id")),
+                model=payload.get("model"),
+            )
+        except PydanticValidationError as exc:
+            raise ValidationError(
+                "Invalid orchestration payload",
                 details=_pydantic_details(exc),
             ) from exc
 

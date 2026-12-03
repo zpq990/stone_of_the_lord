@@ -12,7 +12,7 @@ from app.common.schemas import CamelModel
 
 class RetrievalSearchRequest(CamelModel):
     query: str = Field(min_length=1, max_length=2000)
-    entities: list[Literal["research_report", "copywriting"]] | None = None
+    entities: list[Literal["research_report", "copywriting", "orchestration_run"]] | None = None
     top_k: int = Field(default=3, ge=1, le=20)
     mode: Literal["vector", "hybrid", "keyword"] = "hybrid"
 

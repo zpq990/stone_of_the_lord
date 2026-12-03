@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-INTENTS = {"sales", "research", "copywriting", "video", "query", "general"}
+INTENTS = {"sales", "research", "copywriting", "video", "orchestration", "query", "general"}
 
 
 @dataclass(frozen=True)

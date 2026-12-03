@@ -23,24 +23,8 @@ import {
 } from "@/components/video/authenticated-media";
 import { VideoStatusBadge } from "@/components/video/video-status-badge";
 import { useVideoJob } from "@/lib/hooks/use-video-job";
+import { ProgressBar } from "@/components/video/progress-bar";
 import { formatBytes, formatDateTime } from "@/lib/format";
-
-function ProgressBar({ value }: { value: number }) {
-  return (
-    <div
-      role="progressbar"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={value}
-      className="h-2 w-full overflow-hidden rounded-full bg-muted"
-    >
-      <div
-        className="h-full rounded-full bg-primary transition-all"
-        style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
-      />
-    </div>
-  );
-}
 
 export default function VideoDetailPage() {
   const params = useParams<{ id: string }>();

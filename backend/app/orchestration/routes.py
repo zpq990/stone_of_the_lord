@@ -85,6 +85,7 @@ async def dispatch(
         search=request.app.state.search_provider,
         retrieval=getattr(request.app.state, "retrieval", None),
         video_runner=getattr(request.app.state, "video_job_runner", None),
+        orchestration_service=getattr(request.app.state, "orchestration_service", None),
         on_complete=on_complete,
     )
     if outcome.stream is not None:

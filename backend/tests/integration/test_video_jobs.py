@@ -294,7 +294,9 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
 
     runner = env.app.state.video_job_runner
 
-    async def submit_without_background(principal, *, brief, inputs, model, trace_id):
+    async def submit_without_background(
+        principal, *, brief, inputs, model, trace_id, data_context=None
+    ):
         from uuid import UUID
 
         task = await env.app.state.data_layer.create(

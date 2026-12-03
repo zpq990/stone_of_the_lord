@@ -112,6 +112,22 @@ export const videoFormSchema = z.object({
   model: z.string().trim().optional(),
 });
 
+export const orchestrationFormSchema = z.object({
+  brief: z.string().trim().max(2000, "主题不能超过 2000 个字符"),
+  visitLimitPerCustomer: z.number().int().min(0).max(10),
+  model: z.string().trim().optional(),
+});
+
+export function validateOrchestrationSelection(
+  customerIds: string[],
+  visitIds: string[] | null,
+): string | null {
+  if (customerIds.length < 1) return "请至少选择 1 位客户";
+  if (customerIds.length > 10) return "最多选择 10 位客户";
+  if (visitIds && visitIds.length > 50) return "最多选择 50 条拜访记录";
+  return null;
+}
+
 export const VIDEO_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
 export const VIDEO_AUDIO_MIMES = [
   "audio/mpeg",
@@ -170,3 +186,4 @@ export type ApiKeyFormValues = z.infer<typeof apiKeyFormSchema>;
 export type ResearchFormValues = z.infer<typeof researchFormSchema>;
 export type CopywritingFormValues = z.infer<typeof copywritingFormSchema>;
 export type VideoFormValues = z.infer<typeof videoFormSchema>;
+export type OrchestrationFormValues = z.infer<typeof orchestrationFormSchema>;

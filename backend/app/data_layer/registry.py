@@ -10,6 +10,7 @@ from sqlalchemy import inspect
 from app.common.errors import NotFound
 from app.data_layer.models.generation import AgentTask, Copywriting, ResearchReport
 from app.data_layer.models.material import Material
+from app.data_layer.models.orchestration import OrchestrationRun, OrchestrationStep
 from app.data_layer.models.sales import CustomerCard, VisitPlan, VisitRecord
 from app.data_layer.models.video import VideoTask
 
@@ -97,6 +98,25 @@ ENTITY_SPECS: dict[str, EntitySpec] = {
         update_event="video_task.updated",
         searchable=("brief",),
         filterable=frozenset({"status", "agent_task_id"}),
+        rangeable=frozenset({"created_at"}),
+        versioned=False,
+    ),
+    "orchestration_run": EntitySpec(
+        name="orchestration_run",
+        model=OrchestrationRun,
+        create_event="orchestration_run.created",
+        update_event="orchestration_run.updated",
+        searchable=("brief",),
+        filterable=frozenset({"status", "kind"}),
+        rangeable=frozenset({"created_at"}),
+        versioned=False,
+    ),
+    "orchestration_step": EntitySpec(
+        name="orchestration_step",
+        model=OrchestrationStep,
+        create_event="orchestration_step.created",
+        update_event="orchestration_step.updated",
+        filterable=frozenset({"run_id", "status"}),
         rangeable=frozenset({"created_at"}),
         versioned=False,
     ),

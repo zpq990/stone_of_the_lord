@@ -112,6 +112,7 @@ async def _task_events(
             {
                 "task_id": str(task_id),
                 "job_id": initial_payload.get("videoTaskId"),
+                "run_id": initial_payload.get("runId"),
                 "status": status,
                 "progress": marker[0],
                 "stage": marker[1],
@@ -173,6 +174,7 @@ async def _task_events(
                 {
                     "task_id": str(task_id),
                     "job_id": result.get("videoTaskId"),
+                    "run_id": result.get("runId"),
                     "status": new_status,
                     "progress": progress,
                     "stage": stage,

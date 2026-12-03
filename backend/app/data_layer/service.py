@@ -152,6 +152,8 @@ class DataLayerService:
             event_type = "visit_plan.status_changed"
         elif spec.name == "video_task" and data.get("status") == "completed":
             event_type = "video_task.completed"
+        elif spec.name == "orchestration_run" and data.get("status") == "completed":
+            event_type = "orchestration_run.completed"
         async with self._uow_factory() as uow:
             repository = Repository(uow.session)
             instance = await repository.update(spec, entity_id, tenant_id, user_id, data, version)

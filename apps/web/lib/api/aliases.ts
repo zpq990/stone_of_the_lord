@@ -46,11 +46,22 @@ export type VideoJobDetail = Schemas["VideoJobDetail"];
 export type VideoJobPage = Schemas["VideoJobPage"];
 export type VideoInput = Schemas["VideoInputOut"];
 
+export type OrchestrationRunCreate = Schemas["OrchestrationRunCreate"];
+export type OrchestrationRunCreated = Schemas["OrchestrationRunCreated"];
+export type OrchestrationRun = Schemas["OrchestrationRunOut"];
+export type OrchestrationRunDetail = Schemas["OrchestrationRunDetail"];
+export type OrchestrationRunPage = Schemas["OrchestrationRunPage"];
+export type OrchestrationStep = Schemas["OrchestrationStepOut"];
+export type SourceSnapshot = Schemas["SourceSnapshotOut"];
+export type SourceCustomer = Schemas["SourceCustomerOut"];
+export type SourceVisit = Schemas["SourceVisitOut"];
+
 export type VisitStatus = "planned" | "visited" | "cancelled";
 export type Intent =
   | "sales"
   | "research"
   | "copywriting"
   | "video"
+  | "orchestration"
   | "query"
   | "general";

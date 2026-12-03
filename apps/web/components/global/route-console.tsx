@@ -43,6 +43,7 @@ const EXAMPLES = [
   "帮我安排下周拜访客户",
   "查一下最近的拜访记录",
   "写一条朋友圈新品文案",
+  "用客户拜访记录做一段口播视频",
 ];
 
 export function RouteConsole() {
@@ -203,6 +204,25 @@ function IntentActions({ intent }: { intent: string }) {
         <Button asChild variant="outline" size="sm">
           <Link href="/copywriting">
             查看历史文案
+            <ArrowRight className="size-4" />
+          </Link>
+        </Button>
+      </div>
+    );
+  }
+
+  if (intent === "orchestration") {
+    return (
+      <div className="flex flex-wrap gap-2">
+        <Button asChild size="sm">
+          <Link href="/video/orchestrate">
+            <Users className="size-4" />
+            客户数据生成
+          </Link>
+        </Button>
+        <Button asChild variant="outline" size="sm">
+          <Link href="/video">
+            查看视频任务
             <ArrowRight className="size-4" />
           </Link>
         </Button>

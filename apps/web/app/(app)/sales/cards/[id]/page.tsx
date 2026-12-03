@@ -6,6 +6,7 @@ import { useState } from "react";
 import {
   ArrowLeft,
   CalendarClock,
+  Clapperboard,
   Mail,
   MapPin,
   NotebookPen,
@@ -117,6 +118,12 @@ export default function CardDetailPage() {
               <Button variant="outline" onClick={() => setRecordOpen(true)}>
                 <NotebookPen className="size-4" />
                 记录拜访
+              </Button>
+              <Button asChild variant="outline">
+                <Link href={`/video/orchestrate?customerCardIds=${data.id}`}>
+                  <Clapperboard className="size-4" />
+                  生成客户视频
+                </Link>
               </Button>
               <Button onClick={() => setVisitOpen(true)}>
                 <Plus className="size-4" />

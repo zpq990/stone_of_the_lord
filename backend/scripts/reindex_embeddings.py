@@ -1,4 +1,4 @@
-"""Rebuild the embedding index from existing research reports and copywriting."""
+"""Rebuild the embedding index from generated content and orchestration runs."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app.auth.models import User
 from app.core.config import get_settings
 from app.data_layer.models.generation import Copywriting, ResearchReport
+from app.data_layer.models.orchestration import OrchestrationRun
 from app.data_layer.registry import serialize_model
 from app.db.session import create_engine, create_session_factory
 from app.embeddings.factory import build_embedding_provider
@@ -41,11 +42,14 @@ async def _main(username: str | None) -> None:
         async with session_factory() as session:
             report_stmt = select(ResearchReport)
             copy_stmt = select(Copywriting)
+            run_stmt = select(OrchestrationRun)
             if user_id is not None:
                 report_stmt = report_stmt.where(ResearchReport.user_id == user_id)
                 copy_stmt = copy_stmt.where(Copywriting.user_id == user_id)
+                run_stmt = run_stmt.where(OrchestrationRun.user_id == user_id)
             reports = (await session.execute(report_stmt)).scalars().all()
             copies = (await session.execute(copy_stmt)).scalars().all()
+            runs = (await session.execute(run_stmt)).scalars().all()
 
         for report in reports:
             await indexer.index_record(
@@ -61,7 +65,17 @@ async def _main(username: str | None) -> None:
                 copy.user_id,
                 jsonable_encoder(serialize_model(copy)),
             )
-        print(f"indexed research_report={len(reports)} copywriting={len(copies)}")
+        for run in runs:
+            await indexer.index_record(
+                "orchestration_run",
+                run.tenant_id,
+                run.user_id,
+                jsonable_encoder(serialize_model(run)),
+            )
+        print(
+            f"indexed research_report={len(reports)} copywriting={len(copies)} "
+            f"orchestration_run={len(runs)}"
+        )
     finally:
         await engine.dispose()
 

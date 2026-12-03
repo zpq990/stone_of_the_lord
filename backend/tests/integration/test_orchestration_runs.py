@@ -1,0 +1,714 @@
+"""Integration tests for data -> video orchestration runs."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import select
+
+from app.agents.video.schemas import VideoJobCreated
+from app.auth.models import AuditLog
+from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
+from tests.conftest import TestEnv as Env
+
+PNG = b"\x89PNG\r\n\x1a\nfake"
+MP3 = b"ID3fake-audio"
+
+
+def _headers(login_result: dict) -> dict[str, str]:
+    return {"Authorization": f"Bearer {login_result['accessToken']}"}
+
+
+async def _upload(
+    env: Env,
+    headers: dict[str, str],
+    *,
+    filename: str,
+    content: bytes,
+    mime: str,
+) -> str:
+    response = await env.client.post(
+        "/api/v1/files",
+        headers=headers,
+        files={"file": (filename, content, mime)},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def _create_card(env: Env, headers: dict[str, str], name: str) -> str:
+    response = await env.client.post(
+        "/api/v1/agents/sales/cards",
+        headers=headers,
+        json={"name": name, "company": f"{name}公司"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def _create_record(env: Env, headers: dict[str, str], card_id: str, content: str) -> str:
+    response = await env.client.post(
+        "/api/v1/agents/sales/records",
+        headers=headers,
+        json={"customerId": card_id, "content": content},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def _create_run(
+    env: Env,
+    headers: dict[str, str],
+    *,
+    card_ids: list[str],
+    image_ids: list[str],
+    visit_ids: list[str] | None = None,
+    visit_limit: int | None = None,
+    audio_id: str | None = None,
+    brief: str = "根据客户资料做一段口播视频",
+) -> Any:
+    payload: dict[str, Any] = {
+        "brief": brief,
+        "customerCardIds": card_ids,
+        "imageMaterialIds": image_ids,
+    }
+    if visit_ids is not None:
+        payload["visitRecordIds"] = visit_ids
+    if visit_limit is not None:
+        payload["visitLimitPerCustomer"] = visit_limit
+    if audio_id is not None:
+        payload["audioMaterialId"] = audio_id
+    return await env.client.post("/api/v1/agents/orchestration/runs", headers=headers, json=payload)
+
+
+async def _wait(env: Env) -> None:
+    await env.app.state.orchestration_runner.wait_idle()
+    await env.app.state.video_job_runner.wait_idle()
+
+
+def _stub_video_service(
+    env: Env,
+    monkeypatch,
+    *,
+    fail: bool = False,
+    fail_first: bool = False,
+    hold: bool = False,
+) -> dict[str, Any]:
+    """Create the child video rows without spawning the video runner.
+
+    Background video writes would share the single test connection with the
+    orchestration monitor; the real video pipeline is covered separately.
+    """
+    calls: dict[str, Any] = {
+        "count": 0,
+        "cancelled": [],
+        "started": asyncio.Event(),
+    }
+
+    async def fake_create_job(
+        principal,
+        request,
+        trace_id,
+        *,
+        data_context: str | None = None,
+    ) -> VideoJobCreated:
+        calls["count"] += 1
+        calls["started"].set()
+        fail_now = fail or (fail_first and calls["count"] == 1)
+        status = "queued" if hold else ("failed" if fail_now else "completed")
+        output_id = None if fail_now or hold else uuid4()
+        task = await env.app.state.data_layer.create(
+            "agent_task",
+            principal.tenant_id,
+            principal.user_id,
+            {
+                "type": "video",
+                "input": {
+                    "brief": request.brief,
+                    "dataContext": data_context,
+                },
+                "status": status,
+                "result": {
+                    "error": "video_render_failed" if fail_now else None,
+                    "message": "boom" if fail_now else None,
+                    "model": "llm/mock",
+                    "durationSeconds": 10.0,
+                    "width": 1280,
+                    "height": 720,
+                    "hasAudio": True,
+                    "progress": 100 if status == "completed" else 0,
+                    "stage": "completed" if status == "completed" else "video_queued",
+                },
+            },
+        )
+        video = await env.app.state.data_layer.create(
+            "video_task",
+            principal.tenant_id,
+            principal.user_id,
+            {
+                "agent_task_id": UUID(str(task["id"])),
+                "status": status,
+                "brief": request.brief,
+                "input_material_ids": [str(item) for item in request.image_material_ids],
+                "progress": 100 if status == "completed" else (30 if fail_now else 0),
+                "script": None if fail_now or hold else "fake script",
+                "output_material_id": output_id,
+                "error": "boom" if fail_now else None,
+            },
+        )
+        job_id = UUID(str(video["id"]))
+        task_id = UUID(str(task["id"]))
+        return VideoJobCreated(
+            job_id=job_id,
+            task_id=task_id,
+            status=status,
+            status_url=f"/api/v1/tasks/{task_id}",
+            stream_url=f"/api/v1/stream/{task_id}",
+            job_url=f"/api/v1/agents/video/jobs/{job_id}",
+        )
+
+    async def fake_cancel(principal, job_id) -> bool:
+        calls["cancelled"].append(job_id)
+        video = await env.app.state.data_layer.get(
+            "video_task", job_id, principal.tenant_id, principal.user_id
+        )
+        await env.app.state.data_layer.update(
+            "video_task",
+            job_id,
+            principal.tenant_id,
+            principal.user_id,
+            {"status": "failed", "error": "Video task cancelled"},
+        )
+        await env.app.state.data_layer.update(
+            "agent_task",
+            UUID(str(video["agent_task_id"])),
+            principal.tenant_id,
+            principal.user_id,
+            {
+                "status": "failed",
+                "result": {"error": "cancelled", "message": "Video task cancelled"},
+            },
+        )
+        return True
+
+    monkeypatch.setattr(env.app.state.video_service, "create_job", fake_create_job)
+    monkeypatch.setattr(env.app.state.video_service, "cancel", fake_cancel)
+    return calls
+
+
+async def _setup_sales_data(env: Env, headers: dict[str, str]) -> tuple[str, str, str, str]:
+    card_a = await _create_card(env, headers, "张三")
+    card_b = await _create_card(env, headers, "李四")
+    record_a = await _create_record(env, headers, card_a, "沟通续约")
+    record_b = await _create_record(env, headers, card_b, "演示新品")
+    return card_a, card_b, record_a, record_b
+
+
+async def test_orchestration_run_completes_with_sales_context(env, create_user, login, monkeypatch):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_ok")
+    headers = _headers(await login("orch_ok"))
+    card_a, card_b, record_a, record_b = await _setup_sales_data(env, headers)
+    image1 = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    image2 = await _upload(env, headers, filename="b.png", content=PNG, mime="image/png")
+    audio = await _upload(env, headers, filename="v.mp3", content=MP3, mime="audio/mpeg")
+
+    created = await _create_run(
+        env,
+        headers,
+        card_ids=[card_a, card_b],
+        image_ids=[image1, image2],
+        visit_ids=[record_a, record_b],
+        audio_id=audio,
+    )
+    assert created.status_code == 202, created.text
+    body = created.json()
+    assert body["status"] == "queued"
+    assert body["runId"] and body["taskId"]
+    assert body["statusUrl"] == f"/api/v1/tasks/{body['taskId']}"
+    assert body["streamUrl"] == f"/api/v1/stream/{body['taskId']}"
+
+    await _wait(env)
+
+    detail = await env.client.get(
+        f"/api/v1/agents/orchestration/runs/{body['runId']}", headers=headers
+    )
+    assert detail.status_code == 200, detail.text
+    run = detail.json()
+    assert run["status"] == "completed"
+    assert run["progress"] == 100
+    assert run["videoJobId"] and run["outputMaterialId"]
+    assert [step["name"] for step in run["steps"]] == ["collect", "video"]
+    assert all(step["status"] == "completed" for step in run["steps"])
+    assert [item["name"] for item in run["sources"]["customers"]] == ["张三", "李四"]
+    assert len(run["sources"]["visits"]) == 2
+
+    task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
+    assert task.status_code == 200, task.text
+    task_body = task.json()
+    assert task_body["status"] == "completed"
+    assert task_body["progress"] == 100
+    assert task_body["result"]["resultId"] == body["runId"]
+    assert task_body["result"]["videoJobId"] == run["videoJobId"]
+
+    video = await env.client.get(f"/api/v1/agents/video/jobs/{run['videoJobId']}", headers=headers)
+    assert video.status_code == 200, video.text
+    assert video.json()["status"] == "completed"
+    assert video.json()["script"]
+
+    child_task = await env.client.get(f"/api/v1/tasks/{run['videoAgentTaskId']}", headers=headers)
+    assert child_task.status_code == 200, child_task.text
+    data_context = child_task.json()["input"]["dataContext"]
+    assert "张三" in data_context and "演示新品" in data_context
+
+
+async def test_orchestration_auto_visits_and_manual_empty(env, create_user, login, monkeypatch):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_visits")
+    headers = _headers(await login("orch_visits"))
+    card = await _create_card(env, headers, "王五")
+    for index in range(3):
+        await _create_record(env, headers, card, f"第 {index + 1} 次拜访")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    auto = await _create_run(
+        env,
+        headers,
+        card_ids=[card],
+        image_ids=[image],
+        visit_limit=2,
+    )
+    assert auto.status_code == 202, auto.text
+    await _wait(env)
+    auto_detail = (await env.client.get(auto.json()["runUrl"], headers=headers)).json()
+    assert auto_detail["status"] == "completed"
+    assert len(auto_detail["sources"]["visits"]) == 2
+
+    manual = await _create_run(
+        env,
+        headers,
+        card_ids=[card],
+        image_ids=[image],
+        visit_ids=[],
+        visit_limit=5,
+    )
+    assert manual.status_code == 202, manual.text
+    await _wait(env)
+    manual_detail = (await env.client.get(manual.json()["runUrl"], headers=headers)).json()
+    assert manual_detail["status"] == "completed"
+    assert manual_detail["sources"]["visits"] == []
+
+
+async def test_orchestration_validation_and_isolation(env, create_user, login, monkeypatch):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_owner")
+    await create_user("orch_other")
+    owner_headers = _headers(await login("orch_owner"))
+    other_headers = _headers(await login("orch_other"))
+    card = await _create_card(env, owner_headers, "赵六")
+    other_card = await _create_card(env, other_headers, "外部客户")
+    image = await _upload(env, owner_headers, filename="a.png", content=PNG, mime="image/png")
+
+    foreign = await _create_run(env, owner_headers, card_ids=[other_card], image_ids=[image])
+    assert foreign.status_code == 404, foreign.text
+
+    record = await _create_record(env, owner_headers, card, "正常记录")
+    other_card_owned = await _create_card(env, owner_headers, "钱二")
+    unselected_record = await _create_record(env, owner_headers, other_card_owned, "未被选中的记录")
+    other_record = await _create_record(env, other_headers, other_card, "他人记录")
+
+    mismatch = await _create_run(
+        env,
+        owner_headers,
+        card_ids=[card],
+        image_ids=[image],
+        visit_ids=[unselected_record],
+    )
+    assert mismatch.status_code == 400, mismatch.text
+
+    foreign_record = await _create_run(
+        env,
+        owner_headers,
+        card_ids=[card],
+        image_ids=[image],
+        visit_ids=[other_record],
+    )
+    assert foreign_record.status_code == 404, foreign_record.text
+
+    duplicate = await _create_run(env, owner_headers, card_ids=[card, card], image_ids=[image])
+    assert duplicate.status_code == 400, duplicate.text
+
+    created = await _create_run(
+        env, owner_headers, card_ids=[card], image_ids=[image], visit_ids=[record]
+    )
+    assert created.status_code == 202, created.text
+    await _wait(env)
+    hidden = await env.client.get(created.json()["runUrl"], headers=other_headers)
+    assert hidden.status_code == 404
+    listed = await env.client.get("/api/v1/agents/orchestration/runs", headers=other_headers)
+    assert listed.status_code == 200
+    assert listed.json()["items"] == []
+
+
+async def test_orchestration_requires_both_scopes(env, create_user, login):
+    await create_user("orch_scope")
+    headers = _headers(await login("orch_scope"))
+    card = await _create_card(env, headers, "孙七")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    for scopes in (["video:rw"], ["sales:rw"]):
+        key = await env.client.post(
+            "/api/v1/apikeys",
+            headers=headers,
+            json={"name": f"only-{scopes[0]}", "scopes": scopes},
+        )
+        assert key.status_code == 201, key.text
+        response = await _create_run(
+            env,
+            {"X-API-Key": key.json()["plaintext"]},
+            card_ids=[card],
+            image_ids=[image],
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["details"]["required"] == ["sales:rw", "video:rw"]
+
+
+async def test_orchestration_failure_propagates(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch, fail=True)
+    await create_user("orch_fail")
+    headers = _headers(await login("orch_fail"))
+    card = await _create_card(env, headers, "周八")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait(env)
+
+    detail = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
+    assert detail["status"] == "failed"
+    assert detail["error"]
+    assert detail["attempts"] == 1
+    assert calls["count"] == 2
+    video_step = next(step for step in detail["steps"] if step["name"] == "video")
+    assert video_step["status"] == "failed"
+
+    task = await env.client.get(f"/api/v1/tasks/{created.json()['taskId']}", headers=headers)
+    assert task.json()["status"] == "failed"
+
+
+async def test_orchestration_dispatch_async_and_audit(env, create_user, login, monkeypatch):
+    await create_user("orch_dispatch")
+    headers = _headers(await login("orch_dispatch"))
+    card = await _create_card(env, headers, "吴九")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    runner = env.app.state.orchestration_runner
+    monkeypatch.setattr(runner, "submit", lambda *args, **kwargs: None)
+
+    response = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers=headers,
+        json={
+            "input": "用客户数据做一段口播视频",
+            "intent": "orchestration",
+            "responseMode": "async",
+            "payload": {"customerCardIds": [card], "imageMaterialIds": [image]},
+        },
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["mode"] == "async"
+    assert body["agent"] == "orchestration"
+    assert body["runId"] and body["taskId"]
+
+    async with env.session_factory() as session:
+        audits = list(
+            (await session.execute(select(AuditLog).where(AuditLog.action == "gateway.dispatch")))
+            .scalars()
+            .all()
+        )
+    assert any(audit.meta.get("intent") == "orchestration" for audit in audits)
+
+    sync = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers=headers,
+        json={"input": "用客户数据做视频", "intent": "orchestration", "responseMode": "sync"},
+    )
+    assert sync.status_code == 400
+
+    unauth = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        json={"input": "用客户数据做视频", "intent": "orchestration"},
+    )
+    assert unauth.status_code == 401
+
+
+async def test_orchestration_stream_progress(env, create_user, login):
+    from uuid import UUID, uuid4
+
+    await create_user("orch_stream")
+    headers = _headers(await login("orch_stream"))
+    me = await env.client.get("/api/v1/auth/me", headers=headers)
+    assert me.status_code == 200
+    tenant_id = UUID("00000000-0000-0000-0000-000000000000")
+    user_id = UUID(me.json()["id"])
+
+    task = await env.app.state.data_layer.create(
+        "agent_task",
+        tenant_id,
+        user_id,
+        {
+            "type": "orchestration",
+            "input": {"brief": "stream"},
+            "status": "running",
+            "result": {
+                "runId": str(uuid4()),
+                "progress": 42,
+                "stage": "rendering",
+                "videoTaskId": str(uuid4()),
+            },
+        },
+    )
+    task_id = UUID(str(task["id"]))
+
+    async def finish() -> None:
+        await asyncio.sleep(0.2)
+        await env.app.state.data_layer.update(
+            "agent_task",
+            task_id,
+            tenant_id,
+            user_id,
+            {"status": "completed", "result": {"runId": "r", "progress": 100}},
+        )
+
+    finisher = asyncio.create_task(finish())
+    try:
+        async with env.client.stream(
+            "GET", f"/api/v1/stream/{task_id}", headers=headers
+        ) as response:
+            assert response.status_code == 200
+            text = ""
+            async for chunk in response.aiter_text():
+                text += chunk
+                if "event: done" in text:
+                    break
+    finally:
+        await finisher
+    assert "event: progress" in text
+    assert '"progress":42' in text.replace(" ", "")
+    assert '"run_id"' in text
+
+
+async def test_orchestration_reconciliation_marks_stale_failed(env, create_user, login):
+    from uuid import UUID
+
+    await create_user("orch_reconcile")
+    headers = _headers(await login("orch_reconcile"))
+    me = (await env.client.get("/api/v1/auth/me", headers=headers)).json()
+    tenant = UUID("00000000-0000-0000-0000-000000000000")
+    user = UUID(me["id"])
+    task = await env.app.state.data_layer.create(
+        "agent_task",
+        tenant,
+        user,
+        {"type": "orchestration", "input": {}, "status": "running"},
+    )
+    run = await env.app.state.data_layer.create(
+        "orchestration_run",
+        tenant,
+        user,
+        {
+            "agent_task_id": UUID(str(task["id"])),
+            "status": "running",
+            "brief": "stale",
+            "progress": 40,
+        },
+    )
+    await env.app.state.data_layer.create(
+        "orchestration_step",
+        tenant,
+        user,
+        {
+            "run_id": UUID(str(run["id"])),
+            "seq": 1,
+            "name": "video",
+            "status": "running",
+            "progress": 40,
+        },
+    )
+
+    await reconcile_stale_orchestration_runs(env.app.state.uow_factory)
+
+    refreshed = await env.app.state.data_layer.get(
+        "orchestration_run", UUID(str(run["id"])), tenant, user
+    )
+    assert refreshed["status"] == "failed"
+    assert refreshed["error"] == "server_restarted"
+    refreshed_task = await env.app.state.data_layer.get(
+        "agent_task", UUID(str(task["id"])), tenant, user
+    )
+    assert refreshed_task["status"] == "failed"
+
+
+async def test_orchestration_list_status_filter(env, create_user, login, monkeypatch):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_list")
+    headers = _headers(await login("orch_list"))
+    card = await _create_card(env, headers, "郑十")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    for _ in range(2):
+        created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+        assert created.status_code == 202, created.text
+        await _wait(env)
+
+    completed = await env.client.get(
+        "/api/v1/agents/orchestration/runs",
+        headers=headers,
+        params={"status": "completed"},
+    )
+    assert completed.status_code == 200, completed.text
+    assert len(completed.json()["items"]) == 2
+    assert all(item["status"] == "completed" for item in completed.json()["items"])
+
+    bad = await env.client.get(
+        "/api/v1/agents/orchestration/runs", headers=headers, params={"status": "nope"}
+    )
+    assert bad.status_code == 400
+
+
+async def _wait_started(calls: dict[str, Any]) -> None:
+    await asyncio.wait_for(calls["started"].wait(), timeout=5)
+    await asyncio.sleep(0.1)
+
+
+async def test_orchestration_cancel_stops_child_video(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch, hold=True)
+    monkeypatch.setattr(
+        env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0
+    )
+    await create_user("orch_cancel")
+    headers = _headers(await login("orch_cancel"))
+    card = await _create_card(env, headers, "孙七")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait_started(calls)
+
+    cancelled = await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{created.json()['runId']}/cancel",
+        headers=headers,
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body["status"] == "failed"
+    assert body["stage"] == "cancelled"
+    assert body["error"]
+    assert body["videoJobId"]
+    assert calls["cancelled"] and calls["cancelled"][0] == UUID(body["videoJobId"])
+
+    refreshed = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
+    video_step = next(step for step in refreshed["steps"] if step["name"] == "video")
+    assert video_step["status"] == "failed"
+    task = await env.client.get(f"/api/v1/tasks/{created.json()['taskId']}", headers=headers)
+    assert task.json()["status"] == "failed"
+
+    repeated = await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{created.json()['runId']}/cancel",
+        headers=headers,
+    )
+    assert repeated.status_code == 409
+    await _wait(env)
+
+
+async def test_orchestration_retry_creates_new_run(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch, fail=True)
+    await create_user("orch_retry")
+    headers = _headers(await login("orch_retry"))
+    card = await _create_card(env, headers, "冯六")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait(env)
+    old = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
+    assert old["status"] == "failed"
+
+    retried = await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{created.json()['runId']}/retry",
+        headers=headers,
+    )
+    assert retried.status_code == 202, retried.text
+    new_body = retried.json()
+    assert new_body["runId"] != created.json()["runId"]
+    await _wait(env)
+    new_detail = (await env.client.get(new_body["runUrl"], headers=headers)).json()
+    assert new_detail["status"] == "failed"
+    assert new_detail["id"] != old["id"]
+    old_again = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
+    assert old_again["status"] == "failed"
+    assert calls["count"] == 4
+
+    hold_calls = _stub_video_service(env, monkeypatch, hold=True)
+    monkeypatch.setattr(
+        env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0
+    )
+    running = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert running.status_code == 202, running.text
+    await _wait_started(hold_calls)
+    conflict = await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{running.json()['runId']}/retry",
+        headers=headers,
+    )
+    assert conflict.status_code == 409
+    await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{running.json()['runId']}/cancel",
+        headers=headers,
+    )
+    assert hold_calls["cancelled"]
+    await _wait(env)
+
+
+async def test_orchestration_cancel_and_retry_isolation(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch, hold=True)
+    monkeypatch.setattr(
+        env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0
+    )
+    await create_user("orch_owner")
+    await create_user("orch_intruder")
+    owner_headers = _headers(await login("orch_owner"))
+    intruder_headers = _headers(await login("orch_intruder"))
+    card = await _create_card(env, owner_headers, "陈五")
+    image = await _upload(env, owner_headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, owner_headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait_started(calls)
+
+    for action in ("cancel", "retry"):
+        response = await env.client.post(
+            f"/api/v1/agents/orchestration/runs/{created.json()['runId']}/{action}",
+            headers=intruder_headers,
+        )
+        assert response.status_code == 404, (action, response.text)
+
+    await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{created.json()['runId']}/cancel",
+        headers=owner_headers,
+    )
+    await _wait(env)
+
+
+async def test_orchestration_auto_retry_recovers(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch, fail_first=True)
+    await create_user("orch_auto_retry")
+    headers = _headers(await login("orch_auto_retry"))
+    card = await _create_card(env, headers, "褚四")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait(env)
+
+    detail = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
+    assert detail["status"] == "completed"
+    assert detail["attempts"] == 1
+    assert calls["count"] == 2
+    assert calls["cancelled"] == []

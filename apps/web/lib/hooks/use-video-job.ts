@@ -4,11 +4,11 @@ import { useCallback, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type {
-  FileMeta,
   VideoJobCreated,
   VideoJobDetail,
 } from "@/lib/api/aliases";
 import { isApiError } from "@/lib/api/client";
+import { uploadMedia } from "@/lib/api/uploads";
 import { useAuth } from "@/lib/auth/session";
 
 export type VideoSubmissionStage =
@@ -30,7 +30,7 @@ export interface VideoSubmissionError {
   retryable?: boolean;
 }
 
-function toSubmissionError(error: unknown): VideoSubmissionError {
+export function toSubmissionError(error: unknown): VideoSubmissionError {
   if (isApiError(error)) {
     let message = error.message;
     if (Array.isArray(error.details) && error.details.length > 0) {
@@ -46,20 +46,6 @@ function toSubmissionError(error: unknown): VideoSubmissionError {
   return { code: "unknown_error", message: "提交失败，请稍后重试" };
 }
 
-function fileForm(file: File): FormData {
-  const formData = new FormData();
-  formData.append("file", file, file.name);
-  return formData;
-}
-
-async function uploadOne(
-  client: ReturnType<typeof useAuth>["client"],
-  file: File,
-): Promise<string> {
-  const meta = await client.upload<FileMeta>("/api/v1/files", fileForm(file));
-  return meta.id;
-}
-
 export function useVideoSubmission() {
   const { client } = useAuth();
   const queryClient = useQueryClient();
@@ -70,17 +56,12 @@ export function useVideoSubmission() {
     async (input: VideoSubmissionInput): Promise<VideoJobCreated | null> => {
       setError(null);
       try {
-        const imageMaterialIds: string[] = [];
-        setStage("uploading-images");
-        for (const image of input.images) {
-          imageMaterialIds.push(await uploadOne(client, image));
-        }
-
-        let audioMaterialId: string | undefined;
-        if (input.audio) {
-          setStage("uploading-audio");
-          audioMaterialId = await uploadOne(client, input.audio);
-        }
+        const { imageMaterialIds, audioMaterialId } = await uploadMedia(
+          client,
+          input.images,
+          input.audio,
+          (next) => setStage(next),
+        );
 
         setStage("creating");
         const created = await client.post<VideoJobCreated>(

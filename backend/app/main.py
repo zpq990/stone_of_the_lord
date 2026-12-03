@@ -25,6 +25,7 @@ from app.agents.tasks.routes import stream_router as task_stream_router
 from app.agents.video.renderer import build_video_renderer
 from app.agents.video.routes import router as video_router
 from app.agents.video.runner import VideoJobRunner
+from app.agents.video.service import VideoService
 from app.auth.routes import apikeys_router
 from app.auth.routes import internal_router as auth_internal_router
 from app.auth.routes import router as auth_router
@@ -37,6 +38,7 @@ from app.core.config import Settings, get_settings
 from app.core.keys import load_keys
 from app.core.logging import configure_logging
 from app.data_layer.files_routes import router as files_router
+from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
 from app.data_layer.routes import router as data_router
 from app.data_layer.service import DataLayerService
 from app.data_layer.storage import build_storage
@@ -54,6 +56,9 @@ from app.messaging.events import Event
 from app.messaging.inprocess import InProcessEventBus
 from app.orchestration.pipeline import GatewayPipeline
 from app.orchestration.routes import router as orchestration_router
+from app.orchestration.run_routes import router as orchestration_run_router
+from app.orchestration.run_runner import OrchestrationRunner
+from app.orchestration.run_service import OrchestrationService
 from app.retrieval.index import VectorIndexService
 from app.retrieval.routes import router as retrieval_router
 from app.retrieval.service import RetrievalService
@@ -186,6 +191,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if not video_renderer.available:
             logger.warning("video renderer is unavailable; video job creation will return 503")
+        video_service = VideoService(
+            settings=settings,
+            data_layer=data_layer,
+            runner=video_job_runner,
+        )
+        orchestration_runner = OrchestrationRunner(
+            settings=settings,
+            data_layer=data_layer,
+            video_service=video_service,
+        )
+        orchestration_service = OrchestrationService(
+            settings=settings,
+            data_layer=data_layer,
+            video_service=video_service,
+            runner=orchestration_runner,
+        )
         classifier = None
         if settings.gateway_llm_fallback_enabled and llm_client is not None:
             classifier = LLMGatewayClassifier(
@@ -231,6 +252,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.generation_runner = generation_runner
         app.state.video_renderer = video_renderer
         app.state.video_job_runner = video_job_runner
+        app.state.video_service = video_service
+        app.state.orchestration_runner = orchestration_runner
+        app.state.orchestration_service = orchestration_service
         app.state.embedding_provider = embedding_provider
         app.state.vector_index = vector_index
         app.state.retrieval = retrieval
@@ -247,6 +271,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await reconcile_stale_video_jobs(uow_factory)
             except Exception:
                 logger.warning("video job reconciliation failed", exc_info=True)
+        if settings.orchestration_reconcile_on_startup:
+            try:
+                await reconcile_stale_orchestration_runs(uow_factory)
+            except Exception:
+                logger.warning("orchestration reconciliation failed", exc_info=True)
 
         try:
             yield
@@ -258,6 +287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except asyncio.CancelledError:
                     pass
             await gateway_pipeline.shutdown()
+            await orchestration_runner.shutdown()
             await video_job_runner.shutdown()
             await generation_runner.wait_idle()
             await event_bus.close()
@@ -303,6 +333,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(research_router)
     app.include_router(copywriting_router)
     app.include_router(video_router)
+    app.include_router(orchestration_run_router)
     app.include_router(tasks_router)
     app.include_router(task_stream_router)
     app.include_router(retrieval_router)

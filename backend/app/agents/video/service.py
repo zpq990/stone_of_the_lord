@@ -43,6 +43,8 @@ class VideoService:
         principal: Principal,
         request: VideoJobCreate,
         trace_id: str | None,
+        *,
+        data_context: str | None = None,
     ) -> VideoJobCreated:
         if not self.settings.video_enabled:
             raise ServiceUnavailable("Video agent is disabled")
@@ -60,6 +62,7 @@ class VideoService:
             inputs=inputs,
             model=model,
             trace_id=trace_id,
+            data_context=data_context,
         )
         task_id = UUID(str(task["id"]))
         job_id = UUID(str(job["id"]))
@@ -71,6 +74,10 @@ class VideoService:
             stream_url=f"/api/v1/stream/{task_id}",
             job_url=f"/api/v1/agents/video/jobs/{job_id}",
         )
+
+    async def cancel(self, principal: Principal, job_id: UUID) -> bool:
+        await self.data_layer.get("video_task", job_id, principal.tenant_id, principal.user_id)
+        return await self.runner.cancel(principal, job_id)
 
     async def resolve_inputs(self, principal: Principal, request: VideoJobCreate) -> ResolvedInputs:
         image_ids = list(request.image_material_ids)

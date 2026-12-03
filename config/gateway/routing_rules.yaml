@@ -1,6 +1,9 @@
 # 网关规则路由表（M0 仅规则层，LLM 兜底在 M1 接入）
 # 匹配规则：大小写不敏感子串；最长匹配优先；同长度取 priority 小者。
 rules:
+  - intent: orchestration
+    priority: 0
+    patterns: ["客户数据", "拜访记录", "根据客户", "用客户"]
   - intent: sales
     priority: 1
     patterns: ["拜访", "名片", "行程", "客户", "跟进", "拜访计划", "开拓"]

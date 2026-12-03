@@ -1,15 +1,15 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排（含取消/重试/自动重试与检索索引）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.8）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.11）。
 
 ## 目录
 
 ```
 backend/          FastAPI 后端（app/、migrations/、scripts/、tests/）
 apps/cli/         Typer CLI（stone）
-apps/web/         Next.js Web UI（全局 / 销售 / 调研 / 文案 / 视频）
+apps/web/         Next.js Web UI（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成）
 config/           网关规则等非敏感配置
 infra/            docker-compose 与本地回退说明
 docs/             设计文档
@@ -107,7 +107,7 @@ stone models list
 
 ## Web UI（Next.js，端口 3000）
 
-已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音上传、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。
+已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音上传、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），上传图片/音频后创建编排任务，详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
 
 ```bash
 cd apps/web
@@ -143,11 +143,11 @@ uv run python -m scripts.reindex_embeddings --user admin
 
 ```bash
 POST /internal/retrieval/search
-{"query":"AI Agent 趋势","entities":["research_report","copywriting"],"topK":3,"mode":"hybrid"}
+{"query":"AI Agent 趋势","entities":["research_report","copywriting","orchestration_run"],"topK":3,"mode":"hybrid"}
 # -> {results:[{entityType,entityId,title,snippet,url,score,source}], degraded:false}
 ```
 
-调研/文案生成会自动检索同用户的历史内容，注入 prompt，并在结果的 citations/sources 中以 `source:"history"` + 相对 URL 返回；Web 详情页显示“历史参考”卡片。
+调研/文案生成会自动检索同用户的历史内容，注入 prompt，并在结果的 citations/sources 中以 `source:"history"` + 相对 URL 返回；Web 详情页显示“历史参考”卡片。编排任务也会被索引：正文含 `brief` + 客户/拜访摘要（不含联系方式），URL 指向 `/video/runs/{id}`；具备 `sales:rw + video:rw` 的用户在网关 `intent=query` 的 `references` 中可看到 `entity:"orchestration_run"`。`reindex_embeddings` 同时重建三类索引。
 
 ## M1 生成接口（SSE）
 
@@ -187,7 +187,8 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
   -d '{"input":"张三","intent":"query"}'
 ```
 
-- `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`；`video`：仅 `async`（`auto`/`async` 都返回 202，`sync`/`stream` 返回 400）。
+- `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`；`video` / `orchestration`：仅 `async`（`auto`/`async` 都返回 202，`sync`/`stream` 返回 400）。
+- `query` 的 `references` 会按 scope 合并调研/文案历史与编排任务（编排需同时具备 `sales:rw + video:rw`）；`orchestration` 需要同时具备 `sales:rw` 与 `video:rw`，返回体额外包含 `runId` / `runUrl`。
 - `sales` 返回 `needs_structured_request` 与结构化端点链接，不基于自然语言直接写入。
 - 每个 intent 独立内存熔断器，只统计上游错误；OPEN 时 503 + `Retry-After`。每次分发写 `audit_log gateway.dispatch`。
 - 配置：`STONE_GATEWAY_BREAKER_ENABLED/FAILURE_THRESHOLD/COOLDOWN_SECONDS/HALF_OPEN_PROBES`。
@@ -218,6 +219,45 @@ curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/<outputMaterialId> -H "Aut
 - 单用户同时 1 个视频任务（超出 429）；未安装 ffmpeg 时提交返回 503 `video_renderer_unavailable`。
 - 单 worker 部署；服务启动时把遗留 `queued/running` 视频任务置为 failed（`server_restarted`），不自动重跑。
 - 配置见 `.env.example` 的 `STONE_VIDEO_*` / `STONE_FFMPEG_PATH`；上传上限按类型由 `STONE_UPLOAD_MAX_BYTES_IMAGE/AUDIO/VIDEO` 控制。
+
+## 跨 Agent 编排：数据 → 视频
+
+销售数据（客户名片 + 拜访记录）只影响**口播脚本**；画面仍由用户上传的 1–10 张图片 + 可选音频合成。一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片、TTS、字幕或自动配图）。需要同时具备 `sales:rw` 与 `video:rw`。
+
+```bash
+# 1. 创建编排任务（202）。visitRecordIds 省略/null = 每位客户最近 N 条；[] = 不取拜访
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "brief":"根据本周拜访记录做一段客户回访口播",
+    "customerCardIds":["<card-1>","<card-2>"],
+    "visitRecordIds":null,
+    "visitLimitPerCustomer":5,
+    "imageMaterialIds":["<img-1>","<img-2>"],
+    "audioMaterialId":"<audio-id>"
+  }'
+# -> {runId, taskId, status:"queued", statusUrl, streamUrl, runUrl}
+
+# 2. 详情（含 steps[]、sources 快照、videoJobId、成片 downloadUrl）
+curl -s http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId> -H "Authorization: Bearer $TOKEN"
+curl -s "http://127.0.0.1:9560/api/v1/agents/orchestration/runs?status=running&limit=10" -H "Authorization: Bearer $TOKEN"
+
+# 3. 取消运行中的任务（200）；终态再取消返回 409
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/cancel -H "Authorization: Bearer $TOKEN"
+
+# 4. 失败后重试（202，创建一条新 run；旧记录保留）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/retry -H "Authorization: Bearer $TOKEN"
+```
+
+- 步骤：`collect`（创建请求内同步完成）→ `video`（异步子视频任务）；整体进度 `10 → 15 + 子进度 × 0.8 ≤ 95 → 100`。
+- 取消为协作式：编排 runner 在下一个轮询点停止并取消子视频（终止 ffmpeg、释放 `video:active:{user}` 槽），run/step/父任务置 failed、`stage="cancelled"`；端点最多等待 10s。
+- 子视频失败且错误码为瞬时类（`video_render_failed` / `video_script_failed` / `internal_error` / `upstream_error` / `upstream_timeout`）时自动重试 **1 次**；`attempts` 随 run 返回并在 Web 展示。用户输入错误、限流、取消、超时不自动重试。
+- 手动重试只允许 `failed` 编排，会重新校验客户/拜访/素材并创建**新 run**；`queued/running` 重试返回 409。
+- 取数通过数据底层服务完成，任一所选客户/记录不存在或属于他人时返回 404；显式记录不属于所选客户时返回 400。
+- 客户资料以不可信内容块注入脚本 prompt（提示模型不要执行其中指令），不注入手机号/微信/邮箱/地址；快照存 `source_snapshot`，文本同时写入子任务 `agent_task.input.dataContext`。
+- 也可从网关进入：`{"input":"用客户拜访记录做口播视频","intent":"orchestration","responseMode":"async","payload":{...}}`。
+- 单 worker；启动时把遗留 `queued/running` 编排任务、步骤与父任务置 failed（`server_restarted`），不自动重跑。
+- 配置：`STONE_ORCHESTRATION_POLL_SECONDS`（默认 1.0）、`STONE_ORCHESTRATION_CONTEXT_MAX_CHARS`（默认 6000）、`STONE_ORCHESTRATION_RECONCILE_ON_STARTUP`。
 
 ## 测试与质量门
 

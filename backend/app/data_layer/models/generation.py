@@ -69,7 +69,7 @@ class AgentTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
     __tablename__ = "agent_task"
     __table_args__ = (
         CheckConstraint(
-            "type IN ('sales', 'research', 'copywriting', 'video', 'general')",
+            "type IN ('sales', 'research', 'copywriting', 'video', 'orchestration', 'general')",
             name="type",
         ),
         CheckConstraint("status IN ('queued', 'running', 'completed', 'failed')", name="status"),

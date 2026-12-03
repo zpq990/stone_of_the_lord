@@ -5,6 +5,7 @@ from app.data_layer.models.embedding import EmbeddingDoc
 from app.data_layer.models.generation import AgentTask, Copywriting, ResearchReport
 from app.data_layer.models.material import Material
 from app.data_layer.models.ops import EventLog
+from app.data_layer.models.orchestration import OrchestrationRun, OrchestrationStep
 from app.data_layer.models.sales import CustomerCard, VisitPlan, VisitRecord
 from app.data_layer.models.video import VideoTask
 
@@ -17,6 +18,8 @@ __all__ = [
     "EmbeddingDoc",
     "EventLog",
     "Material",
+    "OrchestrationRun",
+    "OrchestrationStep",
     "ResearchReport",
     "User",
     "VideoTask",

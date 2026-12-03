@@ -60,6 +60,8 @@ export function pageTitle(pathname: string): string {
   if (pathname === "/research") return "调研 Agent";
   if (pathname.startsWith("/copywriting/")) return "文案详情";
   if (pathname === "/copywriting") return "文案 Agent";
+  if (pathname.startsWith("/video/runs/")) return "编排任务详情";
+  if (pathname === "/video/orchestrate") return "客户数据生成";
   if (pathname.startsWith("/video/")) return "视频任务详情";
   if (pathname === "/video") return "视频 Agent";
   if (pathname.startsWith("/sales/cards/")) return "名片详情";

@@ -3,6 +3,7 @@
 import {
   useInfiniteQuery,
   useMutation,
+  useQueries,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -18,6 +19,7 @@ import type {
   CustomerCardPage,
   CustomerCardUpdate,
   ModelOut,
+  OrchestrationRunPage,
   ResearchReport,
   ResearchReportPage,
   RouteRequest,
@@ -498,6 +500,58 @@ export function useRecentVideoJobs() {
         query: { limit: 5 },
         signal,
       }),
+  });
+}
+
+export interface OrchestrationRunFilters {
+  status?: string;
+  q?: string;
+  limit?: number;
+}
+
+export function useOrchestrationRunsInfinite(filters: OrchestrationRunFilters = {}) {
+  const { client } = useAuth();
+  return useInfiniteQuery({
+    queryKey: ["orchestration", "infinite", filters],
+    queryFn: ({ pageParam, signal }) =>
+      client.get<OrchestrationRunPage>("/api/v1/agents/orchestration/runs", {
+        query: {
+          status: filters.status,
+          q: filters.q,
+          limit: filters.limit ?? 10,
+          cursor: pageParam ?? undefined,
+        },
+        signal,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
+}
+
+export function useCardsByIds(ids: string[]) {
+  const { client } = useAuth();
+  return useQueries({
+    queries: ids.map((id) => ({
+      queryKey: ["cards", "detail", id],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        client.get<CustomerCard>(`${SALES}/cards/${id}`, { signal }),
+      enabled: Boolean(id),
+    })),
+  });
+}
+
+export function useRecordsForCustomers(customerIds: string[], limit = 20) {
+  const { client } = useAuth();
+  return useQueries({
+    queries: customerIds.map((customerId) => ({
+      queryKey: ["records", "picker", customerId],
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        client.get<VisitRecordPage>(`${SALES}/records`, {
+          query: { customerId, limit },
+          signal,
+        }),
+      enabled: Boolean(customerId),
+    })),
   });
 }
 

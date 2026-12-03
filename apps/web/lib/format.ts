@@ -53,6 +53,7 @@ export const INTENT_LABELS: Record<Intent, string> = {
   research: "调研 Agent",
   copywriting: "文案 Agent",
   video: "视频 Agent",
+  orchestration: "编排引擎",
   query: "数据查询",
   general: "通用",
 };
@@ -62,6 +63,7 @@ export const INTENT_DESCRIPTIONS: Record<Intent, string> = {
   research: "行业调研报告生成",
   copywriting: "营销文案生成",
   video: "图片 + 配音合成口播视频",
+  orchestration: "客户数据 + 图片合成口播视频",
   query: "查询销售数据",
   general: "未命中明确意图",
 };
@@ -114,6 +116,15 @@ export const VIDEO_STATUS_LABELS: Record<string, string> = {
 
 export function videoStatusLabel(status: string): string {
   return VIDEO_STATUS_LABELS[status] ?? status;
+}
+
+export const ORCHESTRATION_STEP_LABELS: Record<string, string> = {
+  collect: "读取客户资料",
+  video: "生成口播视频",
+};
+
+export function orchestrationStepLabel(name: string): string {
+  return ORCHESTRATION_STEP_LABELS[name] ?? name;
 }
 
 export function formatBytes(value?: number | null): string {

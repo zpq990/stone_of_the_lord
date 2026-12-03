@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent 已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.8）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline（`/api/v1/gateway/dispatch`，三响应模式/按 intent 熔断/审计）**、**视频子 Agent（图片 + 可选配音 → 脚本 → 真实 ffmpeg 异步合成，`/agents/video/jobs` 与 dispatch async 双入口）**。
-- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕/数据底层素材编排、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.11）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**。
+- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕/自动配图、编排熔断/数据素材、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -344,6 +344,14 @@ curl -s -X POST http://127.0.0.1:9560/internal/retrieval/search \
 # 另一用户上下文查不到；provider=none 时 degraded=true 且走 keyword
 ```
 
+- 编排检索（v1.11）：
+  1. 创建一条编排任务（可等 completed），等待事件索引或执行 `reindex_embeddings --user <user>`。
+  2. 用 service token + 该用户上下文检索客户名/拜访关键词：
+     `{"query":"<客户名>","entities":["orchestration_run"],"mode":"keyword"}`
+     预期命中，`url=/video/runs/<runId>`、摘要“N 位客户 · M 条拜访记录”。
+  3. 另一用户上下文检索为空。
+  4. 网关 `intent=query`（同用户）：具备 `sales:rw + video:rw` 时 `references` 含 `entity:"orchestration_run"`；仅 `sales:rw` 的 Key 不返回。
+
 - RAG 人工链路：
   1. 生成报告 A（如“AI Agent 行业趋势”），等待索引（几秒或 `reindex`）。
   2. 生成相关报告 C（如“AI Agent 趋势”）。
@@ -442,6 +450,90 @@ curl -s -X POST ... -d '{"brief":"静音","imageMaterialIds":["'$IMG1'"]}'
 - 服务重启后遗留 `queued/running` 任务应变为 `failed`，`error` 含 `server_restarted`（`STONE_VIDEO_RECONCILE_ON_STARTUP=true`）。
 - 自动化：`uv run pytest tests/unit/test_video_renderer.py tests/integration/test_video_jobs.py -q`。
 
+### 2.13 跨 Agent 编排（数据 → 视频）
+
+> 前置：具备 `sales:rw + video:rw` 的 Key；本机 ffmpeg/ffprobe 可用；复用 2.12 的图片/音频素材与上传步骤。
+
+```bash
+# 1. 建客户 + 2 条拜访记录（经销售端点，返回 id）
+CARD_ID=$(curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/cards \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"编排客户","company":"某公司"}' | python -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/records \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"customerId":"'$CARD_ID'","content":"确认下周续约","result":"有意向"}'
+curl -s -X POST ... -d '{"customerId":"'$CARD_ID'","content":"介绍新品","result":"待跟进"}'
+
+# 2. 创建编排（202）；visitRecordIds=null 表示自动取最近 N 条
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"根据拜访记录做客户回访口播","customerCardIds":["'$CARD_ID'"],"visitRecordIds":null,"visitLimitPerCustomer":5,"imageMaterialIds":["'$IMG1'","'$IMG2'"],"audioMaterialId":"'$AUDIO'"}'
+# 预期：202 {runId,taskId,status:"queued",statusUrl,streamUrl,runUrl}
+
+# 3. 轮询详情
+curl -s http://127.0.0.1:9560/api/v1/agents/orchestration/runs/$RUN_ID -H "Authorization: Bearer $TOKEN"
+# 预期：steps=[collect completed 100, video running→completed]；sources.customers 含客户名、visits 含 2 条摘要；
+#       videoJobId 非空；completed 时 progress=100、outputMaterialId/downloadUrl 非空
+curl -s http://127.0.0.1:9560/api/v1/tasks/$TASK_ID -H "Authorization: Bearer $TOKEN"
+# 预期：result.stage 从 script/rendering/uploading 到 completed；result.videoTaskId 存在
+
+# 4. 验证资料确实注入脚本（子任务 input）
+#    detail.videoJobId 对应 /api/v1/agents/video/jobs/{videoJobId}，脚本应提及客户/拜访内容；
+#    数据库核对：agent_task(type=video).input.dataContext 含 "<sales_context>" 与客户名。
+
+# 5. 成片 ffprobe（与 2.12 相同）
+curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/$OUTPUT_MATERIAL_ID -H "Authorization: Bearer $TOKEN"
+ffprobe -v error -show_entries stream=codec_name,codec_type,width,height:format=duration -of json out.mp4
+# 预期：h264 + aac + duration≈10s + 无字幕流
+
+# 6. 网关入口（仅 async）
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"用客户拜访记录做口播视频","intent":"orchestration","responseMode":"async","payload":{"customerCardIds":["'$CARD_ID'"],"imageMaterialIds":["'$IMG1'"]}}'
+# 预期：202 {taskId,runId,statusUrl,streamUrl,runUrl,intent:"orchestration",mode:"async"}
+# responseMode=sync/stream -> 400；缺 sales:rw 或 video:rw -> 403；无凭证 -> 401
+
+# 7. 错误路径
+# 他人客户/记录/素材 -> 404；记录不属于所选客户 -> 400；重复 customerCardIds -> 400
+# visitRecordIds 51 条 -> 400/422；图片 0 张 -> 400；同用户并发子视频超限 -> run failed(rate_limited)
+# 服务重启后遗留 queued/running run/step/父任务 -> failed，error 含 server_restarted
+```
+
+- 自动化：`uv run pytest tests/unit/test_orchestration_context.py tests/integration/test_orchestration_runs.py -q`。
+- SSE：`GET /api/v1/stream/{parentTaskId}` 的 `progress` 帧应带 `job_id` 与 `run_id`。
+
+### 2.14 编排取消 / 重试 / 自动重试
+
+> 前置：同 2.13；真实 ffmpeg + Redis，便于观察子进程与并发槽。
+
+```bash
+# 1. 创建 10s 音频编排，等到 running 且子视频 progress>=20
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs ... # 同 2.13
+# 轮询详情：status=running、videoJobId 非空；再查 /agents/video/jobs/<videoJobId> 到 progress>=20
+
+# 2. 取消（预期 200，通常 <1s；stage=cancelled）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/$RUN_ID/cancel \
+  -H "Authorization: Bearer $TOKEN"
+# 预期：{"status":"failed","stage":"cancelled","error":"Orchestration cancelled by user",...}
+# 子视频 /agents/video/jobs/<videoJobId> -> failed；tasklist 中该 ffmpeg 进程消失
+# Redis：video:active:<user_id> 不存在（槽已释放）
+
+# 3. 重复取消 -> 409；他人 run 取消/重试 -> 404；无 sales:rw 或 video:rw -> 403
+
+# 4. 重试 failed run（预期 202 新 runId；旧 run 仍 failed）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/$RUN_ID/retry \
+  -H "Authorization: Bearer $TOKEN"
+# 轮询新 run -> completed；下载 ffprobe 同 2.13（h264+aac+10s+无字幕）
+# 对 running run 重试 -> 409
+
+# 5. 自动重试（集成测试覆盖，真实故障不易复现）
+# test_orchestration_auto_retry_recovers：首次子任务 failed(video_render_failed)、第二次 completed
+# -> run completed、attempts=1、create_job 调用 2 次；持续失败 -> run failed、attempts=1
+```
+
+- 自动化：`uv run pytest tests/integration/test_orchestration_runs.py -q`（13 个用例）。
+- 限制：取消依赖本进程内 runner/子任务映射；重启后无任务可取消，由 reconciliation 置 failed。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -499,8 +591,21 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 22 | 检查成片与脚本 | 成片分辨率/方向跟随首图；脚本完整展示且可复制；无字幕 |
 | 23 | 返回 `/video` 历史 | 新任务出现在历史列表；状态/时间/缩略图正确；点击回到详情 |
 | 24 | 上传非法类型/超大文件 | 前端即时提示；不会发起创建请求 |
+| 25 | 视频页点“客户数据生成” | 进入 `/video/orchestrate`；页头/导航标题正确 |
+| 26 | 搜索并勾选 1–10 位客户；切自动/手动拜访记录 | 客户 chips 可移除；超过 10 位禁用；手动模式分组展示最近 20 条，超过 50 条禁用 |
+| 27 | 不选客户 / 不传图片直接提交 | 前端提示“请至少选择 1 位客户”/“请至少选择 1 张图片”，不发请求 |
+| 28 | 正常提交（图 + 可选音频） | 显示上传/创建阶段；成功后跳 `/video/runs/{id}` |
+| 29 | 编排详情轮询 | 整体进度递增；步骤 collect=100、video 进行中；完成后可播放/下载，出现“查看子视频任务与脚本” |
+| 30 | 查看“数据来源”卡片 | 客户 chips 与拜访摘要来自所选资料；截断时有提示 |
+| 31 | 客户名片详情点“生成客户视频” | 跳 `/video/orchestrate?customerCardIds=<id>`，该客户已预选 |
+| 32 | 返回 `/video` | 页面下方“编排历史”出现新任务，可点击回到详情 |
+| 33 | 在全局 Agent 输入“用客户拜访记录做口播视频” | 识别为“编排引擎”，显示“客户数据生成”入口 |
+| 34 | 编排 running 时点“取消任务”并确认 | 确认框；成功后 toast“编排任务已取消”，状态变“已取消”，进度停止；子视频失败 |
+| 35 | 取消后再次点击取消 | 不显示取消按钮（已终态）；API 直接调用返回 409 |
+| 36 | 编排 failed 时点“重试任务” | toast“已创建重试任务”，跳转新 `/video/runs/{newId}`；旧历史仍为失败 |
+| 37 | 自动重试后查看详情 | 状态卡显示“已自动重试 1 次”；完成后可播放 |
 
-> 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。
+> 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
 ---
 
@@ -513,9 +618,11 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
 - [ ] 调研/文案 Web：流式、模型选择、停止接收/后台完成、历史/详情
 - [ ] 网关 LLM/内部检索/任务状态流/Origin/日志脱敏（第 2.9 部分）通过
-- [ ] pgvector 扩展/索引、统一检索、历史 RAG 引用（第 2.10 部分）通过
+- [ ] pgvector 扩展/索引、统一检索、历史 RAG 引用与编排检索（第 2.10 部分）通过
 - [ ] 网关 Pipeline：stream/async/query/sales/general、video async、scope、熔断（第 2.11 部分）通过
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
+- [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
+- [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

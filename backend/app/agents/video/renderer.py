@@ -324,6 +324,10 @@ class FfmpegVideoRenderer:
                     "video_render_timeout",
                     f"Video rendering exceeded {self.settings.video_render_timeout_seconds:.0f}s",
                 ) from exc
+            except asyncio.CancelledError:
+                process.kill()
+                await process.wait()
+                raise
         finally:
             await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
 

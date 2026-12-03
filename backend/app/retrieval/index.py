@@ -1,4 +1,4 @@
-"""Embedding document indexing for research reports and copywriting."""
+"""Embedding document indexing for generated content and orchestration runs."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 SessionFactory = async_sessionmaker[AsyncSession]
 
-INDEXED_ENTITIES = {"research_report", "copywriting"}
+INDEXED_ENTITIES = {"research_report", "copywriting", "orchestration_run"}
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ def build_document(
     if resolved_id is None:
         return None
 
+    parts: tuple[Any, ...]
     if entity_type == "research_report":
         title = str(record.get("title") or record.get("topic") or "").strip()
         parts = (
@@ -80,6 +81,33 @@ def build_document(
         summary = " · ".join(
             str(value) for value in (record.get("style"), record.get("audience")) if value
         )
+        metadata = {
+            "title": title,
+            "url": url,
+            "summary": summary,
+            "createdAt": record.get("created_at"),
+        }
+    elif entity_type == "orchestration_run":
+        title = str(record.get("brief") or "").strip() or "客户数据编排"
+        raw_snapshot = record.get("source_snapshot")
+        snapshot: dict[str, Any] = raw_snapshot if isinstance(raw_snapshot, dict) else {}
+        customers = [item for item in snapshot.get("customers") or [] if isinstance(item, dict)]
+        visits = [item for item in snapshot.get("visits") or [] if isinstance(item, dict)]
+        customer_parts = [
+            " ".join(
+                str(item.get(key) or "").strip() for key in ("name", "company", "title")
+            ).strip()
+            for item in customers
+        ]
+        visit_parts = [
+            " ".join(
+                str(item.get(key) or "").strip() for key in ("visitedAt", "result", "excerpt")
+            ).strip()
+            for item in visits
+        ]
+        parts = (record.get("brief"), *customer_parts, *visit_parts)
+        url = f"/video/runs/{resolved_id}"
+        summary = f"{len(customers)} 位客户 · {len(visits)} 条拜访记录"
         metadata = {
             "title": title,
             "url": url,

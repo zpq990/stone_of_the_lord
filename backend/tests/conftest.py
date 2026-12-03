@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.generation import GenerationRunner
 from app.agents.video.runner import VideoJobRunner
+from app.agents.video.service import VideoService
 from app.auth.crypto import hash_password
 from app.auth.models import User
 from app.auth.service import AuthService
@@ -22,6 +23,8 @@ from app.db.uow import uow_factory_from_session_factory
 from app.embeddings.hash import HashEmbeddingProvider
 from app.llm.mock import MockLLMClient
 from app.main import create_app
+from app.orchestration.run_runner import OrchestrationRunner
+from app.orchestration.run_service import OrchestrationService
 from app.retrieval.service import RetrievalService
 from app.tools.search.mock import MockSearchProvider
 from tests.fakes.video import FakeVideoRenderer
@@ -46,6 +49,8 @@ def settings(tmp_path) -> Settings:
             "video_reconcile_on_startup": False,
             "video_renderer": "mock",
             "video_temp_dir": tmp_path / "video",
+            "orchestration_reconcile_on_startup": False,
+            "orchestration_poll_seconds": 0.05,
         }
     )
 
@@ -108,6 +113,23 @@ async def env(app) -> AsyncIterator[TestEnv]:
             clock=app.state.clock,
             renderer=fake_renderer,
         )
+        video_service = VideoService(
+            settings=settings,
+            data_layer=app.state.data_layer,
+            runner=app.state.video_job_runner,
+        )
+        app.state.video_service = video_service
+        app.state.orchestration_runner = OrchestrationRunner(
+            settings=settings,
+            data_layer=app.state.data_layer,
+            video_service=video_service,
+        )
+        app.state.orchestration_service = OrchestrationService(
+            settings=settings,
+            data_layer=app.state.data_layer,
+            video_service=video_service,
+            runner=app.state.orchestration_runner,
+        )
         provider = HashEmbeddingProvider(settings.embedding_dimension)
         # Background indexing on the shared test connection conflicts with the
         # outer transaction; tests index explicitly when needed.
@@ -124,6 +146,10 @@ async def env(app) -> AsyncIterator[TestEnv]:
                     redis=fake_redis,
                 )
             finally:
+                try:
+                    await asyncio.wait_for(app.state.orchestration_runner.wait_idle(), timeout=10)
+                except TimeoutError:
+                    await app.state.orchestration_runner.shutdown()
                 try:
                     await asyncio.wait_for(app.state.video_job_runner.wait_idle(), timeout=10)
                 except TimeoutError:

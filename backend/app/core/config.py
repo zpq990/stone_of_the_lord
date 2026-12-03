@@ -128,6 +128,11 @@ class Settings(BaseSettings):
     video_script_max_tokens: int = 1200
     video_temp_dir: Path = ROOT_DIR / "backend" / ".data" / "video"
 
+    # Orchestration (sales data -> video, single worker)
+    orchestration_reconcile_on_startup: bool = True
+    orchestration_poll_seconds: float = Field(default=1.0, gt=0)
+    orchestration_context_max_chars: int = Field(default=6000, ge=500)
+
     # Embeddings / retrieval
     embedding_provider: Literal["fastembed", "hash", "none"] = "fastembed"
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
