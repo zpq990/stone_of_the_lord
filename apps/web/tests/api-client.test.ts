@@ -58,6 +58,46 @@ describe("createApiClient", () => {
     expect(params.has("missing")).toBe(false);
   });
 
+  it("uploads multipart files with auth and parses JSON", async () => {
+    let auth: string | null = null;
+    let contentType: string | null = null;
+    server.use(
+      http.post(`${BASE}/files`, ({ request }) => {
+        auth = request.headers.get("authorization");
+        contentType = request.headers.get("content-type");
+        return HttpResponse.json({ id: "material-1" });
+      }),
+    );
+
+    const formData = new FormData();
+    formData.append("file", new Blob(["hello"], { type: "image/png" }), "a.png");
+    const client = makeClient();
+
+    await expect(
+      client.upload<{ id: string }>("/files", formData),
+    ).resolves.toEqual({ id: "material-1" });
+    expect(auth).toBe("Bearer token-1");
+    expect(contentType).toContain("multipart/form-data");
+  });
+
+  it("downloads authenticated blobs", async () => {
+    let auth: string | null = null;
+    server.use(
+      http.get(`${BASE}/files/m1`, ({ request }) => {
+        auth = request.headers.get("authorization");
+        return new HttpResponse(new Uint8Array([1, 2, 3]), {
+          headers: { "Content-Type": "video/mp4" },
+        });
+      }),
+    );
+
+    const client = makeClient();
+    const blob = await client.blob("/files/m1");
+    expect(auth).toBe("Bearer token-1");
+    expect(blob.size).toBe(3);
+    expect(blob.type).toBe("video/mp4");
+  });
+
   it("refreshes once on invalid_token and retries with the new token", async () => {
     let calls = 0;
     const seen: Array<string | null> = [];

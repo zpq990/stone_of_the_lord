@@ -1,6 +1,5 @@
 import {
   Bot,
-  CalendarClock,
   Clapperboard,
   FilePenLine,
   Search,
@@ -51,8 +50,8 @@ const AGENTS: AgentStatus[] = [
   },
   {
     name: "视频 Agent",
-    description: "口播视频剪辑",
-    status: "planned",
+    description: "图片 + 配音合成口播视频",
+    status: "active",
     icon: Clapperboard,
   },
 ];
@@ -94,10 +93,6 @@ export function AgentStatusGrid() {
             </div>
           );
         })}
-        <p className="flex items-center gap-1.5 pt-1 text-[11px] text-muted-foreground">
-          <CalendarClock className="size-3" />
-          视频页面将在后续版本接入
-        </p>
       </CardContent>
     </Card>
   );

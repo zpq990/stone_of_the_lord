@@ -6,7 +6,7 @@ llm_providers:
     models:
       - alias: llm/deepseek-v4-pro
         model: deepseek-v4-pro
-        default_for: [research, copywriting]
+        default_for: [research, copywriting, video]
       - alias: llm/gpt-6-luna
         model: gpt-6-luna
       - alias: llm/kimi-k3

@@ -103,6 +103,63 @@ export const copywritingFormSchema = z.object({
   useSearch: z.boolean(),
 });
 
+export const videoFormSchema = z.object({
+  brief: z
+    .string()
+    .trim()
+    .min(1, "请输入视频主题")
+    .max(2000, "主题不能超过 2000 个字符"),
+  model: z.string().trim().optional(),
+});
+
+export const VIDEO_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
+export const VIDEO_AUDIO_MIMES = [
+  "audio/mpeg",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/mp4",
+  "audio/x-m4a",
+  "audio/ogg",
+  "audio/flac",
+  "audio/aac",
+];
+
+export interface VideoFileLimits {
+  maxImages?: number;
+  maxImageBytes?: number;
+  maxAudioBytes?: number;
+}
+
+export function validateVideoFiles(
+  images: File[],
+  audio: File | null,
+  limits: VideoFileLimits = {},
+): string | null {
+  const maxImages = limits.maxImages ?? 10;
+  const maxImageBytes = limits.maxImageBytes ?? 20 * 1024 * 1024;
+  const maxAudioBytes = limits.maxAudioBytes ?? 100 * 1024 * 1024;
+  if (images.length < 1) return "请至少选择 1 张图片";
+  if (images.length > maxImages) return `最多选择 ${maxImages} 张图片`;
+  for (const image of images) {
+    if (!VIDEO_IMAGE_MIMES.includes(image.type)) {
+      return "图片仅支持 PNG / JPEG / WebP";
+    }
+    if (image.size > maxImageBytes) {
+      return `单张图片不能超过 ${Math.round(maxImageBytes / 1024 / 1024)}MB`;
+    }
+  }
+  if (audio) {
+    if (!VIDEO_AUDIO_MIMES.includes(audio.type)) {
+      return "音频仅支持 MP3 / WAV / M4A / OGG / FLAC / AAC";
+    }
+    if (audio.size > maxAudioBytes) {
+      return `音频不能超过 ${Math.round(maxAudioBytes / 1024 / 1024)}MB`;
+    }
+  }
+  return null;
+}
+
 export type LoginValues = z.infer<typeof loginSchema>;
 export type RouteInputValues = z.infer<typeof routeInputSchema>;
 export type CardFormValues = z.infer<typeof cardFormSchema>;
@@ -112,3 +169,4 @@ export type ChangePasswordValues = z.infer<typeof changePasswordSchema>;
 export type ApiKeyFormValues = z.infer<typeof apiKeyFormSchema>;
 export type ResearchFormValues = z.infer<typeof researchFormSchema>;
 export type CopywritingFormValues = z.infer<typeof copywritingFormSchema>;
+export type VideoFormValues = z.infer<typeof videoFormSchema>;

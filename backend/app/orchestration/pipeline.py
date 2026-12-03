@@ -17,6 +17,9 @@ from app.agents.copywriting.service import CopywritingService
 from app.agents.generation import GenerationRunner, close_stream, prime_stream
 from app.agents.research.schemas import ResearchRequest
 from app.agents.research.service import ResearchService
+from app.agents.video.runner import VideoJobRunner
+from app.agents.video.schemas import VideoJobCreate
+from app.agents.video.service import VideoService
 from app.common.casing import camelize
 from app.common.errors import (
     AppError,
@@ -42,10 +45,12 @@ logger = logging.getLogger(__name__)
 RESEARCH_SCOPE = "research:rw"
 COPYWRITING_SCOPE = "copywriting:rw"
 SALES_SCOPE = "sales:rw"
+VIDEO_SCOPE = "video:rw"
 QUERY_SCOPES = (RESEARCH_SCOPE, COPYWRITING_SCOPE, SALES_SCOPE)
 
 _STREAMABLE = frozenset({"research", "copywriting"})
 _SYNC_ONLY = frozenset({"query", "sales", "general"})
+_ASYNC_ONLY = frozenset({"video"})
 _EXECUTABLE = frozenset({"research", "copywriting", "query"})
 _UPSTREAM_FAILURE_CODES = frozenset({"upstream_error", "upstream_timeout"})
 
@@ -127,6 +132,7 @@ class GatewayPipeline:
         runner: GenerationRunner,
         search: SearchProvider,
         retrieval: RetrievalService | None,
+        video_runner: VideoJobRunner | None = None,
         on_complete: CompleteCallback | None = None,
     ) -> DispatchOutcome:
         if principal.is_service:
@@ -158,6 +164,7 @@ class GatewayPipeline:
                 runner=runner,
                 search=search,
                 retrieval=retrieval,
+                video_runner=video_runner,
                 breaker=breaker,
                 on_complete=on_complete,
             )
@@ -196,6 +203,17 @@ class GatewayPipeline:
 
     @staticmethod
     def _resolve_mode(intent: str, requested: str) -> str:
+        if intent in _ASYNC_ONLY:
+            if requested in {"auto", "async"}:
+                return "async"
+            raise ValidationError(
+                "This intent supports async only",
+                details={
+                    "intent": intent,
+                    "responseMode": requested,
+                    "allowed": ["async"],
+                },
+            )
         if intent in _STREAMABLE:
             if requested in {"auto", "stream"}:
                 return "stream"
@@ -234,6 +252,7 @@ class GatewayPipeline:
         runner: GenerationRunner,
         search: SearchProvider,
         retrieval: RetrievalService | None,
+        video_runner: VideoJobRunner | None,
         breaker: CircuitBreaker,
         on_complete: CompleteCallback | None,
     ) -> DispatchOutcome:
@@ -271,7 +290,15 @@ class GatewayPipeline:
         if intent == "sales":
             return self._dispatch_sales(decision, principal)
         if intent == "video":
-            return self._dispatch_video(decision, trace_id)
+            return await self._dispatch_video(
+                decision,
+                request,
+                principal,
+                trace_id,
+                data_layer,
+                video_runner,
+                on_complete,
+            )
         return self._dispatch_general(decision)
 
     async def _dispatch_research(
@@ -491,25 +518,52 @@ class GatewayPipeline:
             },
         )
 
-    def _dispatch_video(
+    async def _dispatch_video(
         self,
         decision: RouteDecision,
+        request: DispatchRequest,
+        principal: Principal,
         trace_id: str | None,
+        data_layer: DataLayerService,
+        video_runner: VideoJobRunner | None,
+        on_complete: CompleteCallback | None,
     ) -> DispatchOutcome:
-        return DispatchOutcome(
+        self._require_scope(principal, VIDEO_SCOPE)
+        if video_runner is None:
+            raise ServiceUnavailable(
+                "Video agent is not configured",
+                details={"intent": "video"},
+            )
+        service = VideoService(
+            settings=self.settings,
+            data_layer=data_layer,
+            runner=video_runner,
+        )
+        agent_request = self._video_request(request)
+        created = await service.create_job(principal, agent_request, trace_id)
+        outcome = DispatchOutcome(
             intent=decision.intent,
             layer=decision.layer,
-            mode="sync",
+            mode="async",
             agent="video",
-            status="unavailable",
-            status_code=501,
+            status="accepted",
+            status_code=202,
             body={
-                "code": "agent_not_available",
-                "message": "Video agent is not available yet",
-                "details": {"intent": "video"},
-                "trace_id": trace_id,
+                "taskId": str(created.task_id),
+                "jobId": str(created.job_id),
+                "status": created.status,
+                "statusUrl": created.status_url,
+                "streamUrl": created.stream_url,
+                "jobUrl": created.job_url,
+                "intent": decision.intent,
+                "layer": decision.layer,
+                "agent": "video",
+                "mode": "async",
             },
         )
+        if on_complete is not None:
+            await on_complete(outcome)
+        return outcome
 
     def _dispatch_general(self, decision: RouteDecision) -> DispatchOutcome:
         return DispatchOutcome(
@@ -567,6 +621,23 @@ class GatewayPipeline:
         except PydanticValidationError as exc:
             raise ValidationError(
                 "Invalid copywriting payload",
+                details=_pydantic_details(exc),
+            ) from exc
+
+    def _video_request(self, request: DispatchRequest) -> VideoJobCreate:
+        payload = request.payload
+        try:
+            return VideoJobCreate(
+                brief=payload.get("brief", request.input),
+                image_material_ids=payload.get(
+                    "imageMaterialIds", payload.get("image_material_ids", [])
+                ),
+                audio_material_id=payload.get("audioMaterialId", payload.get("audio_material_id")),
+                model=payload.get("model"),
+            )
+        except PydanticValidationError as exc:
+            raise ValidationError(
+                "Invalid video payload",
                 details=_pydantic_details(exc),
             ) from exc
 

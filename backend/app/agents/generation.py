@@ -81,6 +81,20 @@ class GenerationSlot:
             logger.warning("failed to release generation slot", exc_info=True)
 
 
+async def acquire_generation_slot(redis: Redis, *, key: str, limit: int) -> GenerationSlot:
+    """Increment a Redis counter and return a release-once slot."""
+    count = await redis.incr(key)
+    await redis.expire(key, 3600)
+    if count > limit:
+        await redis.decr(key)
+        raise RateLimited(
+            "Too many concurrent generations",
+            details={"limit": limit},
+            headers={"Retry-After": "30"},
+        )
+    return GenerationSlot(redis=redis, key=key)
+
+
 @dataclass(frozen=True)
 class GenerationSpec:
     intent: str
@@ -125,17 +139,11 @@ class GenerationRunner:
         return self.registry.default_for(intent)
 
     async def acquire_slot(self, principal: Principal) -> GenerationSlot:
-        key = f"gen:active:{principal.user_id}"
-        count = await self.redis.incr(key)
-        await self.redis.expire(key, 3600)
-        if count > self.settings.generation_max_concurrent:
-            await self.redis.decr(key)
-            raise RateLimited(
-                "Too many concurrent generations",
-                details={"limit": self.settings.generation_max_concurrent},
-                headers={"Retry-After": "30"},
-            )
-        return GenerationSlot(redis=self.redis, key=key)
+        return await acquire_generation_slot(
+            self.redis,
+            key=f"gen:active:{principal.user_id}",
+            limit=self.settings.generation_max_concurrent,
+        )
 
     async def create_task(
         self,

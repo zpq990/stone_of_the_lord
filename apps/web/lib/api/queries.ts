@@ -23,6 +23,7 @@ import type {
   RouteRequest,
   RouteResponse,
   TaskOut,
+  VideoJobPage,
   VisitPlan,
   VisitPlanCreate,
   VisitPlanPage,
@@ -460,6 +461,43 @@ export function useTask(id: string | undefined) {
       client.get<TaskOut>(`/api/v1/tasks/${id}`, { signal }),
     enabled: Boolean(id),
     staleTime: 0,
+  });
+}
+
+export interface VideoJobFilters {
+  status?: string;
+  q?: string;
+  limit?: number;
+}
+
+export function useVideoJobsInfinite(filters: VideoJobFilters = {}) {
+  const { client } = useAuth();
+  return useInfiniteQuery({
+    queryKey: ["video", "infinite", filters],
+    queryFn: ({ pageParam, signal }) =>
+      client.get<VideoJobPage>("/api/v1/agents/video/jobs", {
+        query: {
+          status: filters.status,
+          q: filters.q,
+          limit: filters.limit ?? 10,
+          cursor: pageParam ?? undefined,
+        },
+        signal,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
+}
+
+export function useRecentVideoJobs() {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["video", "recent"],
+    queryFn: ({ signal }) =>
+      client.get<VideoJobPage>("/api/v1/agents/video/jobs", {
+        query: { limit: 5 },
+        signal,
+      }),
   });
 }
 

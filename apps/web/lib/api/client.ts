@@ -74,11 +74,21 @@ export interface StreamOptions {
   headers?: HeadersInit;
 }
 
+export interface UploadOptions {
+  signal?: AbortSignal;
+}
+
+export interface BlobOptions {
+  signal?: AbortSignal;
+}
+
 export interface ApiClient {
   request<T>(path: string, options?: RequestOptions): Promise<T>;
   get<T>(path: string, options?: RequestOptions): Promise<T>;
   post<T>(path: string, body?: unknown, options?: RequestOptions): Promise<T>;
   patch<T>(path: string, body?: unknown, options?: RequestOptions): Promise<T>;
+  upload<T>(path: string, formData: FormData, options?: UploadOptions): Promise<T>;
+  blob(path: string, options?: BlobOptions): Promise<Blob>;
   stream(path: string, options?: StreamOptions): AsyncGenerator<SseEvent, void, void>;
 }
 
@@ -196,6 +206,72 @@ export function createApiClient(deps: ApiClientDeps): ApiClient {
     }
   }
 
+  async function fetchAuthorized(
+    url: string,
+    init: RequestInit,
+  ): Promise<Response> {
+    let refreshed = false;
+    let refreshedToken: string | null = null;
+
+    while (true) {
+      const headers = new Headers(init.headers);
+      const token = refreshedToken ?? deps.getAccessToken();
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+
+      const response = await fetch(url, {
+        ...init,
+        headers,
+        credentials: "include",
+        cache: "no-store",
+      });
+
+      if (response.status === 401 && !refreshed) {
+        const error = await toApiError(response);
+        if (error.code === "invalid_token") {
+          refreshed = true;
+          const newToken = await deps.refresh();
+          if (newToken) {
+            refreshedToken = newToken;
+            continue;
+          }
+          deps.onUnauthorized?.();
+        }
+        throw error;
+      }
+
+      if (!response.ok) throw await toApiError(response);
+      return response;
+    }
+  }
+
+  async function upload<T>(
+    path: string,
+    formData: FormData,
+    options: UploadOptions = {},
+  ): Promise<T> {
+    const response = await fetchAuthorized(buildUrl(baseUrl, path), {
+      method: "POST",
+      body: formData,
+      signal: options.signal,
+    });
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      return (await response.json()) as T;
+    }
+    return (await response.text()) as T;
+  }
+
+  async function blob(
+    path: string,
+    options: BlobOptions = {},
+  ): Promise<Blob> {
+    const response = await fetchAuthorized(buildUrl(baseUrl, path), {
+      method: "GET",
+      signal: options.signal,
+    });
+    return response.blob();
+  }
+
   async function* stream(
     path: string,
     options: StreamOptions = {},
@@ -291,6 +367,8 @@ export function createApiClient(deps: ApiClientDeps): ApiClient {
       request(path, { ...options, method: "POST", body }),
     patch: (path, body, options) =>
       request(path, { ...options, method: "PATCH", body }),
+    upload,
+    blob,
     stream,
   };
 }

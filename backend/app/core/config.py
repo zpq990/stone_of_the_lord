@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://127.0.0.1:3000"
     cookie_secure: bool = False
     upload_max_bytes: int = 20 * 1024 * 1024
+    upload_max_bytes_image: int = 20 * 1024 * 1024
+    upload_max_bytes_audio: int = 100 * 1024 * 1024
+    upload_max_bytes_video: int = 200 * 1024 * 1024
 
     routing_rules_path: Path = ROOT_DIR / "config" / "gateway" / "routing_rules.yaml"
     rate_limit_auth_per_min: int = 60
@@ -107,6 +110,24 @@ class Settings(BaseSettings):
     generation_max_concurrent: int = 2
     sse_ping_seconds: float = 15.0
 
+    # Video agent (async ffmpeg rendering)
+    video_enabled: bool = True
+    video_reconcile_on_startup: bool = True
+    video_renderer: Literal["ffmpeg", "mock"] = "ffmpeg"
+    ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
+    video_max_images: int = 10
+    video_max_concurrent: int = 1
+    video_default_image_seconds: float = 3.0
+    video_render_timeout_seconds: float = 600.0
+    video_max_edge: int = 1920
+    video_fps: int = 30
+    video_crf: int = 23
+    video_preset: str = "veryfast"
+    video_output_max_bytes: int = 500 * 1024 * 1024
+    video_script_max_tokens: int = 1200
+    video_temp_dir: Path = ROOT_DIR / "backend" / ".data" / "video"
+
     # Embeddings / retrieval
     embedding_provider: Literal["fastembed", "hash", "none"] = "fastembed"
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
@@ -128,6 +149,14 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
+    def upload_limit_for(self, material_type: str) -> int:
+        limits = {
+            "image": self.upload_max_bytes_image,
+            "audio": self.upload_max_bytes_audio,
+            "video": self.upload_max_bytes_video,
+        }
+        return limits.get(material_type, self.upload_max_bytes)
+
     @model_validator(mode="after")
     def _resolve_paths(self) -> Settings:
         for name in (
@@ -138,6 +167,7 @@ class Settings(BaseSettings):
             "llm_providers_path",
             "search_sources_path",
             "embedding_cache_dir",
+            "video_temp_dir",
         ):
             value = getattr(self, name)
             if not value.is_absolute():

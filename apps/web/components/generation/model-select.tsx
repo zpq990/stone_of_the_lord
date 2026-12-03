@@ -18,7 +18,7 @@ export function ModelSelect({
   onChange,
   disabled,
 }: {
-  intent: GenerationIntent;
+  intent: GenerationIntent | "video";
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;

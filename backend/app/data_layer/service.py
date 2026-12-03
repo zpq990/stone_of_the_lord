@@ -142,33 +142,42 @@ class DataLayerService:
         version: int | None = None,
         trace_id: str | None = None,
         actor_type: str = "user",
+        audit: bool = True,
+        publish_event: bool = True,
     ) -> dict[str, Any]:
         spec = get_spec(entity)
         self._check_fields(spec, data, update=True)
         event_type = spec.update_event
         if spec.name == "visit_plan" and "status" in data:
             event_type = "visit_plan.status_changed"
+        elif spec.name == "video_task" and data.get("status") == "completed":
+            event_type = "video_task.completed"
         async with self._uow_factory() as uow:
             repository = Repository(uow.session)
             instance = await repository.update(spec, entity_id, tenant_id, user_id, data, version)
-            event = self._event(spec, instance, event_type=event_type, trace_id=trace_id)
-            self._record_event(uow.session, event)
-            write_audit(
-                uow.session,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                action="data.update",
-                actor_type=actor_type,
-                target_type=spec.name,
-                target_id=instance.id,
-                trace_id=trace_id,
-                meta={"event": event_type},
-            )
+            event: Event | None = None
+            if publish_event:
+                event = self._event(spec, instance, event_type=event_type, trace_id=trace_id)
+                self._record_event(uow.session, event)
+            if audit:
+                write_audit(
+                    uow.session,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action="data.update",
+                    actor_type=actor_type,
+                    target_type=spec.name,
+                    target_id=instance.id,
+                    trace_id=trace_id,
+                    meta={"event": event_type},
+                )
 
-            async def publish(ev: Event = event) -> None:
-                await self._event_bus.publish(ev)
+            if event is not None:
 
-            uow.on_commit(publish)
+                async def publish(ev: Event = event) -> None:
+                    await self._event_bus.publish(ev)
+
+                uow.on_commit(publish)
             result = cast(dict[str, Any], jsonable_encoder(serialize_model(instance)))
             await uow.commit()
         return result

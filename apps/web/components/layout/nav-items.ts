@@ -1,6 +1,7 @@
 import {
   Bot,
   CalendarClock,
+  Clapperboard,
   FilePenLine,
   NotebookPen,
   Search,
@@ -39,6 +40,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { href: "/research", label: "调研", icon: Search },
       { href: "/copywriting", label: "文案", icon: FilePenLine },
+      { href: "/video", label: "视频", icon: Clapperboard },
     ],
   },
   {
@@ -58,6 +60,8 @@ export function pageTitle(pathname: string): string {
   if (pathname === "/research") return "调研 Agent";
   if (pathname.startsWith("/copywriting/")) return "文案详情";
   if (pathname === "/copywriting") return "文案 Agent";
+  if (pathname.startsWith("/video/")) return "视频任务详情";
+  if (pathname === "/video") return "视频 Agent";
   if (pathname.startsWith("/sales/cards/")) return "名片详情";
   if (pathname === "/sales/cards") return "客户名片";
   if (pathname.startsWith("/sales/visits/")) return "拜访详情";

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -10,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.generation import GenerationRunner
+from app.agents.video.runner import VideoJobRunner
 from app.auth.crypto import hash_password
 from app.auth.models import User
 from app.auth.service import AuthService
@@ -22,6 +24,7 @@ from app.llm.mock import MockLLMClient
 from app.main import create_app
 from app.retrieval.service import RetrievalService
 from app.tools.search.mock import MockSearchProvider
+from tests.fakes.video import FakeVideoRenderer
 
 
 @pytest.fixture
@@ -40,6 +43,9 @@ def settings(tmp_path) -> Settings:
             "retrieval_enabled": True,
             "retrieval_top_k": 3,
             "retrieval_min_score": 0.0,
+            "video_reconcile_on_startup": False,
+            "video_renderer": "mock",
+            "video_temp_dir": tmp_path / "video",
         }
     )
 
@@ -90,6 +96,18 @@ async def env(app) -> AsyncIterator[TestEnv]:
             llm_client=app.state.llm_client,
             clock=app.state.clock,
         )
+        fake_renderer = FakeVideoRenderer()
+        app.state.video_renderer = fake_renderer
+        app.state.video_job_runner = VideoJobRunner(
+            settings=settings,
+            redis=fake_redis,
+            data_layer=app.state.data_layer,
+            storage=app.state.storage,
+            registry=app.state.model_registry,
+            llm_client=app.state.llm_client,
+            clock=app.state.clock,
+            renderer=fake_renderer,
+        )
         provider = HashEmbeddingProvider(settings.embedding_dimension)
         # Background indexing on the shared test connection conflicts with the
         # outer transaction; tests index explicitly when needed.
@@ -106,6 +124,10 @@ async def env(app) -> AsyncIterator[TestEnv]:
                     redis=fake_redis,
                 )
             finally:
+                try:
+                    await asyncio.wait_for(app.state.video_job_runner.wait_idle(), timeout=10)
+                except TimeoutError:
+                    await app.state.video_job_runner.shutdown()
                 await app.state.event_bus.drain()
                 await transaction.rollback()
                 await connection.close()

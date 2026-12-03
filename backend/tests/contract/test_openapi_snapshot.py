@@ -19,6 +19,8 @@ def test_key_paths_documented():
     assert "/api/v1/agents/sales/cards" in paths
     assert "/api/v1/files/{material_id}" in paths
     assert "/api/v1/stream/{task_id}" in paths
+    assert "/api/v1/agents/video/jobs" in paths
+    assert "/api/v1/agents/video/jobs/{job_id}" in paths
     assert "/internal/data/{entity}" in paths
     assert "/internal/data/{entity}/search" in paths
     assert "/internal/retrieval/search" in paths

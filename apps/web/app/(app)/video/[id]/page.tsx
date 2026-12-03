@@ -1,0 +1,235 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { ArrowLeft, Clapperboard } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { CopyButton } from "@/components/common/copy-button";
+import { ErrorState } from "@/components/common/error-state";
+import { PageHeader } from "@/components/common/page-header";
+import {
+  AuthenticatedAudio,
+  AuthenticatedDownload,
+  AuthenticatedImage,
+  AuthenticatedVideo,
+} from "@/components/video/authenticated-media";
+import { VideoStatusBadge } from "@/components/video/video-status-badge";
+import { useVideoJob } from "@/lib/hooks/use-video-job";
+import { formatBytes, formatDateTime } from "@/lib/format";
+
+function ProgressBar({ value }: { value: number }) {
+  return (
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={value}
+      className="h-2 w-full overflow-hidden rounded-full bg-muted"
+    >
+      <div
+        className="h-full rounded-full bg-primary transition-all"
+        style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+      />
+    </div>
+  );
+}
+
+export default function VideoDetailPage() {
+  const params = useParams<{ id: string }>();
+  const job = useVideoJob(params.id);
+
+  if (job.isPending) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-8 w-48" />
+        <Skeleton className="h-96 w-full" />
+      </div>
+    );
+  }
+
+  if (job.error || !job.data) {
+    return (
+      <div className="space-y-4">
+        <Button asChild variant="ghost" size="sm">
+          <Link href="/video">
+            <ArrowLeft className="size-4" />
+            返回视频
+          </Link>
+        </Button>
+        <ErrorState
+          error={job.error ?? new Error("视频任务不存在")}
+          onRetry={() => job.refetch()}
+        />
+      </div>
+    );
+  }
+
+  const data = job.data;
+  const outputPath = data.outputMaterialId
+    ? `/api/v1/files/${data.outputMaterialId}`
+    : null;
+  const inputs = data.inputs ?? [];
+  const imageMaterialIds = data.imageMaterialIds ?? [];
+  const images = inputs.filter((item) => item.role === "image");
+  const audio = inputs.find((item) => item.role === "audio");
+
+  return (
+    <div className="space-y-4">
+      <Button asChild variant="ghost" size="sm">
+        <Link href="/video">
+          <ArrowLeft className="size-4" />
+          返回视频
+        </Link>
+      </Button>
+
+      <PageHeader
+        title="视频任务详情"
+        description={data.brief}
+        actions={
+          <div className="flex items-center gap-2">
+            <VideoStatusBadge status={data.status} />
+            {outputPath && data.status === "completed" ? (
+              <AuthenticatedDownload path={outputPath} filename={`video-${data.id}.mp4`} />
+            ) : null}
+          </div>
+        }
+      />
+
+      <div className="grid items-start gap-4 xl:grid-cols-[1.6fr_1fr]">
+        <div className="space-y-4">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">成片</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {outputPath ? (
+                <AuthenticatedVideo path={outputPath} />
+              ) : (
+                <div className="flex aspect-video items-center justify-center rounded-lg border border-dashed bg-muted/30 text-sm text-muted-foreground">
+                  {data.status === "failed"
+                    ? "任务失败，未生成成片"
+                    : "渲染中，完成后可在此播放"}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex-row items-center justify-between space-y-0">
+              <CardTitle className="text-base">口播脚本</CardTitle>
+              {data.script ? <CopyButton value={data.script} /> : null}
+            </CardHeader>
+            <CardContent>
+              {data.script ? (
+                <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md bg-muted/40 p-3 text-sm leading-6">
+                  {data.script}
+                </pre>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {data.status === "failed" ? "未生成脚本" : "脚本生成中…"}
+                </p>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">输入素材</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {images.map((image, index) => (
+                  <figure key={image.id} className="space-y-1">
+                    <AuthenticatedImage
+                      path={image.downloadUrl}
+                      alt={image.filename ?? `素材 ${index + 1}`}
+                      className="aspect-video w-full rounded-md border object-cover"
+                    />
+                    <figcaption className="truncate text-xs text-muted-foreground">
+                      {index === 0 ? "首图 · " : ""}
+                      {image.filename ?? image.id}
+                      {image.sizeBytes ? ` · ${formatBytes(image.sizeBytes)}` : ""}
+                    </figcaption>
+                  </figure>
+                ))}
+              </div>
+              {audio ? (
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">
+                    配音：{audio.filename ?? audio.id}
+                    {audio.sizeBytes ? ` · ${formatBytes(audio.sizeBytes)}` : ""}
+                  </p>
+                  <AuthenticatedAudio path={audio.downloadUrl} />
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  无配音：成片为静音，每张图片 3 秒。
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Clapperboard className="size-4 text-muted-foreground" />
+              任务状态
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4 text-sm">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">进度</span>
+                <span className="font-medium">{data.progress}%</span>
+              </div>
+              <ProgressBar value={data.progress} />
+              {data.status === "queued" || data.status === "running" ? (
+                <p className="text-xs text-muted-foreground">
+                  页面每 1.5 秒自动刷新，可离开页面稍后回来查看。
+                </p>
+              ) : null}
+            </div>
+
+            {data.error ? (
+              <div className="rounded-md border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive">
+                {data.error}
+              </div>
+            ) : null}
+
+            <dl className="space-y-2 text-xs">
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">任务 ID</dt>
+                <dd className="truncate font-mono">{data.taskId}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">创建时间</dt>
+                <dd>{formatDateTime(data.createdAt)}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">更新时间</dt>
+                <dd>{formatDateTime(data.updatedAt)}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">图片数量</dt>
+                <dd>{imageMaterialIds.length}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">配音</dt>
+                <dd>{data.audioMaterialId ? "有" : "无"}</dd>
+              </div>
+            </dl>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}

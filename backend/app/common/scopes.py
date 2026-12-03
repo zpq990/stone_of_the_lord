@@ -12,7 +12,13 @@ VIDEO_RW = "video:rw"
 DATA_READ = "data:read"
 ADMIN_ALL = "admin:*"
 
-USER_JWT_SCOPES: tuple[str, ...] = (ACCOUNT_RW, SALES_RW, RESEARCH_RW, COPYWRITING_RW)
+USER_JWT_SCOPES: tuple[str, ...] = (
+    ACCOUNT_RW,
+    SALES_RW,
+    RESEARCH_RW,
+    COPYWRITING_RW,
+    VIDEO_RW,
+)
 ADMIN_JWT_SCOPES: tuple[str, ...] = (
     ADMIN_ALL,
     ACCOUNT_RW,
@@ -22,7 +28,9 @@ ADMIN_JWT_SCOPES: tuple[str, ...] = (
     VIDEO_RW,
     DATA_READ,
 )
-API_KEY_GRANTABLE_USER: frozenset[str] = frozenset({SALES_RW, RESEARCH_RW, COPYWRITING_RW})
+API_KEY_GRANTABLE_USER: frozenset[str] = frozenset(
+    {SALES_RW, RESEARCH_RW, COPYWRITING_RW, VIDEO_RW}
+)
 API_KEY_GRANTABLE_ADMIN: frozenset[str] = frozenset(
     {ADMIN_ALL, ACCOUNT_RW, SALES_RW, RESEARCH_RW, COPYWRITING_RW, VIDEO_RW, DATA_READ}
 )

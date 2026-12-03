@@ -9,7 +9,7 @@ export default function GlobalAgentPage() {
     <div className="space-y-6">
       <PageHeader
         title="全局 Agent"
-        description="输入一句话识别意图。销售、调研、文案 Agent 已可用；视频 Agent 将在后续版本接入。"
+        description="输入一句话识别意图。销售、调研、文案、视频 Agent 均已可用。"
       />
 
       <div className="grid items-start gap-4 xl:grid-cols-[1.6fr_1fr]">

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
+from typing import BinaryIO
 
 import anyio
 
@@ -27,9 +29,28 @@ class LocalStorage:
 
         await anyio.to_thread.run_sync(_write)
 
+    async def put_stream(self, key: str, fileobj: BinaryIO, content_type: str, length: int) -> None:
+        path = self._path(key)
+
+        def _write() -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as handle:
+                shutil.copyfileobj(fileobj, handle, length=1024 * 1024)
+
+        await anyio.to_thread.run_sync(_write)
+
     async def get(self, key: str) -> bytes:
         path = self._path(key)
         return await anyio.to_thread.run_sync(path.read_bytes)
+
+    async def get_to_file(self, key: str, destination: Path) -> None:
+        path = self._path(key)
+
+        def _copy() -> None:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+
+        await anyio.to_thread.run_sync(_copy)
 
     async def delete(self, key: str) -> None:
         path = self._path(key)

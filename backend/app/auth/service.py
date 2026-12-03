@@ -51,7 +51,7 @@ from app.core.config import Settings
 from app.core.keys import JwtKeys
 from app.db.uow import UowFactory
 
-DEFAULT_SCOPES = ("sales:rw", "research:rw", "copywriting:rw")
+DEFAULT_SCOPES = ("sales:rw", "research:rw", "copywriting:rw", "video:rw")
 
 REASON_INVALID = "invalid_token"
 REASON_API_KEY_EXPIRED = "api_key_expired"

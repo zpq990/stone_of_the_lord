@@ -1,0 +1,253 @@
+"""Video agent service: validation, job creation and history."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from app.agents.video.runner import VideoJobRunner
+from app.agents.video.schemas import (
+    VideoInputOut,
+    VideoJobCreate,
+    VideoJobCreated,
+    VideoJobDetail,
+    VideoJobOut,
+    VideoJobPage,
+)
+from app.agents.video.types import ResolvedInputs, ResolvedMaterial
+from app.common.errors import NotFound, PayloadTooLarge, ServiceUnavailable, ValidationError
+from app.common.pagination import PageParams
+from app.common.principal import Principal
+from app.core.config import Settings
+from app.data_layer.registry import FilterSet
+from app.data_layer.service import DataLayerService
+
+_JOB_STATUSES = frozenset({"queued", "running", "completed", "failed"})
+
+
+class VideoService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        data_layer: DataLayerService,
+        runner: VideoJobRunner,
+    ) -> None:
+        self.settings = settings
+        self.data_layer = data_layer
+        self.runner = runner
+
+    async def create_job(
+        self,
+        principal: Principal,
+        request: VideoJobCreate,
+        trace_id: str | None,
+    ) -> VideoJobCreated:
+        if not self.settings.video_enabled:
+            raise ServiceUnavailable("Video agent is disabled")
+        model = self.runner.resolve_model(request.model)
+        self.runner.require_llm()
+        if not self.runner.renderer.available:
+            raise ServiceUnavailable(
+                "Video renderer is not available",
+                details={"reason": "ffmpeg_missing"},
+            )
+        inputs = await self.resolve_inputs(principal, request)
+        task, job = await self.runner.submit(
+            principal,
+            brief=request.brief,
+            inputs=inputs,
+            model=model,
+            trace_id=trace_id,
+        )
+        task_id = UUID(str(task["id"]))
+        job_id = UUID(str(job["id"]))
+        return VideoJobCreated(
+            job_id=job_id,
+            task_id=task_id,
+            status="queued",
+            status_url=f"/api/v1/tasks/{task_id}",
+            stream_url=f"/api/v1/stream/{task_id}",
+            job_url=f"/api/v1/agents/video/jobs/{job_id}",
+        )
+
+    async def resolve_inputs(self, principal: Principal, request: VideoJobCreate) -> ResolvedInputs:
+        image_ids = list(request.image_material_ids)
+        if len(image_ids) > self.settings.video_max_images:
+            raise ValidationError(
+                "Too many images",
+                details={"maxImages": self.settings.video_max_images, "count": len(image_ids)},
+            )
+        if len(set(image_ids)) != len(image_ids):
+            raise ValidationError("Duplicate image material ids")
+        if request.audio_material_id is not None and request.audio_material_id in image_ids:
+            raise ValidationError("Audio material cannot also be an image")
+
+        images: list[ResolvedMaterial] = []
+        for material_id in image_ids:
+            row = await self.data_layer.get(
+                "material", material_id, principal.tenant_id, principal.user_id
+            )
+            self._check_type(row, expected="image", material_id=material_id)
+            self._check_size(row, expected="image", material_id=material_id)
+            images.append(_resolved(row))
+
+        audio: ResolvedMaterial | None = None
+        if request.audio_material_id is not None:
+            row = await self.data_layer.get(
+                "material",
+                request.audio_material_id,
+                principal.tenant_id,
+                principal.user_id,
+            )
+            self._check_type(row, expected="audio", material_id=request.audio_material_id)
+            self._check_size(row, expected="audio", material_id=request.audio_material_id)
+            audio = _resolved(row)
+
+        return ResolvedInputs(images=tuple(images), audio=audio)
+
+    async def list_jobs(
+        self,
+        principal: Principal,
+        page: PageParams,
+        *,
+        status: str | None = None,
+        q: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+    ) -> VideoJobPage:
+        equals: dict[str, Any] = {}
+        if status is not None:
+            if status not in _JOB_STATUSES:
+                raise ValidationError(
+                    "Unknown video job status",
+                    details={"status": status, "allowed": sorted(_JOB_STATUSES)},
+                )
+            equals["status"] = status
+        ranges: dict[str, tuple[datetime | None, datetime | None]] = {}
+        if created_from or created_to:
+            ranges["created_at"] = (created_from, created_to)
+        result = await self.data_layer.list(
+            "video_task",
+            principal.tenant_id,
+            principal.user_id,
+            page,
+            FilterSet(equals=equals, ranges=ranges, q=q),
+        )
+        return VideoJobPage(
+            items=[self._to_out(item) for item in result.items],
+            next_cursor=result.next_cursor,
+            has_more=result.has_more,
+        )
+
+    async def get_job(self, principal: Principal, job_id: UUID) -> VideoJobOut:
+        row = await self.data_layer.get(
+            "video_task", job_id, principal.tenant_id, principal.user_id
+        )
+        return self._to_out(row)
+
+    async def get_job_detail(self, principal: Principal, job_id: UUID) -> VideoJobDetail:
+        row = await self.data_layer.get(
+            "video_task", job_id, principal.tenant_id, principal.user_id
+        )
+        base = self._to_out(row)
+        inputs: list[VideoInputOut] = []
+        for material_id, role in [
+            *[(item, "image") for item in base.image_material_ids],
+            *([(base.audio_material_id, "audio")] if base.audio_material_id else []),
+        ]:
+            try:
+                material = await self.data_layer.get(
+                    "material", material_id, principal.tenant_id, principal.user_id
+                )
+            except NotFound:
+                continue
+            inputs.append(
+                VideoInputOut(
+                    id=UUID(str(material["id"])),
+                    type=str(material["type"]),
+                    role=role,
+                    filename=material.get("filename"),
+                    mime_type=material.get("mime_type"),
+                    size_bytes=material.get("size_bytes"),
+                    download_url=f"/api/v1/files/{material['id']}",
+                )
+            )
+        return VideoJobDetail(**base.model_dump(), inputs=inputs)
+
+    def _to_out(self, row: dict[str, Any]) -> VideoJobOut:
+        image_ids = [UUID(str(item)) for item in row.get("input_material_ids") or []]
+        audio_id = _optional_uuid(row.get("audio_material_id"))
+        output_id = _optional_uuid(row.get("output_material_id"))
+        return VideoJobOut(
+            id=UUID(str(row["id"])),
+            task_id=UUID(str(row["agent_task_id"])),
+            status=str(row["status"]),
+            brief=str(row["brief"]),
+            script=row.get("script"),
+            image_material_ids=image_ids,
+            audio_material_id=audio_id,
+            output_material_id=output_id,
+            progress=int(row.get("progress") or 0),
+            error=row.get("error"),
+            download_url=f"/api/v1/files/{output_id}" if output_id else None,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _check_type(self, row: dict[str, Any], *, expected: str, material_id: UUID) -> None:
+        if row.get("type") != expected:
+            raise ValidationError(
+                "Unexpected material type",
+                details={
+                    "materialId": str(material_id),
+                    "expectedType": expected,
+                    "actualType": row.get("type"),
+                },
+            )
+        mime = str(row.get("mime_type") or "").lower()
+        allowed = (
+            {"image/png", "image/jpeg", "image/webp"}
+            if expected == "image"
+            else {
+                "audio/mpeg",
+                "audio/wav",
+                "audio/x-wav",
+                "audio/wave",
+                "audio/mp4",
+                "audio/x-m4a",
+                "audio/ogg",
+                "audio/flac",
+                "audio/aac",
+            }
+        )
+        if mime not in allowed:
+            raise ValidationError(
+                "Unsupported material MIME type",
+                details={"materialId": str(material_id), "mimeType": mime},
+            )
+
+    def _check_size(self, row: dict[str, Any], *, expected: str, material_id: UUID) -> None:
+        limit = self.settings.upload_limit_for(expected)
+        size = int(row.get("size_bytes") or 0)
+        if size > limit:
+            raise PayloadTooLarge(
+                "Material is too large",
+                details={"materialId": str(material_id), "maxBytes": limit, "actualBytes": size},
+            )
+
+
+def _resolved(row: dict[str, Any]) -> ResolvedMaterial:
+    return ResolvedMaterial(
+        id=UUID(str(row["id"])),
+        type=str(row["type"]),
+        storage_key=str(row["storage_key"]),
+        mime_type=row.get("mime_type"),
+        filename=row.get("filename"),
+        size_bytes=row.get("size_bytes"),
+    )
+
+
+def _optional_uuid(value: Any) -> UUID | None:
+    return UUID(str(value)) if value else None

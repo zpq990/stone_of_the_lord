@@ -165,14 +165,13 @@ async def test_dispatch_general_is_unrouted(env, create_user, login):
     assert body["agent"] == "none"
 
 
-async def test_dispatch_video_is_unavailable(env, create_user, login):
+async def test_dispatch_video_requires_materials(env, create_user, login):
     await create_user("dispatch_video")
     headers = await _headers(login, "dispatch_video")
 
     response = await _dispatch(env, headers, input="帮我剪个视频", intent="video")
-    assert response.status_code == 501, response.text
-    body = response.json()
-    assert body["code"] == "agent_not_available"
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "validation_error"
 
 
 async def test_dispatch_rejects_incompatible_mode(env, create_user, login):

@@ -1,0 +1,398 @@
+"""Integration tests for the video agent and gateway dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from sqlalchemy import select
+
+from app.agents.video.renderer import VideoRenderError
+from app.auth.models import AuditLog
+from app.data_layer.models.generation import AgentTask
+from tests.conftest import TestEnv as Env
+from tests.fakes.video import FakeVideoRenderer
+
+PNG = b"\x89PNG\r\n\x1a\nfake"
+MP3 = b"ID3fake-audio"
+
+
+def _headers(login_result: dict) -> dict[str, str]:
+    return {"Authorization": f"Bearer {login_result['accessToken']}"}
+
+
+async def _upload(
+    env: Env,
+    headers: dict[str, str],
+    *,
+    filename: str,
+    content: bytes,
+    mime: str,
+) -> str:
+    response = await env.client.post(
+        "/api/v1/files",
+        headers=headers,
+        files={"file": (filename, content, mime)},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def _create_job(
+    env: Env,
+    headers: dict[str, str],
+    *,
+    brief: str = "用图片做一段口播",
+    image_ids: list[str],
+    audio_id: str | None = None,
+    model: str | None = None,
+) -> Any:
+    payload: dict[str, Any] = {"brief": brief, "imageMaterialIds": image_ids}
+    if audio_id is not None:
+        payload["audioMaterialId"] = audio_id
+    if model is not None:
+        payload["model"] = model
+    return await env.client.post("/api/v1/agents/video/jobs", headers=headers, json=payload)
+
+
+async def _wait(env: Env) -> None:
+    await env.app.state.video_job_runner.wait_idle()
+
+
+async def test_video_job_completes_with_audio(env, create_user, login):
+    await create_user("video_ok")
+    headers = _headers(await login("video_ok"))
+    image1 = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    image2 = await _upload(env, headers, filename="b.png", content=PNG, mime="image/png")
+    audio = await _upload(env, headers, filename="voice.mp3", content=MP3, mime="audio/mpeg")
+
+    created = await _create_job(env, headers, image_ids=[image1, image2], audio_id=audio)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    job_id = body["jobId"]
+    task_id = body["taskId"]
+    assert body["status"] == "queued"
+    assert body["statusUrl"] == f"/api/v1/tasks/{task_id}"
+    assert body["streamUrl"] == f"/api/v1/stream/{task_id}"
+
+    await _wait(env)
+
+    task = await env.client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+    assert task.status_code == 200, task.text
+    task_body = task.json()
+    assert task_body["status"] == "completed"
+    assert task_body["progress"] == 100
+    assert task_body["result"]["resultId"] == job_id
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{job_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    job = detail.json()
+    assert job["status"] == "completed"
+    assert job["progress"] == 100
+    assert job["script"]
+    assert job["outputMaterialId"]
+    assert len(job["inputs"]) == 3
+    assert {item["role"] for item in job["inputs"]} == {"image", "audio"}
+
+    download = await env.client.get(job["downloadUrl"], headers=headers)
+    assert download.status_code == 200
+    assert download.content == b"fake-mp4"
+
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    spec = renderer.last_spec
+    assert spec is not None
+    assert spec.width == 1280 and spec.height == 720
+    assert spec.duration == 10.0
+    assert spec.has_audio is True
+    assert len(spec.images) == 2
+
+
+async def test_video_job_without_audio_uses_default_duration(env, create_user, login):
+    await create_user("video_silent")
+    headers = _headers(await login("video_silent"))
+    image1 = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    image2 = await _upload(env, headers, filename="b.png", content=PNG, mime="image/png")
+
+    created = await _create_job(env, headers, image_ids=[image1, image2])
+    assert created.status_code == 202, created.text
+    await _wait(env)
+
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    spec = renderer.last_spec
+    assert spec is not None
+    assert spec.audio is None
+    assert spec.duration == 6.0
+    assert spec.has_audio is False
+
+
+async def test_video_job_failure_marks_task_failed_and_releases_slot(env, create_user, login):
+    user = await create_user("video_fail")
+    headers = _headers(await login("video_fail"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    renderer.fail = VideoRenderError("video_render_failed", "boom")
+
+    created = await _create_job(env, headers, image_ids=[image])
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "failed"
+    assert "boom" in detail.json()["error"]
+
+    task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
+    assert task.json()["status"] == "failed"
+    assert task.json()["result"]["error"] == "video_render_failed"
+    assert not await env.redis.exists(f"video:active:{user.id}")
+
+
+async def test_video_job_rejects_bad_inputs(env, create_user, login, monkeypatch):
+    await create_user("video_bad")
+    headers = _headers(await login("video_bad"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    text = await _upload(env, headers, filename="note.txt", content=b"hi", mime="text/plain")
+    audio = await _upload(env, headers, filename="voice.mp3", content=MP3, mime="audio/mpeg")
+
+    no_images = await env.client.post(
+        "/api/v1/agents/video/jobs", headers=headers, json={"brief": "x"}
+    )
+    assert no_images.status_code == 400
+
+    duplicated = await _create_job(env, headers, image_ids=[image, image])
+    assert duplicated.status_code == 400
+
+    wrong_type = await _create_job(env, headers, image_ids=[text])
+    assert wrong_type.status_code == 400
+    assert wrong_type.json()["details"]["expectedType"] == "image"
+
+    audio_as_image = await _create_job(env, headers, image_ids=[audio])
+    assert audio_as_image.status_code == 400
+
+    image_as_audio = await _create_job(env, headers, image_ids=[image], audio_id=image)
+    assert image_as_audio.status_code == 400
+
+    monkeypatch.setattr(env.app.state.settings, "video_max_images", 1)
+    too_many = await _create_job(env, headers, image_ids=[image, image])
+    assert too_many.status_code == 400
+
+
+async def test_video_jobs_are_user_isolated(env, create_user, login):
+    await create_user("video_owner")
+    await create_user("video_other")
+    owner_headers = _headers(await login("video_owner"))
+    other_headers = _headers(await login("video_other"))
+    image = await _upload(env, owner_headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_job(env, owner_headers, image_ids=[image])
+    body = created.json()
+    await _wait(env)
+
+    hidden = await env.client.get(
+        f"/api/v1/agents/video/jobs/{body['jobId']}", headers=other_headers
+    )
+    assert hidden.status_code == 404
+    hidden_file = await env.client.get(f"/api/v1/files/{body['jobId']}", headers=other_headers)
+    assert hidden_file.status_code == 404
+    listed = await env.client.get("/api/v1/agents/video/jobs", headers=other_headers)
+    assert listed.status_code == 200
+    assert listed.json()["items"] == []
+
+
+async def test_video_list_and_status_filter(env, create_user, login):
+    await create_user("video_list")
+    headers = _headers(await login("video_list"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_job(env, headers, image_ids=[image], brief="第一条视频")
+    await _wait(env)
+
+    listed = await env.client.get(
+        "/api/v1/agents/video/jobs", headers=headers, params={"status": "completed"}
+    )
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["items"]
+    assert len(items) == 1
+    assert items[0]["id"] == created.json()["jobId"]
+    assert items[0]["brief"] == "第一条视频"
+
+    empty = await env.client.get(
+        "/api/v1/agents/video/jobs", headers=headers, params={"status": "running"}
+    )
+    assert empty.json()["items"] == []
+
+
+async def test_video_stream_emits_progress(env, create_user, login):
+    user = await create_user("video_stream")
+    headers = _headers(await login("video_stream"))
+    async with env.session_factory() as session:
+        from uuid import uuid4
+
+        task = AgentTask(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            type="video",
+            input={"brief": "x"},
+            status="running",
+            result={
+                "videoTaskId": str(uuid4()),
+                "progress": 42,
+                "stage": "rendering",
+            },
+        )
+        session.add(task)
+        await session.commit()
+        await session.refresh(task)
+        task_id = task.id
+
+    async def finish() -> None:
+        await asyncio.sleep(0.2)
+        async with env.session_factory() as session:
+            row = await session.get(AgentTask, task_id)
+            assert row is not None
+            row.status = "completed"
+            row.result = {"resultId": "done-1", "progress": 100}
+            await session.commit()
+
+    finisher = asyncio.create_task(finish())
+    response = await env.client.get(f"/api/v1/stream/{task_id}", headers=headers)
+    await finisher
+
+    assert response.status_code == 200
+    assert "event: meta" in response.text
+    assert "event: progress" in response.text
+    assert '"progress":42' in response.text
+    assert '"stage":"rendering"' in response.text
+    assert "event: done" in response.text
+
+
+async def test_video_upload_with_video_only_api_key(env, create_user, login):
+    await create_user("video_key")
+    headers = _headers(await login("video_key"))
+    created = await env.client.post(
+        "/api/v1/apikeys",
+        headers=headers,
+        json={"name": "video-only", "scopes": ["video:rw"]},
+    )
+    assert created.status_code == 201, created.text
+    api_key = created.json()["plaintext"]
+
+    uploaded = await env.client.post(
+        "/api/v1/files",
+        headers={"X-API-Key": api_key},
+        files={"file": ("a.png", PNG, "image/png")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+
+
+async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypatch):
+    await create_user("dispatch_video_ok")
+    headers = _headers(await login("dispatch_video_ok"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    runner = env.app.state.video_job_runner
+
+    async def submit_without_background(principal, *, brief, inputs, model, trace_id):
+        from uuid import UUID
+
+        task = await env.app.state.data_layer.create(
+            "agent_task",
+            principal.tenant_id,
+            principal.user_id,
+            {
+                "type": "video",
+                "input": {"brief": brief},
+                "status": "queued",
+                "trace_id": trace_id,
+            },
+            trace_id=trace_id,
+        )
+        job = await env.app.state.data_layer.create(
+            "video_task",
+            principal.tenant_id,
+            principal.user_id,
+            {
+                "agent_task_id": UUID(str(task["id"])),
+                "status": "queued",
+                "brief": brief,
+                "input_material_ids": [str(item.id) for item in inputs.images],
+                "progress": 0,
+            },
+            trace_id=trace_id,
+        )
+        return task, job
+
+    monkeypatch.setattr(runner, "submit", submit_without_background)
+
+    response = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers=headers,
+        json={
+            "input": "用这张图做一段口播",
+            "intent": "video",
+            "responseMode": "async",
+            "payload": {"imageMaterialIds": [image]},
+        },
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["mode"] == "async"
+    assert body["agent"] == "video"
+    assert body["jobId"]
+    assert body["taskId"]
+
+    task = await env.client.get(body["statusUrl"], headers=headers)
+    assert task.status_code == 200
+    assert task.json()["status"] == "queued"
+
+    async with env.session_factory() as session:
+        audits = list(
+            (await session.execute(select(AuditLog).where(AuditLog.action == "gateway.dispatch")))
+            .scalars()
+            .all()
+        )
+    assert audits
+    assert audits[-1].meta["intent"] == "video"
+    assert audits[-1].meta["mode"] == "async"
+    assert audits[-1].meta["status"] == "accepted"
+
+
+async def test_dispatch_video_rejects_sync_and_scope(env, create_user, login):
+    await create_user("dispatch_video_bad")
+    headers = _headers(await login("dispatch_video_bad"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    sync = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers=headers,
+        json={
+            "input": "剪个视频",
+            "intent": "video",
+            "responseMode": "sync",
+            "payload": {"imageMaterialIds": [image]},
+        },
+    )
+    assert sync.status_code == 400
+    assert sync.json()["code"] == "validation_error"
+
+    key = await env.client.post(
+        "/api/v1/apikeys",
+        headers=headers,
+        json={"name": "sales-only", "scopes": ["sales:rw"]},
+    )
+    key_headers = {"X-API-Key": key.json()["plaintext"]}
+    forbidden = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        headers=key_headers,
+        json={"input": "剪个视频", "intent": "video", "payload": {"imageMaterialIds": [image]}},
+    )
+    assert forbidden.status_code == 403
+    assert forbidden.json()["details"]["required"] == ["video:rw"]
+
+    unauth = await env.client.post(
+        "/api/v1/gateway/dispatch",
+        json={"input": "剪个视频", "intent": "video", "payload": {"imageMaterialIds": [image]}},
+    )
+    assert unauth.status_code == 401

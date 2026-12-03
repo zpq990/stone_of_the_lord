@@ -11,6 +11,7 @@ from app.common.errors import NotFound
 from app.data_layer.models.generation import AgentTask, Copywriting, ResearchReport
 from app.data_layer.models.material import Material
 from app.data_layer.models.sales import CustomerCard, VisitPlan, VisitRecord
+from app.data_layer.models.video import VideoTask
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,16 @@ ENTITY_SPECS: dict[str, EntitySpec] = {
         create_event="agent_task.created",
         update_event="agent_task.updated",
         filterable=frozenset({"type", "status"}),
+        rangeable=frozenset({"created_at"}),
+        versioned=False,
+    ),
+    "video_task": EntitySpec(
+        name="video_task",
+        model=VideoTask,
+        create_event="video_task.created",
+        update_event="video_task.updated",
+        searchable=("brief",),
+        filterable=frozenset({"status", "agent_task_id"}),
         rangeable=frozenset({"created_at"}),
         versioned=False,
     ),

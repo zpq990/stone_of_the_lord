@@ -51,7 +51,7 @@ class ModelRegistry:
                     alias=fallback_alias,
                     provider=fallback_provider,
                     model=fallback_alias.removeprefix("llm/"),
-                    default_for=("research", "copywriting"),
+                    default_for=("research", "copywriting", "video"),
                 )
             )
         aliases = {model.alias for model in models}

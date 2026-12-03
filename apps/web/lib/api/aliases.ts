@@ -37,6 +37,14 @@ export type CopywritingPage = Schemas["CopywritingPage"];
 
 export type ModelOut = Schemas["ModelOut"];
 export type TaskOut = Schemas["TaskOut"];
+export type FileMeta = Schemas["FileMeta"];
+
+export type VideoJobCreate = Schemas["VideoJobCreate"];
+export type VideoJobCreated = Schemas["VideoJobCreated"];
+export type VideoJob = Schemas["VideoJobOut"];
+export type VideoJobDetail = Schemas["VideoJobDetail"];
+export type VideoJobPage = Schemas["VideoJobPage"];
+export type VideoInput = Schemas["VideoInputOut"];
 
 export type VisitStatus = "planned" | "visited" | "cancelled";
 export type Intent =

@@ -59,9 +59,9 @@ export const INTENT_LABELS: Record<Intent, string> = {
 
 export const INTENT_DESCRIPTIONS: Record<Intent, string> = {
   sales: "客户名片、拜访计划与拜访记录",
-  research: "行业调研报告（Web 后续开放）",
-  copywriting: "营销文案生成（Web 后续开放）",
-  video: "口播视频剪辑（后续开放）",
+  research: "行业调研报告生成",
+  copywriting: "营销文案生成",
+  video: "图片 + 配音合成口播视频",
   query: "查询销售数据",
   general: "未命中明确意图",
 };
@@ -103,6 +103,29 @@ export const API_KEY_STATUS_LABELS: Record<string, string> = {
 
 export function apiKeyStatusLabel(status: string): string {
   return API_KEY_STATUS_LABELS[status] ?? status;
+}
+
+export const VIDEO_STATUS_LABELS: Record<string, string> = {
+  queued: "排队中",
+  running: "生成中",
+  completed: "已完成",
+  failed: "失败",
+};
+
+export function videoStatusLabel(status: string): string {
+  return VIDEO_STATUS_LABELS[status] ?? status;
+}
+
+export function formatBytes(value?: number | null): string {
+  if (!value || value <= 0) return "—";
+  const units = ["B", "KB", "MB", "GB"];
+  let amount = value;
+  let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) {
+    amount /= 1024;
+    unit += 1;
+  }
+  return `${amount.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
 export function roleLabel(role: string): string {

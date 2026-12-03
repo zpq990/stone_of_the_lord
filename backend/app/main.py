@@ -22,6 +22,9 @@ from app.agents.research.routes import router as research_router
 from app.agents.sales.routes import router as sales_router
 from app.agents.tasks.routes import router as tasks_router
 from app.agents.tasks.routes import stream_router as task_stream_router
+from app.agents.video.renderer import build_video_renderer
+from app.agents.video.routes import router as video_router
+from app.agents.video.runner import VideoJobRunner
 from app.auth.routes import apikeys_router
 from app.auth.routes import internal_router as auth_internal_router
 from app.auth.routes import router as auth_router
@@ -38,6 +41,7 @@ from app.data_layer.routes import router as data_router
 from app.data_layer.service import DataLayerService
 from app.data_layer.storage import build_storage
 from app.data_layer.storage.minio_backend import MinioStorage
+from app.data_layer.video_maintenance import reconcile_stale_video_jobs
 from app.db.session import create_engine, create_session_factory
 from app.db.uow import uow_factory_from_session_factory
 from app.embeddings.factory import build_embedding_provider
@@ -169,6 +173,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             llm_client=llm_client,
             clock=clock,
         )
+        video_renderer = build_video_renderer(settings)
+        video_job_runner = VideoJobRunner(
+            settings=settings,
+            redis=redis,
+            data_layer=data_layer,
+            storage=storage,
+            registry=model_registry,
+            llm_client=llm_client,
+            clock=clock,
+            renderer=video_renderer,
+        )
+        if not video_renderer.available:
+            logger.warning("video renderer is unavailable; video job creation will return 503")
         classifier = None
         if settings.gateway_llm_fallback_enabled and llm_client is not None:
             classifier = LLMGatewayClassifier(
@@ -212,6 +229,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.llm_client = llm_client
         app.state.search_provider = search_provider
         app.state.generation_runner = generation_runner
+        app.state.video_renderer = video_renderer
+        app.state.video_job_runner = video_job_runner
         app.state.embedding_provider = embedding_provider
         app.state.vector_index = vector_index
         app.state.retrieval = retrieval
@@ -223,6 +242,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         event_bus.subscribe("*", index_event)
 
+        if settings.video_reconcile_on_startup:
+            try:
+                await reconcile_stale_video_jobs(uow_factory)
+            except Exception:
+                logger.warning("video job reconciliation failed", exc_info=True)
+
         try:
             yield
         finally:
@@ -233,6 +258,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 except asyncio.CancelledError:
                     pass
             await gateway_pipeline.shutdown()
+            await video_job_runner.shutdown()
             await generation_runner.wait_idle()
             await event_bus.close()
             await redis.aclose()
@@ -276,6 +302,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(models_router)
     app.include_router(research_router)
     app.include_router(copywriting_router)
+    app.include_router(video_router)
     app.include_router(tasks_router)
     app.include_router(task_stream_router)
     app.include_router(retrieval_router)

@@ -24,7 +24,7 @@ stream_router = APIRouter(prefix="/api/v1/stream", tags=["tasks"])
 
 STREAM_POLL_SECONDS = 1.0
 STREAM_PING_SECONDS = 15.0
-STREAM_MAX_SECONDS = 600.0
+STREAM_MAX_SECONDS = 900.0
 
 
 class TaskOut(CamelModel):
@@ -36,6 +36,15 @@ class TaskOut(CamelModel):
     trace_id: str | None = None
     created_at: datetime
     updated_at: datetime
+    progress: int | None = None
+
+
+def _task_progress(result: Any) -> int | None:
+    payload = result if isinstance(result, dict) else {}
+    value = payload.get("progress")
+    if isinstance(value, int):
+        return max(0, min(100, value))
+    return None
 
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -45,7 +54,7 @@ async def get_task(
     data_layer: Annotated[DataLayerService, Depends(get_data_layer)],
 ) -> TaskOut:
     result = await data_layer.get("agent_task", task_id, principal.tenant_id, principal.user_id)
-    return TaskOut.model_validate(result)
+    return TaskOut.model_validate({**result, "progress": _task_progress(result.get("result"))})
 
 
 def _terminal_event(task_id: UUID, status: str, result: Any) -> str | None:
@@ -94,6 +103,20 @@ async def _task_events(
 
     started = time.monotonic()
     last_ping = time.monotonic()
+    initial_result = task.get("result")
+    initial_payload = initial_result if isinstance(initial_result, dict) else {}
+    marker = (_task_progress(initial_result), initial_payload.get("stage"))
+    if marker[0] is not None:
+        yield encode_sse(
+            "progress",
+            {
+                "task_id": str(task_id),
+                "job_id": initial_payload.get("videoTaskId"),
+                "status": status,
+                "progress": marker[0],
+                "stage": marker[1],
+            },
+        )
     while True:
         if await request.is_disconnected():
             return
@@ -134,15 +157,33 @@ async def _task_events(
             return
 
         new_status = str(task.get("status") or "queued")
-        if new_status == status:
-            continue
-
-        status = new_status
-        terminal = _terminal_event(task_id, status, task.get("result"))
+        raw_result = task.get("result")
+        result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
+        terminal = _terminal_event(task_id, new_status, result)
         if terminal is not None:
             yield terminal
             return
 
+        progress = _task_progress(result)
+        stage = result.get("stage")
+        if (progress, stage) != marker and (progress is not None or stage is not None):
+            marker = (progress, stage)
+            yield encode_sse(
+                "progress",
+                {
+                    "task_id": str(task_id),
+                    "job_id": result.get("videoTaskId"),
+                    "status": new_status,
+                    "progress": progress,
+                    "stage": stage,
+                },
+            )
+            last_ping = time.monotonic()
+
+        if new_status == status:
+            continue
+
+        status = new_status
         yield encode_sse("status", {"task_id": str(task_id), "status": status})
         last_ping = time.monotonic()
 

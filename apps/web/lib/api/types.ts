@@ -164,6 +164,58 @@ export interface paths {
         patch: operations["update_visit_api_v1_agents_sales_visits__visit_id__patch"];
         trace?: never;
     };
+    "/api/v1/agents/video/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Video Jobs */
+        get: operations["list_video_jobs_api_v1_agents_video_jobs_get"];
+        put?: never;
+        /** Create Video Job */
+        post: operations["create_video_job_api_v1_agents_video_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/video/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Video Job */
+        get: operations["get_video_job_api_v1_agents_video_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/video/jobs/{job_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Video Job Status */
+        get: operations["get_video_job_status_api_v1_agents_video_jobs__job_id__status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/apikeys": {
         parameters: {
             query?: never;
@@ -1052,6 +1104,8 @@ export interface components {
             input: {
                 [key: string]: unknown;
             };
+            /** Progress */
+            progress?: number | null;
             /** Result */
             result?: {
                 [key: string]: unknown;
@@ -1094,6 +1148,151 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** VideoInputOut */
+        VideoInputOut: {
+            /** Downloadurl */
+            downloadUrl: string;
+            /** Filename */
+            filename?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Mimetype */
+            mimeType?: string | null;
+            /** Role */
+            role: string;
+            /** Sizebytes */
+            sizeBytes?: number | null;
+            /** Type */
+            type: string;
+        };
+        /** VideoJobCreate */
+        VideoJobCreate: {
+            /** Audiomaterialid */
+            audioMaterialId?: string | null;
+            /** Brief */
+            brief: string;
+            /** Imagematerialids */
+            imageMaterialIds: string[];
+            /** Model */
+            model?: string | null;
+        };
+        /** VideoJobCreated */
+        VideoJobCreated: {
+            /**
+             * Jobid
+             * Format: uuid
+             */
+            jobId: string;
+            /** Joburl */
+            jobUrl: string;
+            /** Status */
+            status: string;
+            /** Statusurl */
+            statusUrl: string;
+            /** Streamurl */
+            streamUrl: string;
+            /**
+             * Taskid
+             * Format: uuid
+             */
+            taskId: string;
+        };
+        /** VideoJobDetail */
+        VideoJobDetail: {
+            /** Audiomaterialid */
+            audioMaterialId?: string | null;
+            /** Brief */
+            brief: string;
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Downloadurl */
+            downloadUrl?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Imagematerialids */
+            imageMaterialIds?: string[];
+            /** Inputs */
+            inputs?: components["schemas"]["VideoInputOut"][];
+            /** Outputmaterialid */
+            outputMaterialId?: string | null;
+            /** Progress */
+            progress: number;
+            /** Script */
+            script?: string | null;
+            /** Status */
+            status: string;
+            /**
+             * Taskid
+             * Format: uuid
+             */
+            taskId: string;
+            /**
+             * Updatedat
+             * Format: date-time
+             */
+            updatedAt: string;
+        };
+        /** VideoJobOut */
+        VideoJobOut: {
+            /** Audiomaterialid */
+            audioMaterialId?: string | null;
+            /** Brief */
+            brief: string;
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Downloadurl */
+            downloadUrl?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Imagematerialids */
+            imageMaterialIds?: string[];
+            /** Outputmaterialid */
+            outputMaterialId?: string | null;
+            /** Progress */
+            progress: number;
+            /** Script */
+            script?: string | null;
+            /** Status */
+            status: string;
+            /**
+             * Taskid
+             * Format: uuid
+             */
+            taskId: string;
+            /**
+             * Updatedat
+             * Format: date-time
+             */
+            updatedAt: string;
+        };
+        /** VideoJobPage */
+        VideoJobPage: {
+            /** Hasmore */
+            hasMore: boolean;
+            /** Items */
+            items: components["schemas"]["VideoJobOut"][];
+            /** Nextcursor */
+            nextCursor?: string | null;
         };
         /** VisitPlanCreate */
         VisitPlanCreate: {
@@ -1778,6 +1977,138 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VisitPlanOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_video_jobs_api_v1_agents_video_jobs_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                q?: string | null;
+                createdFrom?: string | null;
+                createdTo?: string | null;
+                limit?: number;
+                cursor?: string | null;
+                order_by?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VideoJobPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_video_job_api_v1_agents_video_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VideoJobCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VideoJobCreated"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_video_job_api_v1_agents_video_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VideoJobDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_video_job_status_api_v1_agents_video_jobs__job_id__status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VideoJobOut"];
                 };
             };
             /** @description Validation Error */

@@ -4,6 +4,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import {
   ArrowRight,
+  Clapperboard,
   FilePenLine,
   Search,
   type LucideIcon,
@@ -20,8 +21,9 @@ import { ErrorState } from "@/components/common/error-state";
 import {
   useRecentCopywriting,
   useRecentResearch,
+  useRecentVideoJobs,
 } from "@/lib/api/queries";
-import { formatDateTime } from "@/lib/format";
+import { formatDateTime, truncate, videoStatusLabel } from "@/lib/format";
 
 function ContentCard({
   title,
@@ -77,12 +79,14 @@ function ContentCard({
 export function RecentGenerations() {
   const research = useRecentResearch();
   const copywriting = useRecentCopywriting();
+  const video = useRecentVideoJobs();
 
   const researchItems = research.data?.items ?? [];
   const copywritingItems = copywriting.data?.items ?? [];
+  const videoItems = video.data?.items ?? [];
 
   return (
-    <div className="grid gap-4 xl:grid-cols-2">
+    <div className="grid gap-4 xl:grid-cols-3">
       <ContentCard
         title="最近调研"
         icon={Search}
@@ -143,6 +147,43 @@ export function RecentGenerations() {
                   </div>
                   <span className="shrink-0 text-[11px] text-muted-foreground">
                     {formatDateTime(item.createdAt)}
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </ContentCard>
+
+      <ContentCard
+        title="最近视频"
+        icon={Clapperboard}
+        href="/video"
+        hasMore={video.data?.hasMore}
+        isPending={video.isPending}
+        error={video.error}
+        onRetry={() => video.refetch()}
+        empty="还没有创建过视频任务。"
+      >
+        {videoItems.length > 0 ? (
+          <ul className="divide-y">
+            {videoItems.map((job) => (
+              <li key={job.id}>
+                <Link
+                  href={`/video/${job.id}`}
+                  className="-mx-2 flex items-center justify-between gap-3 rounded-md px-2 py-2 hover:bg-muted"
+                >
+                  <div className="min-w-0">
+                    <p className="line-clamp-1 text-sm font-medium">
+                      {truncate(job.brief, 40)}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {videoStatusLabel(job.status)}
+                      {job.status === "running" ? ` · ${job.progress}%` : ""}
+                    </p>
+                  </div>
+                  <span className="shrink-0 text-[11px] text-muted-foreground">
+                    {formatDateTime(job.createdAt)}
                   </span>
                 </Link>
               </li>

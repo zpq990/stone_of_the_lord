@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
+from typing import BinaryIO
 
 import anyio
 from minio import Minio
@@ -40,6 +42,18 @@ class MinioStorage:
 
         await anyio.to_thread.run_sync(_put)
 
+    async def put_stream(self, key: str, fileobj: BinaryIO, content_type: str, length: int) -> None:
+        def _put() -> None:
+            self.client.put_object(
+                self.bucket,
+                key,
+                fileobj,
+                length=length,
+                content_type=content_type,
+            )
+
+        await anyio.to_thread.run_sync(_put)
+
     async def get(self, key: str) -> bytes:
         def _get() -> bytes:
             response = self.client.get_object(self.bucket, key)
@@ -50,6 +64,13 @@ class MinioStorage:
                 response.release_conn()
 
         return await anyio.to_thread.run_sync(_get)
+
+    async def get_to_file(self, key: str, destination: Path) -> None:
+        def _copy() -> None:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            self.client.fget_object(self.bucket, key, str(destination))
+
+        await anyio.to_thread.run_sync(_copy)
 
     async def delete(self, key: str) -> None:
         await anyio.to_thread.run_sync(lambda: self.client.remove_object(self.bucket, key))

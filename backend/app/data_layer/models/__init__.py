@@ -6,6 +6,7 @@ from app.data_layer.models.generation import AgentTask, Copywriting, ResearchRep
 from app.data_layer.models.material import Material
 from app.data_layer.models.ops import EventLog
 from app.data_layer.models.sales import CustomerCard, VisitPlan, VisitRecord
+from app.data_layer.models.video import VideoTask
 
 __all__ = [
     "AgentTask",
@@ -18,6 +19,7 @@ __all__ = [
     "Material",
     "ResearchReport",
     "User",
+    "VideoTask",
     "VisitPlan",
     "VisitRecord",
 ]

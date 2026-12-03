@@ -1,0 +1,53 @@
+"""Video task model (async口播 video generation)."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import (
+    CheckConstraint,
+    Index,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.data_layer.models.user_owned import UserOwnedMixin
+from app.db.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin, Base):
+    __tablename__ = "video_task"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'failed')",
+            name="status",
+        ),
+        CheckConstraint("progress >= 0 AND progress <= 100", name="progress"),
+        UniqueConstraint("agent_task_id", name="uq_video_task_agent_task_id"),
+        Index("ix_video_task_user_created", "user_id", "created_at"),
+    )
+
+    agent_task_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    brief: Mapped[str] = mapped_column(Text, nullable=False)
+    input_material_ids: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    audio_material_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    script: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    output_material_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    progress: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default=text("0")
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+__all__ = ["VideoTask"]

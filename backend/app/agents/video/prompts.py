@@ -1,0 +1,32 @@
+"""Script prompts for the video agent."""
+
+from __future__ import annotations
+
+from app.llm.base import ChatMessage
+
+_SYSTEM = (
+    "你是专业的口播视频编剧。请根据用户提供的主题和素材信息，写一段自然、口语化、"
+    "适合直接朗读的中文口播脚本。要求：开头有抓人的一句话，正文分段清晰，"
+    "结尾有行动号召；不要输出 Markdown 标题、镜头说明、时间轴或“字幕”字样；"
+    "不要编造具体数据或事实。"
+)
+
+
+def build_script_messages(
+    brief: str,
+    *,
+    image_count: int,
+    has_audio: bool,
+    duration_seconds: float,
+) -> list[ChatMessage]:
+    audio_note = (
+        "用户会提供一段配音，脚本长度需与配音时长匹配。" if has_audio else "用户未提供配音。"
+    )
+    user = (
+        f"主题/要求：{brief}\n"
+        f"图片数量：{image_count}\n"
+        f"成片时长：约 {duration_seconds:.1f} 秒\n"
+        f"{audio_note}\n"
+        "请直接输出口播脚本正文，不要附加解释。"
+    )
+    return [ChatMessage(role="system", content=_SYSTEM), ChatMessage(role="user", content=user)]
