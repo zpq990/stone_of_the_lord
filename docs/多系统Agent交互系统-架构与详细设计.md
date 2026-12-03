@@ -1833,7 +1833,7 @@ stone-agent/
 2.5 **Web UI ✅ 已完成（2026-12-02）**：全局 Agent 工作台（规则路由控制台、最近销售/内容数据、Agent 状态）+ 销售 Agent（名片 / 拜访计划 / 拜访记录）+ 调研/文案 Agent（SSE 流式生成、模型选择、历史/详情）+ 设置（账号 / 改密 / API Key）；视频页面后续。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：**视频 Agent 的 Web 页面**，或继续补全量网关 Pipeline、真实 SearXNG 冒烟。M1 项见 §21 尾部验收记录。
+> 当前下一步：**v1.8 视频子 Agent 与视频 Web 页面**（`video_task` 表 + dispatch async 接入）；之后是多子流聚合、NL→销售执行、LangChain Tool/搜索缓存。真实 Redis 复跑与真实 SearXNG 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent）**
 4. **M3**：接入口播视频剪辑 Agent（脚本→成片编排，技术方案届时再定）。
@@ -1854,7 +1854,7 @@ stone-agent/
 - [x] 鉴权契约：token 生命周期、API Key 生成/校验/作废/重生成、introspect 契约、scopes 枚举与授予规则
 - [x] 账号能力：管理员建号、登录、改密（无注册/找回）
 - [x] 网关两级路由：意图枚举、规则表、LLM prompt、confidence 阈值、伪代码（规则 + LLM 兜底已实现；超时/非法 JSON/低置信自动 fallback，不阻塞）
-- [ ] 网关 Pipeline：鉴权前置、限流/熔断、三种响应模式、流式聚合（鉴权与限流已落地，三种响应模式/流式聚合待补）
+- [x] 网关 Pipeline：鉴权前置、限流/熔断、三种响应模式（sync/stream/async）与单意图流式转发已落地（v1.7）；多子流聚合后置
 - [x] 消息事件：主题命名、信封、关键事件 payload、幂等/顺序/重建约定
 - [x] REST 接口：OpenAPI 以 FastAPI 生成为准，覆盖认证 + 销售读写 + 生成 + 任务/流式（已含 `GET /api/v1/stream/{task_id}` 状态流）
 - [x] 安全：CSRF/CORS、日志脱敏、上传限制、提示注入防护、成本控制（Origin 校验与日志 message/异常脱敏已补；上传限制/提示注入/并发与 token 成本已落地；上传配额/魔数、每用户 LLM 成本配额后置）
@@ -1868,6 +1868,7 @@ stone-agent/
 > **M0/M1/Web UI 验收记录（2026-12-02）**：pytest 108 passed；ruff / mypy / import-linter / alembic 全绿；真实 OpenCode Go 调研生成通过并落库（resultId/taskId 可查）；Web UI 浏览器端到端冒烟（登录 → 路由 → 名片 → 拜访 → 记录 → 调研/文案流式生成/详情/历史 → 模型选择 → 停止接收/后台完成 → API Key → 登出）通过；前端 Vitest 42 passed；网关 LLM 兜底、关键词检索、任务状态 SSE、Origin 校验与日志脱敏已覆盖；真实 fastembed（bge-small-zh 512）+ pgvector 索引/检索与调研历史 RAG 引用通过。未完成：全量网关 Pipeline（三响应模式/熔断/流式聚合）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额、视频 Web 页面、真实 SearXNG 冒烟（本机无 Docker/WSL）。
 
 > **v1.7 网关 Pipeline 验收记录（2026-12-02）**：pytest 123 passed；ruff / mypy / import-linter / alembic / OpenAPI 全绿；前端 lint/typecheck/Vitest 42/build 全绿；真实 HTTP 冒烟（mock LLM、fakeredis TCP 替代本机缺失的 Redis）覆盖 dispatch 的 research stream/async、query、sales、general、video、400 模式冲突、403 scope、401 认证与 `audit_log gateway.dispatch`。本机无真实 Redis，服务端冒烟使用 `fakeredis.TcpFakeServer` 临时替代，未改变产品代码。未做：多子流聚合、NL→销售执行、视频异步 Agent、真实 OpenCode dispatch 冒烟（可选）。
+> **2026-12-03 真实 Redis 复跑**：本机安装 Redis 8.12.0（Windows 服务 `Redis`，`127.0.0.1:6379`，无密码，AOF）后，`/ready` 的 db/redis/storage 全绿；dispatch HTTP 冒烟 35 项全通过（research stream/async、query、sales、general、video、400/403/401、`audit_log gateway.dispatch`）；Redis 中可见 `rt:*`、`rl:*`、`apikey:*` 键，生成并发槽 `gen:active:*` 已正常释放。
 
 ---
 

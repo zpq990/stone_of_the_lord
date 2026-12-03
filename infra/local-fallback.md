@@ -26,7 +26,9 @@ postgresql+asyncpg://postgres:<你的密码>@127.0.0.1:5432/stone_agent_dev
 
 ## 2. Redis
 
-任选其一：
+> **本机已安装（2026-12-03）**：Redis 8.12.0（社区构建 `redis-windows/redis-windows`，msys2 + `RedisService`），位于 `D:\env\redis`；Windows 服务名 `Redis`（开机自启、`LocalSystem`），监听 `127.0.0.1:6379`，**无密码**，AOF 持久化。验证：`D:\env\redis\redis-cli.exe ping` 返回 `PONG`。
+
+其他环境任选其一：
 
 - `winget install -e --id Memurai.MemuraiDeveloper`（Redis 兼容，开发免费；需要管理员权限）
 - WSL2 内 `apt install redis-server` 并 `redis-server --daemonize yes`
