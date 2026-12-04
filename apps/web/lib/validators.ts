@@ -141,6 +141,9 @@ export const VIDEO_AUDIO_MIMES = [
   "audio/aac",
 ];
 
+export const MAX_VIDEO_IMAGES = 10;
+export const AUTO_SELECT_IMAGE_COUNT = 5;
+
 export interface VideoFileLimits {
   maxImages?: number;
   maxImageBytes?: number;
@@ -153,7 +156,7 @@ export function validateVideoFiles(
   audio: File | null,
   limits: VideoFileLimits = {},
 ): string | null {
-  const maxImages = limits.maxImages ?? 10;
+  const maxImages = limits.maxImages ?? MAX_VIDEO_IMAGES;
   const maxImageBytes = limits.maxImageBytes ?? 20 * 1024 * 1024;
   const maxAudioBytes = limits.maxAudioBytes ?? 100 * 1024 * 1024;
   if (limits.requireImages !== false && images.length < 1) {
@@ -181,7 +184,7 @@ export function validateVideoFiles(
 
 export function validateMediaSelection(
   totalImages: number,
-  maxImages = 10,
+  maxImages = MAX_VIDEO_IMAGES,
 ): string | null {
   if (totalImages < 1) return "请至少选择或上传 1 张图片";
   if (totalImages > maxImages) return `最多选择 ${maxImages} 张图片`;

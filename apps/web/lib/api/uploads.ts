@@ -31,6 +31,18 @@ export function mergeMediaSelection({
   };
 }
 
+export function pickRecentMaterials(
+  items: FileMeta[],
+  excludedIds: Iterable<string>,
+  wanted: number,
+): FileMeta[] {
+  if (wanted <= 0) return [];
+  const excluded = new Set(excludedIds);
+  return items
+    .filter((item) => !excluded.has(item.id))
+    .slice(0, wanted);
+}
+
 export async function uploadMedia(
   client: ApiClient,
   images: File[],

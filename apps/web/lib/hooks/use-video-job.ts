@@ -8,7 +8,7 @@ import type {
   VideoJobDetail,
 } from "@/lib/api/aliases";
 import { isApiError } from "@/lib/api/client";
-import { uploadMedia } from "@/lib/api/uploads";
+import { mergeMediaSelection, uploadMedia } from "@/lib/api/uploads";
 import { useAuth } from "@/lib/auth/session";
 
 export type VideoSubmissionStage =
@@ -21,6 +21,8 @@ export interface VideoSubmissionInput {
   brief: string;
   images: File[];
   audio: File | null;
+  imageMaterialIds?: string[];
+  audioMaterialId?: string;
   model?: string;
 }
 
@@ -56,12 +58,18 @@ export function useVideoSubmission() {
     async (input: VideoSubmissionInput): Promise<VideoJobCreated | null> => {
       setError(null);
       try {
-        const { imageMaterialIds, audioMaterialId } = await uploadMedia(
+        const uploaded = await uploadMedia(
           client,
           input.images,
           input.audio,
           (next) => setStage(next),
         );
+        const { imageMaterialIds, audioMaterialId } = mergeMediaSelection({
+          libraryImageIds: input.imageMaterialIds,
+          uploadedImageIds: uploaded.imageMaterialIds,
+          libraryAudioId: input.audioMaterialId,
+          uploadedAudioId: uploaded.audioMaterialId,
+        });
 
         setStage("creating");
         const created = await client.post<VideoJobCreated>(
@@ -79,6 +87,9 @@ export function useVideoSubmission() {
         setError(toSubmissionError(caught));
         return null;
       } finally {
+        if (input.images.length > 0 || input.audio) {
+          void queryClient.invalidateQueries({ queryKey: ["materials"] });
+        }
         setStage("idle");
       }
     },

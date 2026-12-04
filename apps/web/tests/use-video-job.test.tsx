@@ -1,0 +1,60 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
+
+import { uploadMedia } from "@/lib/api/uploads";
+import { useVideoSubmission } from "@/lib/hooks/use-video-job";
+
+const { post } = vi.hoisted(() => ({ post: vi.fn() }));
+
+vi.mock("@/lib/auth/session", () => ({
+  useAuth: () => ({ client: { post } }),
+}));
+
+vi.mock("@/lib/api/uploads", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api/uploads")>();
+  return { ...actual, uploadMedia: vi.fn() };
+});
+
+function wrapperFor(queryClient: QueryClient) {
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+  };
+}
+
+describe("useVideoSubmission", () => {
+  it("merges library materials before uploaded material ids", async () => {
+    vi.mocked(uploadMedia).mockResolvedValue({
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: "upload-audio",
+    });
+    post.mockResolvedValue({ jobId: "job-1", taskId: "task-1" });
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const { result } = renderHook(() => useVideoSubmission(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      const created = await result.current.submit({
+        brief: "素材库复用",
+        images: [new File(["image"], "local.png", { type: "image/png" })],
+        audio: new File(["audio"], "local.mp3", { type: "audio/mpeg" }),
+        imageMaterialIds: ["library-1", "library-2"],
+        audioMaterialId: "library-audio",
+      });
+      expect(created).toEqual({ jobId: "job-1", taskId: "task-1" });
+    });
+
+    expect(post).toHaveBeenCalledWith("/api/v1/agents/video/jobs", {
+      brief: "素材库复用",
+      imageMaterialIds: ["library-1", "library-2", "upload-1"],
+      audioMaterialId: "library-audio",
+      model: undefined,
+    });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["materials"] });
+  });
+});

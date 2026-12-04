@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）已实现**：
 
 - 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.12）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与编排页复用**。
-- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕、Pillow 生成式数据卡片（`imageSource=generate`）、普通视频页复用素材库、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**。
+- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -534,7 +534,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/$RUN_ID/r
 - 自动化：`uv run pytest tests/integration/test_orchestration_runs.py -q`（13 个用例）。
 - 限制：取消依赖本进程内 runner/子任务映射；重启后无任务可取消，由 reconciliation 置 failed。
 
-### 2.15 素材库复用（v1.12）
+### 2.15 素材库复用（v1.12，普通视频页与编排页）
 
 ```bash
 # 1. 上传两张图 + 一段音频（复用 2.12 素材）
@@ -556,6 +556,12 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"brief":"素材库复用冒烟","customerCardIds":["'$CARD_ID'"],"imageMaterialIds":["'$ID1'"],"audioMaterialId":"'$AUDIO'"}'
 # 预期：202；轮询 completed；ffprobe 成片 h264 1280x720 + aac + ≈10s
+
+# 3b. 用素材库 ID 创建普通视频任务（同样不传 images 文件）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"素材库视频冒烟","imageMaterialIds":["'$ID1'","'$ID2'"],"audioMaterialId":"'$AUDIO'"}'
+# 预期：202；轮询 completed；ffprobe 成片 h264 + aac；首图方向跟随 ID1
 
 # 4. 错误/隔离
 curl -s "http://127.0.0.1:9560/api/v1/files?type=unknown" -H "Authorization: Bearer $TOKEN"  # 400
@@ -640,6 +646,11 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 40 | 点“自动选最近 5 张”且不重复选择 | 一键填充最近图片，总数不超过 10；无更多素材时提示 |
 | 41 | 仅用素材库图片 + 音频提交 | 不显示上传阶段，直接创建；详情成片正常；再打开弹窗保持已选 |
 | 42 | 先选素材库音频再上传本地音频（或反向） | 后选覆盖前选，最终只有一个音频 |
+| 43 | 普通视频页点“从素材库选择” | 弹窗显示历史图片网格；已选数量/上限正确；空库有引导；满 10 张时按钮禁用 |
+| 44 | 视频页选 2 张库图 + 上传 1 张本地图 | 列表库图在前、首图为库图第一张、计数 3/10、移除正常 |
+| 45 | 视频页点“自动选最近 5 张” | 排除已选、总数不超过 10；无更多素材时提示 |
+| 46 | 视频页仅用库图（可含库音频）提交 | 不显示“上传图片中…”，直接创建；详情成片正常，首图方向正确 |
+| 47 | 视频页先选库音频再选本地音频（或反向） | 后选覆盖，最终只保留一个；移除后回到静音提示 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -659,7 +670,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过
-- [ ] 素材库：`GET /files` 类型筛选/分页/隔离、仅用素材库 ID 创建编排与 ffprobe（第 2.15 部分）通过
+- [ ] 素材库：`GET /files` 类型筛选/分页/隔离、仅用素材库 ID 创建编排/视频任务与 ffprobe（第 2.15 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

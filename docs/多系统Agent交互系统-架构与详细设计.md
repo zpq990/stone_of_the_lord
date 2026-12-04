@@ -700,8 +700,8 @@ pgvector 索引更新 / 其它 Agent 响应 / 审计
 
 | 项 | 内容 |
 |---|---|
-| **职责** | 将用户上传的图片与配音合成为口播视频；v1.9 起可由编排引擎注入销售客户/拜访资料（仅影响脚本） |
-| **输入** | `brief`（主题/要求）+ 1–10 张图片（PNG/JPEG/WebP，单张 ≤20MB）+ 可选音频配音（MP3/WAV/M4A/OGG/FLAC/AAC，≤100MB）+ 可选模型 + 可选 `data_context`（编排注入的 `<sales_context>` 文本） |
+| **职责** | 将用户上传或从素材库复用的图片与配音合成为口播视频；v1.9 起可由编排引擎注入销售客户/拜访资料（仅影响脚本） |
+| **输入** | `brief`（主题/要求）+ 1–10 张图片（PNG/JPEG/WebP，单张 ≤20MB，本地上传或素材库已有 material）+ 可选音频配音（MP3/WAV/M4A/OGG/FLAC/AAC，≤100MB，本地上传或素材库已有 material）+ 可选模型 + 可选 `data_context`（编排注入的 `<sales_context>` 文本） |
 | **核心能力** | LLM 生成口播脚本（仅展示/复制）→ ffmpeg 合成 H.264+AAC MP4：分辨率/方向跟随首图（长边 ≤1920），其余图片等比缩放 + 黑边填充；有音频时时长跟随音频，无音频时每图 3 秒并混入静音 AAC；不烧字幕、不做 TTS |
 | **输出/回传** | `video_task`（进度/脚本/成片 key）+ `material`（成片，`agent_generated`）→ 数据底层 + `video_task.created/updated/completed` 事件 |
 | **读依赖** | 素材归属校验（`material` 表）；编排场景由编排服务读取客户/拜访并注入 `data_context` |
@@ -1382,8 +1382,8 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 - `GET /api/v1/files?type=image&limit=24`，`type ∈ image/audio/video/text/document`；非法类型 400。
 - 返回 `{items, nextCursor, hasMore}`；item 为 `{id,type,filename,mimeType,sizeBytes,checksum,source,downloadUrl,createdAt}`，`downloadUrl` 固定为 `/api/v1/files/{id}`（访问仍需 Bearer）。
-- 编排页用该接口选择已有图片/音频；图片按多次选择顺序提交，音频单选，与本地新上传二选一（后选覆盖）。
-- 自动选最近图片由 Web 端取第一页并填充，最多 5 张且总图片数不超过 10；后端仍按原有 1–10 张、归属、类型规则校验。
+- 普通视频页与编排页均用该接口选择已有图片/音频；图片按多次选择顺序提交，音频单选，与本地新上传二选一（后选覆盖）。
+- 两页共用同一套 Web 端媒体选择组件与 hook（库图在前、1–10 张、自动选最近 5 张）；后端仍按原有 1–10 张、归属、类型规则校验。
 
 **创建视频任务请求体**
 
@@ -2036,8 +2036,8 @@ stone-agent/
 
 - **后端**：新增 `GET /api/v1/files`（`type` 筛选、`limit/cursor` 分页、按创建时间倒序、复用 `DataLayerService` 用户隔离）；`FileMeta` 增加 `source` 与 `downloadUrl`，新增 `FileMetaPage`；上传/元数据响应同步返回新字段。
 - **前端**：新增 `MaterialPicker`（图片多选网格、音频单选列表、分页加载、数量上限）；编排页支持“从素材库选择”和“自动选最近 5 张”，素材与新上传图片按顺序合并（≤10），音频二选一；新增 `validateMediaSelection` 与 `mergeMediaSelection`，列表查询 `useMaterialsInfinite`。
-- **契约/测试**：OpenAPI 与前端类型重新生成；后端新增列表类型筛选、分页、用户隔离用例；前端新增素材选择/合并/弹窗用例（Vitest 62 passed）；真实冒烟用素材库 ID 直接创建编排并 ffprobe 成片（h264 1280×720 + aac + 10s）。
-- **后置（未做）**：Pillow 生成式数据卡片（`imageSource=generate`、封面 + 客户卡、CJK 字体探测、Pillow 直接依赖）；普通视频页复用素材库；删除/清理素材。
+- **增补（2026-12-04）**：普通视频页接入同一素材库能力；抽取 `useMediaSelection` 与 `MediaSelectionFields` 供两页共用，`VideoSubmissionInput` 增加 `imageMaterialIds/audioMaterialId`，上传后失效 `["materials"]` 缓存；补齐 `pickRecentMaterials` 与 hook/提交合并用例（Vitest 72 passed）。
+- **后置（未做）**：Pillow 生成式数据卡片（`imageSource=generate`、封面 + 客户卡、CJK 字体探测、Pillow 直接依赖）；删除/清理素材。
 
 ### v1.11（2026-12-03，编排任务纳入统一检索）
 
