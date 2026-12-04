@@ -19,7 +19,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.agents.copywriting.routes import router as copywriting_router
 from app.agents.generation import GenerationRunner
 from app.agents.research.routes import router as research_router
+from app.agents.sales.actions.pending import PendingActionStore
+from app.agents.sales.actions.planner import SalesActionPlanner
+from app.agents.sales.actions.routes import router as sales_actions_router
+from app.agents.sales.actions.service import SalesActionService
 from app.agents.sales.routes import router as sales_router
+from app.agents.sales.service import SalesAgentService
 from app.agents.tasks.routes import router as tasks_router
 from app.agents.tasks.routes import stream_router as task_stream_router
 from app.agents.video.renderer import build_video_renderer
@@ -207,6 +212,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             video_service=video_service,
             runner=orchestration_runner,
         )
+        sales_action_service = SalesActionService(
+            planner=SalesActionPlanner(
+                llm_client=llm_client,
+                registry=model_registry,
+                timeout_seconds=settings.sales_action_timeout_seconds,
+                max_tokens=settings.sales_action_max_tokens,
+                confidence_threshold=settings.sales_action_confidence_threshold,
+            ),
+            pending=PendingActionStore(
+                redis, settings.sales_action_pending_ttl_seconds
+            ),
+            sales=SalesAgentService(data_layer),
+        )
         classifier = None
         if settings.gateway_llm_fallback_enabled and llm_client is not None:
             classifier = LLMGatewayClassifier(
@@ -255,6 +273,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.video_service = video_service
         app.state.orchestration_runner = orchestration_runner
         app.state.orchestration_service = orchestration_service
+        app.state.sales_action_service = sales_action_service
         app.state.embedding_provider = embedding_provider
         app.state.vector_index = vector_index
         app.state.retrieval = retrieval
@@ -326,6 +345,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_internal_router)
     app.include_router(data_router)
     app.include_router(sales_router)
+    app.include_router(sales_actions_router)
     app.include_router(files_router)
     app.include_router(gateway_router)
     app.include_router(orchestration_router)

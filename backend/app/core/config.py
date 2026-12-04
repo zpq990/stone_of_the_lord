@@ -80,6 +80,13 @@ class Settings(BaseSettings):
     gateway_breaker_cooldown_seconds: float = Field(default=30.0, gt=0)
     gateway_breaker_half_open_probes: int = Field(default=1, ge=1)
 
+    # Natural-language sales actions
+    sales_action_max_tokens: int = Field(default=800, ge=1)
+    sales_action_timeout_seconds: float = Field(default=30.0, gt=0)
+    sales_action_confidence_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+    sales_action_pending_ttl_seconds: int = Field(default=600, ge=30)
+    sales_action_rate_limit_per_min: int = Field(default=20, ge=1)
+
     default_tenant_id: UUID = UUID(int=0)
     trace_header: str = "X-Trace-Id"
 

@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.12）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**。
-- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.13）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**。
+- **尚未实现**：多子流聚合、视频 TTS/字幕、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -571,6 +571,34 @@ curl -s "http://127.0.0.1:9560/api/v1/files?type=unknown" -H "Authorization: Bea
 - 自动化：`uv run pytest tests/integration/test_files.py -q`（列表筛选/分页/隔离）。
 - 真实冒烟脚本：`backend/.data/video-smoke/material_library_smoke.py`（上传 → 列表 → 仅用素材库 ID 创建编排 → ffprobe）。
 
+### 2.16 NL → 销售执行（v1.13）
+
+```bash
+# 1. 真实 LLM：查询（也可返回 needs_clarification）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/actions/plan \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"查一下张三","clientContext":{"timeZone":"Asia/Shanghai"}}'
+# 预期：200；status=completed（items 仅本人数据）或 needs_clarification
+
+# 2. 创建名片：plan -> needs_confirmation -> confirm
+PLAN=$(curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/actions/plan \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"给张三创建一张名片，公司是甲公司","clientContext":{"timeZone":"Asia/Shanghai"}}')
+# 预期：status=needs_confirmation；preview 含客户姓名/公司；记下 pendingActionId
+curl -s -X POST "http://127.0.0.1:9560/api/v1/agents/sales/actions/$ACTION_ID/confirm" \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: nl-card-1"
+# 预期：201 status=created；GET /agents/sales/cards 可见张三
+
+# 3. 重复/过期：同 Idempotency-Key 再 confirm -> 201 回放；换 key -> 409 action_expired
+#    删除 Redis key sales:action:<userId>:<actionId> 后 confirm -> 409
+
+# 4. 越权：用户 B 带用户 A 的 customerId plan -> needs_clarification；
+#    结构化为 A 的 customer 创建 visit/record -> 404
+```
+
+- 自动化：`uv run pytest tests/unit/test_sales_action_planner.py tests/integration/test_sales_actions.py -q`（解析/白名单/澄清/确认/过期/幂等/隔离），以及 `tests/integration/test_sales.py` 的归属校验用例。
+- 审计：`sales.action.plan/confirm/cancel`，meta 不含输入原文；写库另记 `data.write`。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -651,6 +679,12 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 45 | 视频页点“自动选最近 5 张” | 排除已选、总数不超过 10；无更多素材时提示 |
 | 46 | 视频页仅用库图（可含库音频）提交 | 不显示“上传图片中…”，直接创建；详情成片正常，首图方向正确 |
 | 47 | 视频页先选库音频再选本地音频（或反向） | 后选覆盖，最终只保留一个；移除后回到静音提示 |
+| 48 | 全局页输入“给张三创建一张名片，公司是甲公司” | 识别为销售 Agent 后自动显示“正在解析”；出现待确认预览（姓名/公司） |
+| 49 | 点“确认创建” | toast“客户名片已创建”，显示“查看详情”；名片列表出现张三 |
+| 50 | 输入“查一下张三” | 直接显示匹配客户列表，链接可进入名片详情；看不到他人数据 |
+| 51 | 存在两个同名客户时输入“拜访张三” | 显示候选客户按钮；选择一位后出现待确认预览 |
+| 52 | 在预览点“取消” | 显示“已取消该操作”，无新数据；再点确认不可用 |
+| 53 | 等待待确认动作过期后确认 / 重复确认 | 提示操作已过期或已执行，不产生重复数据 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -671,6 +705,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过
 - [ ] 素材库：`GET /files` 类型筛选/分页/隔离、仅用素材库 ID 创建编排/视频任务与 ffprobe（第 2.15 部分）通过
+- [ ] NL 销售执行：plan/confirm/cancel、澄清、过期、重复确认、跨用户 404、审计脱敏（第 2.16 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

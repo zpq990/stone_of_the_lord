@@ -25,6 +25,9 @@ import type {
   ResearchReportPage,
   RouteRequest,
   RouteResponse,
+  SalesActionConfirmResponse,
+  SalesActionPlanRequest,
+  SalesActionPlanResponse,
   TaskOut,
   VideoJobPage,
   VisitPlan,
@@ -305,6 +308,51 @@ export function useRoute() {
   return useMutation({
     mutationFn: (body: RouteRequest) =>
       client.post<RouteResponse>("/api/v1/gateway/route", body),
+  });
+}
+
+export function usePlanSalesAction() {
+  const { client } = useAuth();
+  return useMutation({
+    mutationFn: (body: SalesActionPlanRequest) =>
+      client.post<SalesActionPlanResponse>(
+        `${SALES}/actions/plan`,
+        body,
+      ),
+  });
+}
+
+export function useConfirmSalesAction() {
+  const { client } = useAuth();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ actionId }: { actionId: string }) =>
+      client.post<SalesActionConfirmResponse>(
+        `${SALES}/actions/${actionId}/confirm`,
+        {},
+        { idempotencyKey: newIdempotencyKey() },
+      ),
+    onSuccess: (result) => {
+      void queryClient.invalidateQueries({ queryKey: ["cards"] });
+      if (result.action === "create_visit") {
+        void queryClient.invalidateQueries({ queryKey: ["visits"] });
+      }
+      if (result.action === "create_record") {
+        void queryClient.invalidateQueries({ queryKey: ["records"] });
+        void queryClient.invalidateQueries({ queryKey: ["visits"] });
+      }
+    },
+  });
+}
+
+export function useCancelSalesAction() {
+  const { client } = useAuth();
+  return useMutation({
+    mutationFn: ({ actionId }: { actionId: string }) =>
+      client.post<{ status: string }>(
+        `${SALES}/actions/${actionId}/cancel`,
+        {},
+      ),
   });
 }
 

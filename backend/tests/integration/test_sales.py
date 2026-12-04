@@ -246,3 +246,56 @@ async def test_internal_search_api(env, create_user):
     )
     assert unsupported.status_code == 400
     assert unsupported.json()["code"] == "validation_error"
+
+
+async def test_visit_and_record_reject_other_users_customer(env, create_user, login):
+    await create_user("mia")
+    await create_user("nina")
+    mia_headers = {"Authorization": f"Bearer {(await login('mia'))['accessToken']}"}
+    nina_headers = {"Authorization": f"Bearer {(await login('nina'))['accessToken']}"}
+
+    card = (
+        await env.client.post(
+            "/api/v1/agents/sales/cards", headers=mia_headers, json={"name": "mia-card"}
+        )
+    ).json()
+
+    visit = await env.client.post(
+        "/api/v1/agents/sales/visits",
+        headers=nina_headers,
+        json={"customerId": card["id"], "plannedAt": "2026-12-09T10:00:00+08:00"},
+    )
+    assert visit.status_code == 404
+    assert visit.json()["code"] == "not_found"
+
+    record = await env.client.post(
+        "/api/v1/agents/sales/records",
+        headers=nina_headers,
+        json={"customerId": card["id"], "content": "越权记录"},
+    )
+    assert record.status_code == 404
+    assert record.json()["code"] == "not_found"
+
+    own_card = (
+        await env.client.post(
+            "/api/v1/agents/sales/cards", headers=nina_headers, json={"name": "nina-card"}
+        )
+    ).json()
+    mia_visit = (
+        await env.client.post(
+            "/api/v1/agents/sales/visits",
+            headers=mia_headers,
+            json={"customerId": card["id"], "plannedAt": "2026-12-09T10:00:00+08:00"},
+        )
+    ).json()
+    foreign_plan = await env.client.post(
+        "/api/v1/agents/sales/records",
+        headers=nina_headers,
+        json={
+            "customerId": own_card["id"],
+            "planId": mia_visit["id"],
+            "content": "借用他人计划",
+        },
+    )
+    assert foreign_plan.status_code == 404
+    assert foreign_plan.json()["code"] == "not_found"

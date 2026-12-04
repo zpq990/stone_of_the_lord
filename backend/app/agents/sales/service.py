@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from app.common.errors import ValidationError
 from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.data_layer.registry import FilterSet
@@ -56,6 +57,10 @@ class SalesAgentService:
     async def create_visit(
         self, principal: Principal, data: dict[str, Any], trace_id: str | None
     ) -> dict[str, Any]:
+        customer_id = data.get("customer_id")
+        if customer_id is None:
+            raise ValidationError("customerId is required")
+        await self.get_card(principal, customer_id)
         return await self._data_layer.create(
             "visit_plan", principal.tenant_id, principal.user_id, data, trace_id=trace_id
         )
@@ -93,6 +98,15 @@ class SalesAgentService:
     async def create_record(
         self, principal: Principal, data: dict[str, Any], trace_id: str | None
     ) -> dict[str, Any]:
+        customer_id = data.get("customer_id")
+        if customer_id is None:
+            raise ValidationError("customerId is required")
+        await self.get_card(principal, customer_id)
+        plan_id = data.get("plan_id")
+        if plan_id is not None:
+            visit = await self.get_visit(principal, plan_id)
+            if str(visit.get("customer_id")) != str(customer_id):
+                raise ValidationError("planId does not belong to customerId")
         return await self._data_layer.create(
             "visit_record", principal.tenant_id, principal.user_id, data, trace_id=trace_id
         )

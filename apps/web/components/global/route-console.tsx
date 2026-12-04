@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { ErrorState } from "@/components/common/error-state";
+import { SalesActionConsole } from "@/components/global/sales-action-console";
 import { useRoute } from "@/lib/api/queries";
 import {
   confidenceLabel,
@@ -48,6 +49,7 @@ const EXAMPLES = [
 
 export function RouteConsole() {
   const [lastInput, setLastInput] = useState("");
+  const [submissionSeq, setSubmissionSeq] = useState(0);
   const route = useRoute();
   const {
     register,
@@ -61,6 +63,7 @@ export function RouteConsole() {
 
   function onSubmit(values: RouteInputValues) {
     setLastInput(values.input.trim());
+    setSubmissionSeq((current) => current + 1);
     route.mutate({ input: values.input.trim() });
   }
 
@@ -139,6 +142,18 @@ export function RouteConsole() {
                 {intentDescription(result.intent)}
               </p>
             </div>
+            {result.intent === "sales" ? (
+              <div className="space-y-2 border-t pt-3">
+                <p className="text-xs font-medium text-muted-foreground">
+                  直接执行（写入前需确认）
+                </p>
+                <SalesActionConsole
+                  key={`${submissionSeq}-${lastInput}`}
+                  input={lastInput}
+                />
+                <p className="text-xs text-muted-foreground">或手动录入：</p>
+              </div>
+            ) : null}
             <IntentActions intent={result.intent} />
           </div>
         ) : null}

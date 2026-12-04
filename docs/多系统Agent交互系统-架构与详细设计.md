@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.12（素材库复用：文件列表、编排页选择历史图片/音频与自动选最近图片；生成式数据卡片后置）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试与素材库复用已落地**；多子流聚合、LangChain/搜索缓存、NL 销售执行、Pillow 数据卡片后置
+> 版本：v1.13（自然语言 → 销售执行：plan/confirm/cancel、Redis pending action、全局页内闭环）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用与 NL 销售执行已落地**；多子流聚合、LangChain/搜索缓存、Pillow 数据卡片后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -404,14 +404,14 @@ async def handle(request) -> Response:
 - `responseMode`：`auto | sync | stream | async`；与意图不兼容返回 400。
   - `research` / `copywriting`：默认 stream（转发子 Agent SSE），可 `async` 返回 `202 {taskId,statusUrl,streamUrl}`；不支持 sync。
   - `query`：sync，按 scope 合并销售名片关键词检索与历史 RAG 引用（具备 `sales:rw + video:rw` 时含编排任务）。
-  - `sales`：sync，返回 `needs_structured_request` + 结构化端点链接（不猜测自然语言写操作）。
+  - `sales`：sync，返回 `needs_structured_request` + 结构化端点链接（dispatch 本身不猜测自然语言写操作；交互式 NL 执行走 `/api/v1/agents/sales/actions/*`，见 §13.2）。
   - `general`：sync，`status=unrouted`。
   - `video`：仅 async（`auto`/`async` → 202 `{taskId,jobId,statusUrl,streamUrl,jobUrl}`；`sync`/`stream` → 400）。
   - `orchestration`：仅 async（202 `{taskId,runId,statusUrl,streamUrl,runUrl}`；需同时具备 `sales:rw + video:rw`；`sync`/`stream` → 400）。
 - 生成类 ASYNC 在进程内 drain 子流并继续落库；断连不取消 producer；视频与编排任务为进程内异步 runner（单 worker），重启后遗留 queued/running 置 failed，不自动恢复。
 - 每个 intent 一个内存熔断器，仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`；video / orchestration 不参与熔断。
 - 每次分发写 `audit_log gateway.dispatch`（intent/layer/mode/agent/status，不含输入原文）；service token 不允许调用。
-- 多子流聚合、NL→销售执行仍后置。
+- 多子流聚合仍后置；NL→销售执行已于 v1.13 以独立 plan/confirm 链路落地。
 
 ### 5.3 鉴权前置（阶段 1）
 
@@ -690,8 +690,8 @@ pgvector 索引更新 / 其它 Agent 响应 / 审计
 | 项 | 内容 |
 |---|---|
 | **职责** | 客户名片录入、拜访行程管理、拜访情况记录、开展计划 |
-| **输入** | 用户录入的名片（文本/图片 OCR）、行程安排、拜访反馈 |
-| **核心能力** | 名片 OCR/结构化、行程 CRUD、拜访记录、基于历史生成"开展计划"（下一步建议） |
+| **输入** | 用户录入的名片（文本/图片 OCR）、行程安排、拜访反馈；v1.13 起支持一句话自然语言（查询客户、建名片/拜访/记录） |
+| **核心能力** | 名片 OCR/结构化、行程 CRUD、拜访记录、基于历史生成"开展计划"（下一步建议）；**NL 动作规划 + 待确认执行**（LLM 仅抽取，服务端校验客户归属与字段，确认后才写库） |
 | **输出/回传** | `customer_card`、`visit_plan`、`visit_record` → 同步写入数据底层，成功后发布事件（索引/通知） |
 | **读依赖** | 从数据底层读取客户历史、拜访历史（生成计划时） |
 | **LLM 用法** | 名片字段抽取、拜访纪要摘要、"开展计划"生成 |
@@ -1321,7 +1321,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 - `intent` 缺省时自动路由；显式指定时 `layer=explicit`。`responseMode` 与意图不兼容返回 400。
 - `research` / `copywriting` + `stream` → 子 Agent SSE（meta/token/ping/done/error）；`async` → `202 {taskId, status:"running", statusUrl:"/api/v1/tasks/{id}", streamUrl:"/api/v1/stream/{id}", intent, layer, agent, mode}`；不支持 sync。
 - `query` + sync → `{intent, layer, mode:"sync", agent:"data", result:{cards, references, degraded}}`；按 scope（`sales:rw` / `research:rw` / `copywriting:rw`）过滤可查数据；`references[].entity` 可为 `orchestration_run`（需同时具备 `sales:rw + video:rw`）。
-- `sales` + sync → `{status:"needs_structured_request", links:{cards, visits, records}}`，每项含 `method/path/requiredScope`；不执行自然语言写操作。
+- `sales` + sync → `{status:"needs_structured_request", links:{cards, visits, records}}`，每项含 `method/path/requiredScope`；dispatch 不执行自然语言写操作，交互式执行走 `/agents/sales/actions/plan` → `confirm`。
 - `general` → `{status:"unrouted"}`。
 - `video` + `auto`/`async` → 202 `{taskId, jobId, status:"queued", statusUrl:"/api/v1/tasks/{taskId}", streamUrl:"/api/v1/stream/{taskId}", jobUrl:"/api/v1/agents/video/jobs/{jobId}", intent, layer, agent, mode:"async"}`；`sync`/`stream` → 400 `mode_not_supported`（allowed `["async"]`）；需要 `video:rw`。
 - `orchestration` + `auto`/`async` → 202 `{taskId, runId, status:"queued", statusUrl:"/api/v1/tasks/{taskId}", streamUrl:"/api/v1/stream/{taskId}", runUrl:"/api/v1/agents/orchestration/runs/{runId}", intent, layer, agent:"orchestration", mode:"async"}`；`sync`/`stream` → 400；需同时具备 `sales:rw + video:rw`。
@@ -1342,6 +1342,22 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 | PATCH | `/agents/sales/visits/{id}` | 更新行程状态 |
 | POST | `/agents/sales/records` | 创建拜访记录（201） |
 | GET | `/agents/sales/records` | 拜访记录列表（筛选 customer_id / visited_at 区间） |
+
+**自然语言销售动作（v1.13，需 `sales:rw`，service token 403）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/agents/sales/actions/plan` | 解析一句话为受白名单约束的动作；查询直接返回结果，写动作返回待确认预览 |
+| POST | `/agents/sales/actions/{id}/confirm` | 确认并执行（`Idempotency-Key`；201） |
+| POST | `/agents/sales/actions/{id}/cancel` | 取消待确认动作（200，幂等） |
+
+- 支持动作：`query_cards`、`create_card`、`create_visit`、`create_record`；更新/取消/删除/批量返回澄清，不执行。
+- `plan` 请求：`{"input": "...", "clientContext": {"customerId": "<可选>", "timeZone": "Asia/Shanghai"}}`。
+- 响应按 `status` 区分：`needs_confirmation`（`pendingActionId/expiresAt/preview[{label,value}]`）、`needs_clarification`（`message/candidates/questions`）、`completed`（`items`，查询直接完成）。
+- 客户解析：优先 `clientContext.customerId` 并校验归属；否则按姓名搜索，0 个提示未找到、多个返回候选（最多 5 个），不自动建客户。
+- pending action 存 Redis（`sales:action:{userId}:{actionId}`，默认 TTL 600s），confirm 用 `GETDEL` 原子消费；过期/已消费 409 `action_expired`，不存在/越权 404。
+- 写操作必须确认；预览由服务端生成（客户/时间/内容），不直接采用模型 summary；`plan` 默认每用户 20 次/分钟限流。
+- 审计：`sales.action.plan` / `sales.action.confirm` / `sales.action.cancel`，meta 不含输入原文与联系方式。
 
 **调研 / 文案（SSE）**
 
@@ -1974,7 +1990,7 @@ stone-agent/
 2.9 **v1.11 编排检索索引 ✅ 已完成（2026-12-03）**：`orchestration_run` 进入统一检索（brief + 客户/拜访摘要），网关 `query` 返回编排引用，`reindex_embeddings` 同步重建。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：编排数据素材/自动配图、多子流聚合、NL→销售执行、LangChain Tool/搜索缓存、视频增强（TTS/字幕）、队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：编排数据素材/自动配图、多子流聚合、LangChain Tool/搜索缓存、视频增强（TTS/字幕）、队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS → 字幕/分镜 → 数据底层素材挑选与编排）。
@@ -2031,6 +2047,15 @@ stone-agent/
 ---
 
 ## 22. 变更记录
+
+### v1.13（2026-12-04，NL → 销售执行）
+
+- **动作链路**：新增 `POST /api/v1/agents/sales/actions/plan|confirm|cancel`；LLM 仅输出受白名单约束的 JSON 草案，服务端校验动作/字段、解析客户归属与时间，写操作生成 Redis pending action（TTL 600s、GETDEL 原子消费、幂等键），确认后才落库。
+- **范围**：支持查询客户与创建名片/拜访计划/拜访记录；更新、取消、删除、批量、自动建客户明确不支持，返回澄清。
+- **安全**：`sales:rw` + service token 拒绝；客户候选不自动选择；跨用户 customerId 不泄露/不写入；plan 限流 20 次/分钟/用户；审计 `sales.action.plan/confirm/cancel` 不含原文。
+- **前置修复**：`create_visit/create_record` 增加 `customer_id`（及 `plan_id`）归属校验，跨用户创建由 FK 悬空变为 404。
+- **前端**：全局 Agent 识别为 sales 后自动解析并渲染预览/澄清/查询结果/创建结果，确认/取消在页内闭环；新增 `usePlanSalesAction` / `useConfirmSalesAction` / `useCancelSalesAction`。
+- **测试/契约**：后端新增规划器单测与 plan/confirm 集成测试（含过期、重复确认、跨用户、澄清）；前端新增 hook 与执行面板测试（Vitest 79 passed）；OpenAPI 与前端类型已重新生成。
 
 ### v1.12（2026-12-03，素材库复用）
 
@@ -2152,4 +2177,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.12）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引与素材库复用已实现并验收，下一步为 Pillow 生成式数据卡片、多子流与队列能力。*
+*本文档为整合版架构与详细设计稿（v1.13）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用与 NL 销售执行已实现并验收，下一步为 Pillow 生成式数据卡片、多子流与队列能力。*

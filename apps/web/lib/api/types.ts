@@ -160,6 +160,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agents/sales/actions/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Plan Action */
+        post: operations["plan_action_api_v1_agents_sales_actions_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/sales/actions/{action_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Action */
+        post: operations["cancel_action_api_v1_agents_sales_actions__action_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/sales/actions/{action_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Action */
+        post: operations["confirm_action_api_v1_agents_sales_actions__action_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents/sales/cards": {
         parameters: {
             query?: never;
@@ -1365,6 +1416,107 @@ export interface components {
             /** Matched */
             matched?: string | null;
         };
+        /** SalesActionCancelResponse */
+        SalesActionCancelResponse: {
+            /**
+             * Message
+             * @default 已取消该操作
+             */
+            message: string;
+            /**
+             * Status
+             * @default cancelled
+             * @constant
+             */
+            status: "cancelled";
+        };
+        /** SalesActionCandidate */
+        SalesActionCandidate: {
+            /** Company */
+            company?: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Title */
+            title?: string | null;
+        };
+        /** SalesActionClientContext */
+        SalesActionClientContext: {
+            /** Customerid */
+            customerId?: string | null;
+            /** Timezone */
+            timeZone?: string | null;
+        };
+        /** SalesActionConfirmResponse */
+        SalesActionConfirmResponse: {
+            /** Action */
+            action: string;
+            /** Entity */
+            entity: {
+                [key: string]: unknown;
+            };
+            /** Links */
+            links?: {
+                [key: string]: string;
+            };
+            /** Message */
+            message: string;
+            /**
+             * Status
+             * @default created
+             * @constant
+             */
+            status: "created";
+        };
+        /** SalesActionPlanRequest */
+        SalesActionPlanRequest: {
+            clientContext?: components["schemas"]["SalesActionClientContext"] | null;
+            /** Input */
+            input: string;
+        };
+        /** SalesActionPlanResponse */
+        SalesActionPlanResponse: {
+            /** Action */
+            action?: string | null;
+            /** Actionlabel */
+            actionLabel?: string | null;
+            /** Candidates */
+            candidates?: components["schemas"]["SalesActionCandidate"][];
+            /** Expiresat */
+            expiresAt?: string | null;
+            /** Items */
+            items?: components["schemas"]["CustomerCardOut"][];
+            /** Links */
+            links?: {
+                [key: string]: string;
+            };
+            /** Message */
+            message?: string | null;
+            /** Pendingactionid */
+            pendingActionId?: string | null;
+            /** Preview */
+            preview?: components["schemas"]["SalesActionPreviewItem"][];
+            /** Questions */
+            questions?: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "needs_confirmation" | "needs_clarification" | "completed";
+            /** Summary */
+            summary?: string | null;
+        };
+        /** SalesActionPreviewItem */
+        SalesActionPreviewItem: {
+            /** Label */
+            label: string;
+            /** Value */
+            value: string;
+        };
         /** SearchRequest */
         SearchRequest: {
             /** Cursor */
@@ -2174,6 +2326,101 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResearchReportOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    plan_action_api_v1_agents_sales_actions_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SalesActionPlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SalesActionPlanResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_action_api_v1_agents_sales_actions__action_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                action_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SalesActionCancelResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_action_api_v1_agents_sales_actions__action_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                action_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SalesActionConfirmResponse"];
                 };
             };
             /** @description Validation Error */

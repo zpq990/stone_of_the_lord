@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排（含取消/重试/自动重试、检索索引与素材库复用）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行（含取消/重试/自动重试、检索索引与素材库复用）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.12）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.13）。
 
 ## 目录
 
@@ -107,7 +107,7 @@ stone models list
 
 ## Web UI（Next.js，端口 3000）
 
-已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音**上传或从素材库复用**、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），图片/音频可从本地上传或**直接复用素材库**（支持一键选最近 5 张），创建编排任务；详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
+已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。全局 Agent 识别为销售意图后会**自动解析一句话并展示待确认预览**：可查询客户，或确认后创建名片/拜访计划/拜访记录；多个同名客户会给出候选，过期或重复确认有明确提示。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音**上传或从素材库复用**、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），图片/音频可从本地上传或**直接复用素材库**（支持一键选最近 5 张），创建编排任务；详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
 
 ```bash
 cd apps/web
@@ -234,6 +234,30 @@ curl -s "http://127.0.0.1:9560/api/v1/files?type=image&limit=24" -H "Authorizati
 - 图片顺序即画面顺序，素材库图片排在本地新上传之前；音频二选一，后选覆盖。
 - 仅用素材库素材即可提交，无需再上传文件；上传成功后素材会进入素材库。
 - 列表 `downloadUrl` 为 `/api/v1/files/{id}`，展示时仍需携带 Bearer。
+
+## 自然语言销售执行
+
+全局 Agent 识别为「销售」后，会调用执行链路把一句话解析成受白名单约束的动作；**写操作先返回预览，确认后才落库**。需要 `sales:rw`。
+
+```bash
+# 1. 解析（查询会直接返回结果；写操作返回待确认预览）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/actions/plan \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"下周三上午十点去拜访张三，聊续约","clientContext":{"timeZone":"Asia/Shanghai"}}'
+# -> {status:"needs_confirmation", pendingActionId, summary, preview:[{label,value}], expiresAt}
+#    或 {status:"needs_clarification", message, candidates:[...]}
+#    或 {status:"completed", action:"query_cards", items:[...]}
+
+# 2. 确认执行（10 分钟内有效；幂等键防重复）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/actions/<pendingActionId>/confirm \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)"
+# -> 201 {status:"created", action, message, entity, links}
+```
+
+- 首版支持：查询客户、创建客户名片、创建拜访计划、创建拜访记录；更新/取消/删除/批量操作不执行，返回澄清。
+- 客户按姓名搜索：找不到会提示；多个同名返回候选，由用户选择后重新解析，不自动猜测或自动建客户。
+- 待确认动作存 Redis（默认 TTL 600s）；过期/已确认返回 409 `action_expired`，不存在/越权 404。
+- 审计记录 `sales.action.plan/confirm/cancel`，不写输入原文与联系方式。
 
 ## 跨 Agent 编排：数据 → 视频
 

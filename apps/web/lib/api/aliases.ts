@@ -58,6 +58,13 @@ export type SourceCustomer = Schemas["SourceCustomerOut"];
 export type SourceVisit = Schemas["SourceVisitOut"];
 
 export type VisitStatus = "planned" | "visited" | "cancelled";
+
+export type SalesActionPlanRequest = Schemas["SalesActionPlanRequest"];
+export type SalesActionPlanResponse = Schemas["SalesActionPlanResponse"];
+export type SalesActionConfirmResponse = Schemas["SalesActionConfirmResponse"];
+export type SalesActionCancelResponse = Schemas["SalesActionCancelResponse"];
+export type SalesActionPreviewItem = Schemas["SalesActionPreviewItem"];
+export type SalesActionCandidate = Schemas["SalesActionCandidate"];
 export type Intent =
   | "sales"
   | "research"

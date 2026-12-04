@@ -11,6 +11,10 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.generation import GenerationRunner
+from app.agents.sales.actions.pending import PendingActionStore
+from app.agents.sales.actions.planner import SalesActionPlanner
+from app.agents.sales.actions.service import SalesActionService
+from app.agents.sales.service import SalesAgentService
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.service import VideoService
 from app.auth.crypto import hash_password
@@ -93,6 +97,19 @@ async def env(app) -> AsyncIterator[TestEnv]:
         )
         app.state.llm_client = MockLLMClient()
         app.state.search_provider = MockSearchProvider()
+        app.state.sales_action_service = SalesActionService(
+            planner=SalesActionPlanner(
+                llm_client=app.state.llm_client,
+                registry=app.state.model_registry,
+                timeout_seconds=settings.sales_action_timeout_seconds,
+                max_tokens=settings.sales_action_max_tokens,
+                confidence_threshold=settings.sales_action_confidence_threshold,
+            ),
+            pending=PendingActionStore(
+                fake_redis, settings.sales_action_pending_ttl_seconds
+            ),
+            sales=SalesAgentService(app.state.data_layer),
+        )
         app.state.generation_runner = GenerationRunner(
             settings=settings,
             redis=fake_redis,
