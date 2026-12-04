@@ -81,18 +81,37 @@ class GenerationSlot:
             logger.warning("failed to release generation slot", exc_info=True)
 
 
-async def acquire_generation_slot(redis: Redis, *, key: str, limit: int) -> GenerationSlot:
-    """Increment a Redis counter and return a release-once slot."""
-    count = await redis.incr(key)
+async def acquire_generation_slots(
+    redis: Redis, *, key: str, limit: int, count: int
+) -> list[GenerationSlot]:
+    """Reserve ``count`` slots atomically and return independent leases.
+
+    A single ``INCRBY`` makes aggregate starts all-or-nothing: either every
+    child gets a slot or none of them starts. Each returned slot releases one
+    unit, so a fast child cannot free the whole reservation early.
+    """
+    if count < 1:
+        return []
+    total = await redis.incrby(key, count)
     await redis.expire(key, 3600)
-    if count > limit:
-        await redis.decr(key)
+    if total > limit:
+        await redis.decrby(key, count)
         raise RateLimited(
             "Too many concurrent generations",
-            details={"limit": limit},
+            details={
+                "required": count,
+                "active": max(0, total - count),
+                "limit": limit,
+            },
             headers={"Retry-After": "30"},
         )
-    return GenerationSlot(redis=redis, key=key)
+    return [GenerationSlot(redis=redis, key=key) for _ in range(count)]
+
+
+async def acquire_generation_slot(redis: Redis, *, key: str, limit: int) -> GenerationSlot:
+    """Increment a Redis counter and return a release-once slot."""
+    slots = await acquire_generation_slots(redis, key=key, limit=limit, count=1)
+    return slots[0]
 
 
 @dataclass(frozen=True)
@@ -143,6 +162,14 @@ class GenerationRunner:
             self.redis,
             key=f"gen:active:{principal.user_id}",
             limit=self.settings.generation_max_concurrent,
+        )
+
+    async def acquire_slots(self, principal: Principal, count: int) -> list[GenerationSlot]:
+        return await acquire_generation_slots(
+            self.redis,
+            key=f"gen:active:{principal.user_id}",
+            limit=self.settings.generation_max_concurrent,
+            count=count,
         )
 
     async def create_task(

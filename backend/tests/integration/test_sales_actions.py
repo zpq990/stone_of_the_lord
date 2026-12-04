@@ -17,9 +17,7 @@ def _auth(tokens: dict[str, Any]) -> dict[str, str]:
 
 
 async def _create_card(client, headers: dict[str, str], name: str) -> dict[str, Any]:
-    response = await client.post(
-        "/api/v1/agents/sales/cards", headers=headers, json={"name": name}
-    )
+    response = await client.post("/api/v1/agents/sales/cards", headers=headers, json={"name": name})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -270,19 +268,13 @@ async def test_double_confirm_and_idempotent_replay(env, create_user, login) -> 
     ).json()
     url = f"/api/v1/agents/sales/actions/{planned['pendingActionId']}/confirm"
 
-    first = await env.client.post(
-        url, headers={**headers, "Idempotency-Key": "same-key"}
-    )
-    replay = await env.client.post(
-        url, headers={**headers, "Idempotency-Key": "same-key"}
-    )
+    first = await env.client.post(url, headers={**headers, "Idempotency-Key": "same-key"})
+    replay = await env.client.post(url, headers={**headers, "Idempotency-Key": "same-key"})
     assert first.status_code == 201
     assert replay.status_code == 201
     assert first.json() == replay.json()
 
-    second = await env.client.post(
-        url, headers={**headers, "Idempotency-Key": "another-key"}
-    )
+    second = await env.client.post(url, headers={**headers, "Idempotency-Key": "another-key"})
     assert second.status_code == 409
     assert second.json()["code"] == "action_expired"
 

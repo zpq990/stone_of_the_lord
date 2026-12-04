@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.13（自然语言 → 销售执行：plan/confirm/cancel、Redis pending action、全局页内闭环）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用与 NL 销售执行已落地**；多子流聚合、LangChain/搜索缓存、Pillow 数据卡片后置
+> 版本：v1.14（多子流聚合：aggregate 响应模式、同连接多 stream 标记、槽位预占与部分启动语义）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行与多子流聚合已落地**；LangChain/搜索缓存、Pillow 数据卡片后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -411,7 +411,7 @@ async def handle(request) -> Response:
 - 生成类 ASYNC 在进程内 drain 子流并继续落库；断连不取消 producer；视频与编排任务为进程内异步 runner（单 worker），重启后遗留 queued/running 置 failed，不自动恢复。
 - 每个 intent 一个内存熔断器，仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`；video / orchestration 不参与熔断。
 - 每次分发写 `audit_log gateway.dispatch`（intent/layer/mode/agent/status，不含输入原文）；service token 不允许调用。
-- 多子流聚合仍后置；NL→销售执行已于 v1.13 以独立 plan/confirm 链路落地。
+- 多子流聚合已于 v1.14 落地：`responseMode="aggregate"` + `intents` 并行启动 research/copywriting，同一条 SSE 按 `stream_id` 标记；NL→销售执行已于 v1.13 以独立 plan/confirm 链路落地。
 
 ### 5.3 鉴权前置（阶段 1）
 
@@ -568,8 +568,9 @@ def route(user_input: str) -> Intent:
 > 事件总线 M0 为进程内实现，M2 换 NATS。
 
 - **多流汇聚**：一个任务可能产生多个子流（如"取数 → 写脚本 → 生成"），网关按 `task_id` 汇聚成单条 SSE。
+- **并行子 Agent token 聚合（v1.14）**：`POST /api/v1/gateway/dispatch` 传 `responseMode="aggregate"` + `intents`（当前支持 research + copywriting），网关并行启动多个子 Agent，把各自的 token 按 `stream_id` 标记后写入同一条 SSE；子流结束发 `stream_done` / `stream_error`，全部结束后发一次 `done`。每个子流仍有自己的 `agent_task`、`/api/v1/tasks/{id}` 与结果端点，作为后续“多连接独立结果”的扩展缝。聚合不新增父任务/表。
 - **心跳保活**：无数据时每 15s 发 `: ping`，防代理/浏览器断连。
-- **背压**：下游生产快于客户端消费时，网关缓冲或丢弃可丢失的进度（保留关键状态）。
+- **背压**：下游生产快于客户端消费时，网关缓冲或丢弃可丢失的进度（保留关键状态）；聚合器每路最多保留 1 个待处理帧，不引入额外队列。
 - **客户端断连**：取消该通道订阅，**任务继续跑**，结果落库后可查（不因断连丢失工作）。
 
 > SSE 帧格式（`meta/token/ping/done/error`）、落库时机与断连语义见 §13.6。
@@ -1671,6 +1672,35 @@ data: {"code":"upstream_timeout","message":"模型响应超时","retryable":true
 - **认证**：Web 端使用 `fetch` + `ReadableStream`（可带 `Authorization` 头），**不使用 EventSource**；CLI 使用流式 HTTP 客户端。
 - **并发限制**：每用户同时进行的 SSE 生成任务默认上限 2，超出返回 `429`。
 
+**聚合帧（v1.14，`responseMode="aggregate"`）**
+
+```text
+event: meta
+data: {"mode":"aggregate","streams":[{"stream_id":"research","agent":"research","task_id":"...","model":"...","status":"running"}, ...]}
+
+event: token
+data: {"stream_id":"research","agent":"research","delta":"调研","index":0}
+
+event: stream_done
+data: {"stream_id":"research","agent":"research","task_id":"...","result_id":"...","finish_reason":"stop","search_degraded":false,"retrieval_degraded":false}
+
+event: stream_error
+data: {"stream_id":"copywriting","agent":"copywriting","task_id":"...","code":"upstream_error","message":"...","retryable":true}
+
+event: done
+data: {"mode":"aggregate","status":"completed|partial|failed","streams":[{"stream_id":"research","status":"completed","task_id":"...","result_id":"..."}, ...]}
+```
+
+规则：
+
+- 子流 `meta` / `ping` 不透传；聚合层发自己的 `meta` 与 `ping`。子流 `ping` 会折算为聚合 `ping`。
+- 子流 `done` / `error` 只转成 `stream_done` / `stream_error`，**不会**作为顶层 `done` / `error` 提前结束连接；客户端（`apps/web/lib/api/client.ts`）把顶层 `error` 视为致命错误。
+- 只有全部子流结束后才发最终 `done`；`status=partial` 表示部分成功，`failed` 表示全部失败。正常聚合不会在流内发顶层 `error`。
+- 一个子流启动失败但另一个已启动时，`meta` 中该流 `status="failed"`，紧跟一条 `stream_error`，其他流继续；所有子流都启动失败才在建流前返回 JSON 错误。
+- 并发：聚合请求一次性预占 N 个 `gen:active:{user_id}` 槽位（`INCRBY`，超限回滚并 429），避免第二路启动失败后第一路变成不可见后台任务。默认上限 2，即两路聚合刚好占满；已有生成任务时会 429。
+- 断连：关闭聚合流会关闭各子流的消费者，但 producer 继续生成/落库；可用 `meta`/`done` 中的子 `task_id` 通过 `/api/v1/tasks/{id}` 或结果端点找回。
+- 审计：整个聚合请求只写一条 `gateway.dispatch`（`intent=aggregate`、`mode=aggregate`），不按子流重复审计。
+
 ---
 
 ## 14. 关键时序图
@@ -2048,6 +2078,14 @@ stone-agent/
 
 ## 22. 变更记录
 
+### v1.14（2026-12-04，多子流聚合）
+
+- **协议**：`DispatchRequest` 增加 `intents` 与 `responseMode="aggregate"`；一次请求并行启动 research + copywriting。单 SSE 帧用 `stream_id`/`agent` 标记，新增 `stream_done` / `stream_error`，全部结束后只发一次 `done{status: completed|partial|failed}`；子流失败不会作为顶层 `error` 中断连接。
+- **后端**：新增 `app/orchestration/aggregate.py::merge_streams`，每路最多挂一个待处理 `anext`，无额外队列；`DispatchOutcome` 携带 `task_id`；聚合只写一条 `gateway.dispatch` 审计。新增 `acquire_generation_slots`（`INCRBY` 预占 N 个独立槽位，超限回滚），research/copywriting 的 `create_stream` 支持传入槽位；第二个子流启动失败时不再整体中止，而是作为 `stream_error` 返回，避免已启动子流不可见。子流启动前仍做 scope/模型/payload/熔断/容量预检。
+- **边界**：只支持两个可流式意图（research、copywriting），不做 LLM 自动拆解；聚合不创建父任务/表，断连后通过各子流 `agent_task` 与结果端点找回；两路共享同一 `input`，copywriting 仍截取前 64 字作 purpose。
+- **前端**：全局 Agent 页新增「多 Agent 并行」面板（一个输入、两个勾选项、两栏流式结果）；新增纯 reducer `aggregate-state.ts`、`useAggregateGeneration`、`AggregateConsole`；停止时标记 `detached` 并提示后台继续。
+- **测试/契约**：后端新增 merge 单测与聚合集成测试（成功、部分失败、启动失败、scope、熔断、容量、断连、审计；pytest 201 passed）；前端新增 reducer/hook/面板测试（Vitest 94 passed）；OpenAPI 与前端类型已重新生成。
+
 ### v1.13（2026-12-04，NL → 销售执行）
 
 - **动作链路**：新增 `POST /api/v1/agents/sales/actions/plan|confirm|cancel`；LLM 仅输出受白名单约束的 JSON 草案，服务端校验动作/字段、解析客户归属与时间，写操作生成 Redis pending action（TTL 600s、GETDEL 原子消费、幂等键），确认后才落库。
@@ -2177,4 +2215,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.13）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用与 NL 销售执行已实现并验收，下一步为 Pillow 生成式数据卡片、多子流与队列能力。*
+*本文档为整合版架构与详细设计稿（v1.14）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行与多子流聚合已实现并验收，下一步为 Pillow 生成式数据卡片、LangChain/搜索缓存与队列能力。*

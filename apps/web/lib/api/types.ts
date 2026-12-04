@@ -1011,6 +1011,8 @@ export interface components {
             input: string;
             /** Intent */
             intent?: string | null;
+            /** Intents */
+            intents?: string[] | null;
             /** Payload */
             payload?: {
                 [key: string]: unknown;
@@ -1020,7 +1022,7 @@ export interface components {
              * @default auto
              * @enum {string}
              */
-            responseMode: "auto" | "sync" | "stream" | "async";
+            responseMode: "auto" | "sync" | "stream" | "async" | "aggregate";
         };
         /** FileMeta */
         FileMeta: {

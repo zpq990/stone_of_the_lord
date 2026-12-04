@@ -8,7 +8,12 @@ from typing import Any
 
 from app.agents.copywriting.prompts import build_messages
 from app.agents.copywriting.schemas import CopywritingRequest
-from app.agents.generation import GenerationRunner, GenerationSpec, prime_stream
+from app.agents.generation import (
+    GenerationRunner,
+    GenerationSlot,
+    GenerationSpec,
+    prime_stream,
+)
 from app.common.principal import Principal
 from app.core.config import Settings
 from app.data_layer.service import DataLayerService
@@ -41,10 +46,14 @@ class CopywritingService:
         principal: Principal,
         request: CopywritingRequest,
         trace_id: str | None,
+        *,
+        slot: GenerationSlot | None = None,
     ) -> tuple[str, AsyncIterator[str]]:
         model = self.validate_model(request.model)
         self.runner.require_llm()
-        slot = await self.runner.acquire_slot(principal)
+        owned_slot = slot is None
+        if slot is None:
+            slot = await self.runner.acquire_slot(principal)
         query = " ".join(
             part for part in (request.purpose, request.style or "", request.audience or "") if part
         )
@@ -150,7 +159,8 @@ class CopywritingService:
         try:
             task = await self.runner.create_task(principal, spec, model, trace_id)
         except Exception:
-            await slot.release()
+            if owned_slot:
+                await slot.release()
             raise
         return (
             str(task["id"]),

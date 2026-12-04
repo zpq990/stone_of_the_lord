@@ -599,6 +599,36 @@ curl -s -X POST "http://127.0.0.1:9560/api/v1/agents/sales/actions/$ACTION_ID/co
 - 自动化：`uv run pytest tests/unit/test_sales_action_planner.py tests/integration/test_sales_actions.py -q`（解析/白名单/澄清/确认/过期/幂等/隔离），以及 `tests/integration/test_sales.py` 的归属校验用例。
 - 审计：`sales.action.plan/confirm/cancel`，meta 不含输入原文；写库另记 `data.write`。
 
+### 2.17 多子流聚合（v1.14）
+
+```bash
+# 1. 成功聚合：一条请求并行跑调研 + 文案
+curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"AI CRM 市场趋势，写一条朋友圈新品文案","responseMode":"aggregate","intents":["research","copywriting"],"payload":{"useSearch":false}}'
+# 预期：首帧 meta.mode=aggregate，streams 含两路 task_id；token 帧带 stream_id；
+#       两路 stream_done（含 result_id）；最后只有一条 done，status=completed
+# 用两个 result_id 分别 GET /api/v1/agents/research/{id} 与 /api/v1/agents/copywriting/{id} -> 200
+# 用两个 task_id GET /api/v1/tasks/{id} -> completed
+
+# 2. 校验：少于 2 个/重复/非流式 intent、aggregate + intent、非 aggregate 带 intents -> 400
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"调研并写文案","responseMode":"aggregate","intents":["research"]}'
+# 预期：400 validation_error
+
+# 3. 权限：只有 research:rw 的 API Key -> 403（required copywriting:rw）；service token -> 403
+# 4. 容量：先占满 gen:active:<userId> 两槽，再聚合 -> 429 rate_limited（details required/active/limit）
+# 5. 断连：流式途中 Ctrl+C；随后 task 端点仍 completed，结果端点可查，gen:active 归零
+```
+
+- 预期协议细节：
+  - 子流失败只发 `stream_error`，绝不发顶层 `error`（前端 `client.stream` 会把顶层 error 当致命错误）；另一路继续，最终 `done.status=partial`。
+  - 启动阶段失败（scope/模型/payload/熔断/容量）在建流前返回 JSON；若一个子流已启动、另一个启动失败，SSE 仍建立，失败路在 `meta` 中标 `status=failed` 并立即 `stream_error`。
+  - `gateway.dispatch` 整条聚合只审计一次，meta.intent=aggregate、meta.mode=aggregate；`gen:active:<userId>` 最终为 0/不存在。
+- 自动化：`uv run pytest tests/unit/test_aggregate_merge.py tests/integration/test_gateway_aggregate.py -q`（合并器、成功/部分失败/启动失败/scope/熔断/容量/断连/审计）。
+- 注意：默认 `generation_max_concurrent=2`，两路聚合会占满并发；先停掉其他生成任务再验证。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -685,6 +715,10 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 51 | 存在两个同名客户时输入“拜访张三” | 显示候选客户按钮；选择一位后出现待确认预览 |
 | 52 | 在预览点“取消” | 显示“已取消该操作”，无新数据；再点确认不可用 |
 | 53 | 等待待确认动作过期后确认 / 重复确认 | 提示操作已过期或已执行，不产生重复数据 |
+| 54 | 全局页「多 Agent 并行」输入主题，勾选调研 + 文案 → 并行生成 | 两栏同时流式增长；各自状态徽标/任务短 ID 正常；完成后两栏出现“查看结果” |
+| 55 | 只勾选 1 项 / 不输入主题 | “至少选择两项”提示；开始按钮禁用；不发请求 |
+| 56 | 并行生成中点击“停止接收” | 两栏变“后台继续”，出现“已停止接收”提示与调研/文案历史入口；后台任务最终可在历史看到 |
+| 57 | 模拟单路失败（如停掉一个模型/只给单边 scope） | 失败栏显示错误，另一栏继续完成；整体不因单路失败中断 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -706,6 +740,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过
 - [ ] 素材库：`GET /files` 类型筛选/分页/隔离、仅用素材库 ID 创建编排/视频任务与 ffprobe（第 2.15 部分）通过
 - [ ] NL 销售执行：plan/confirm/cancel、澄清、过期、重复确认、跨用户 404、审计脱敏（第 2.16 部分）通过
+- [ ] 多子流聚合：aggregate 双流、stream_done/stream_error、部分失败、槽位预占、单条审计、断连继续（第 2.17 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

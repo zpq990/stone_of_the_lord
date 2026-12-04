@@ -817,6 +817,20 @@
             ],
             "title": "Intent"
           },
+          "intents": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intents"
+          },
           "payload": {
             "additionalProperties": true,
             "title": "Payload",
@@ -828,7 +842,8 @@
               "auto",
               "sync",
               "stream",
-              "async"
+              "async",
+              "aggregate"
             ],
             "title": "Responsemode",
             "type": "string"

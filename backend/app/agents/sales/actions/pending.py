@@ -21,9 +21,7 @@ class PendingActionStore:
     def _key(user_id: UUID, action_id: UUID) -> str:
         return f"sales:action:{user_id}:{action_id}"
 
-    async def create(
-        self, user_id: UUID, payload: dict[str, Any]
-    ) -> tuple[UUID, datetime]:
+    async def create(self, user_id: UUID, payload: dict[str, Any]) -> tuple[UUID, datetime]:
         action_id = new_uuid7()
         expires_at = datetime.now(UTC) + timedelta(seconds=self._ttl_seconds)
         body = {**payload, "createdAt": datetime.now(UTC).isoformat()}

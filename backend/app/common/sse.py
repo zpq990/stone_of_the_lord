@@ -28,6 +28,32 @@ def encode_event(event: SSEEvent) -> str:
     return encode_sse(event.event, event.data)
 
 
+def parse_sse_frame(chunk: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse one encoded SSE frame into ``(event, data)``.
+
+    Returns ``None`` when the chunk has no ``event`` line. Non-JSON data is
+    treated as an empty payload so callers can still inspect the event name.
+    """
+    event: str | None = None
+    data: str | None = None
+    for line in chunk.splitlines():
+        if line.startswith("event:"):
+            event = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            data = line[len("data:") :].strip()
+    if event is None:
+        return None
+    payload: dict[str, Any] = {}
+    if data:
+        try:
+            parsed = json.loads(data)
+        except (TypeError, ValueError):
+            parsed = {}
+        if isinstance(parsed, dict):
+            payload = parsed
+    return event, payload
+
+
 async def heartbeat(interval: float = 15.0) -> AsyncIterator[str]:
     while True:
         yield encode_sse("ping", {})

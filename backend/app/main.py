@@ -220,9 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 max_tokens=settings.sales_action_max_tokens,
                 confidence_threshold=settings.sales_action_confidence_threshold,
             ),
-            pending=PendingActionStore(
-                redis, settings.sales_action_pending_ttl_seconds
-            ),
+            pending=PendingActionStore(redis, settings.sales_action_pending_ttl_seconds),
             sales=SalesAgentService(data_layer),
         )
         classifier = None

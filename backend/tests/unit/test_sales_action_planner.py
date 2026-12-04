@@ -88,9 +88,7 @@ async def test_planner_parses_action_and_keeps_untrusted_input_wrapped() -> None
 
 
 async def test_planner_unknown_action_becomes_unsupported() -> None:
-    llm = FakeLLM(
-        [json.dumps({"action": "delete_card", "confidence": 0.9, "fields": {}})]
-    )
+    llm = FakeLLM([json.dumps({"action": "delete_card", "confidence": 0.9, "fields": {}})])
     planned = await _planner(llm).plan("删除张三", None)
     assert planned.action == "unsupported"
 

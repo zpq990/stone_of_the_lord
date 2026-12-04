@@ -25,9 +25,7 @@ from app.llm.registry import ModelRegistry
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_ACTIONS = frozenset(
-    {"create_card", "create_visit", "create_record", "query_cards"}
-)
+SUPPORTED_ACTIONS = frozenset({"create_card", "create_visit", "create_record", "query_cards"})
 _DATETIME_FIELDS = frozenset({"plannedAt", "planned_at", "visitedAt", "visited_at"})
 
 _SYSTEM_PROMPT = """\
@@ -155,13 +153,9 @@ class SalesActionPlanner:
         self.confidence_threshold = confidence_threshold
         self.model_alias = model_alias
 
-    def _messages(
-        self, text: str, now: datetime, time_zone: str
-    ) -> list[ChatMessage]:
-        system = (
-            _SYSTEM_PROMPT.replace(
-                "__NOW__", now.isoformat(timespec="minutes")
-            ).replace("__TIME_ZONE__", time_zone)
+    def _messages(self, text: str, now: datetime, time_zone: str) -> list[ChatMessage]:
+        system = _SYSTEM_PROMPT.replace("__NOW__", now.isoformat(timespec="minutes")).replace(
+            "__TIME_ZONE__", time_zone
         )
         return [
             ChatMessage(role="system", content=system),
@@ -227,18 +221,14 @@ class SalesActionPlanner:
         fields = dict(output.fields)
         customer_name = (output.customer_name or "").strip() or None
         if customer_name is None:
-            embedded = fields.pop("customerName", None) or fields.pop(
-                "customer_name", None
-            )
+            embedded = fields.pop("customerName", None) or fields.pop("customer_name", None)
             customer_name = str(embedded).strip() if embedded else None
         customer_id = _parse_uuid(output.customer_id)
         if customer_id is None:
             embedded_id = fields.pop("customerId", None) or fields.pop("customer_id", None)
             customer_id = _parse_uuid(str(embedded_id) if embedded_id else None)
 
-        missing = [
-            str(item).strip() for item in output.missing if str(item).strip()
-        ]
+        missing = [str(item).strip() for item in output.missing if str(item).strip()]
         for key in list(fields):
             if key in _DATETIME_FIELDS and fields[key]:
                 try:

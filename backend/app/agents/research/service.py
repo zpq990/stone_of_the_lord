@@ -6,7 +6,12 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
-from app.agents.generation import GenerationRunner, GenerationSpec, prime_stream
+from app.agents.generation import (
+    GenerationRunner,
+    GenerationSlot,
+    GenerationSpec,
+    prime_stream,
+)
 from app.agents.research.prompts import build_messages
 from app.agents.research.schemas import ResearchRequest
 from app.common.principal import Principal
@@ -41,10 +46,14 @@ class ResearchService:
         principal: Principal,
         request: ResearchRequest,
         trace_id: str | None,
+        *,
+        slot: GenerationSlot | None = None,
     ) -> tuple[str, AsyncIterator[str]]:
         model = self.validate_model(request.model)
         self.runner.require_llm()
-        slot = await self.runner.acquire_slot(principal)
+        owned_slot = slot is None
+        if slot is None:
+            slot = await self.runner.acquire_slot(principal)
 
         async def prepare() -> PreparedGeneration:
             async def search_web() -> tuple[list[SearchResult], bool]:
@@ -149,7 +158,8 @@ class ResearchService:
         try:
             task = await self.runner.create_task(principal, spec, model, trace_id)
         except Exception:
-            await slot.release()
+            if owned_slot:
+                await slot.release()
             raise
         return (
             str(task["id"]),

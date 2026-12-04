@@ -129,13 +129,9 @@ class SalesActionService:
         planned = await self._planner.plan(request.input, context.time_zone)
 
         if planned.action == "unsupported":
-            return self._clarify(
-                "首版只支持查询客户，以及创建客户名片、拜访计划和拜访记录。"
-            )
+            return self._clarify("首版只支持查询客户，以及创建客户名片、拜访计划和拜访记录。")
         if planned.confidence < self._planner.confidence_threshold:
-            return self._clarify(
-                "我不太确定要执行什么操作，请补充客户、时间或具体内容后重试。"
-            )
+            return self._clarify("我不太确定要执行什么操作，请补充客户、时间或具体内容后重试。")
         if planned.action == "query_cards":
             return await self._query_cards(principal, planned)
 
@@ -152,9 +148,7 @@ class SalesActionService:
         fields = validation
 
         time_zone = resolve_timezone(context.time_zone)
-        preview, summary = self._preview(
-            planned.action, fields, customer, time_zone
-        )
+        preview, summary = self._preview(planned.action, fields, customer, time_zone)
         pending_id, expires_at = await self._pending.create(
             principal.user_id,
             {
@@ -203,9 +197,7 @@ class SalesActionService:
             data = card.model_dump(exclude_none=True)
             data["source"] = "manual"
             created = await self._sales.create_card(principal, data, trace_id)
-            entity = CustomerCardOut.model_validate(created).model_dump(
-                by_alias=True, mode="json"
-            )
+            entity = CustomerCardOut.model_validate(created).model_dump(by_alias=True, mode="json")
             entity_id = entity["id"]
             return SalesActionConfirmResponse(
                 action=action,
@@ -237,9 +229,7 @@ class SalesActionService:
             created = await self._sales.create_visit(
                 principal, visit.model_dump(exclude_none=True), trace_id
             )
-            entity = VisitPlanOut.model_validate(created).model_dump(
-                by_alias=True, mode="json"
-            )
+            entity = VisitPlanOut.model_validate(created).model_dump(by_alias=True, mode="json")
             entity_id = entity["id"]
             return SalesActionConfirmResponse(
                 action=action,
@@ -265,9 +255,7 @@ class SalesActionService:
             created = await self._sales.create_record(
                 principal, record.model_dump(exclude_none=True), trace_id
             )
-            entity = VisitRecordOut.model_validate(created).model_dump(
-                by_alias=True, mode="json"
-            )
+            entity = VisitRecordOut.model_validate(created).model_dump(by_alias=True, mode="json")
             return SalesActionConfirmResponse(
                 action=action,
                 message="拜访记录已创建",
@@ -295,9 +283,7 @@ class SalesActionService:
         )
         items = [CustomerCardOut.model_validate(item) for item in page.items]
         message = (
-            f"找到 {len(items)} 位匹配「{query}」的客户"
-            if query
-            else f"最近的 {len(items)} 位客户"
+            f"找到 {len(items)} 位匹配「{query}」的客户" if query else f"最近的 {len(items)} 位客户"
         )
         return SalesActionPlanResponse(
             status="completed",
@@ -328,9 +314,7 @@ class SalesActionService:
 
         if planned.customer_name:
             name = planned.customer_name.strip()
-            page = await self._sales.list_cards(
-                principal, PageParams(limit=10), FilterSet(q=name)
-            )
+            page = await self._sales.list_cards(principal, PageParams(limit=10), FilterSet(q=name))
             items = list(page.items)
             exact = [
                 item
@@ -358,9 +342,7 @@ class SalesActionService:
                     message=f"找到 {len(items)} 位叫「{name}」的客户，请选择一位。",
                     candidates=candidates,
                 )
-            return self._clarify(
-                f"未找到客户「{name}」，请先创建名片，或确认姓名后重试。"
-            )
+            return self._clarify(f"未找到客户「{name}」，请先创建名片，或确认姓名后重试。")
 
         return self._clarify("请告诉我客户姓名。")
 
@@ -373,11 +355,7 @@ class SalesActionService:
         normalized = _normalize_fields(fields)
         try:
             if action == "create_card":
-                data = {
-                    key: value
-                    for key, value in normalized.items()
-                    if key in _CARD_FIELDS
-                }
+                data = {key: value for key, value in normalized.items() if key in _CARD_FIELDS}
                 data["source"] = "manual"
                 return CustomerCardCreate.model_validate(data).model_dump(
                     exclude_none=True, mode="json"
@@ -419,9 +397,7 @@ class SalesActionService:
     ) -> tuple[list[SalesActionPreviewItem], str]:
         preview: list[SalesActionPreviewItem] = []
         if action == "create_card":
-            preview.append(
-                SalesActionPreviewItem(label="客户姓名", value=str(fields["name"]))
-            )
+            preview.append(SalesActionPreviewItem(label="客户姓名", value=str(fields["name"])))
             for key, label in (
                 ("company", "公司"),
                 ("title", "职位"),
@@ -431,19 +407,13 @@ class SalesActionService:
                 ("address", "地址"),
             ):
                 if fields.get(key):
-                    preview.append(
-                        SalesActionPreviewItem(label=label, value=str(fields[key]))
-                    )
+                    preview.append(SalesActionPreviewItem(label=label, value=str(fields[key])))
             if fields.get("tags"):
                 preview.append(
-                    SalesActionPreviewItem(
-                        label="标签", value="、".join(map(str, fields["tags"]))
-                    )
+                    SalesActionPreviewItem(label="标签", value="、".join(map(str, fields["tags"])))
                 )
             if fields.get("remark"):
-                preview.append(
-                    SalesActionPreviewItem(label="备注", value=str(fields["remark"]))
-                )
+                preview.append(SalesActionPreviewItem(label="备注", value=str(fields["remark"])))
             company = fields.get("company")
             summary = (
                 f"创建客户名片：{fields['name']}（{company}）"
@@ -457,21 +427,11 @@ class SalesActionService:
         preview.append(SalesActionPreviewItem(label="客户", value=customer_label))
         if action == "create_visit":
             planned_at = _format_datetime(fields["planned_at"], time_zone)
-            preview.append(
-                SalesActionPreviewItem(label="拜访时间", value=planned_at)
-            )
+            preview.append(SalesActionPreviewItem(label="拜访时间", value=planned_at))
             if fields.get("location"):
-                preview.append(
-                    SalesActionPreviewItem(
-                        label="地点", value=str(fields["location"])
-                    )
-                )
+                preview.append(SalesActionPreviewItem(label="地点", value=str(fields["location"])))
             if fields.get("purpose"):
-                preview.append(
-                    SalesActionPreviewItem(
-                        label="目的", value=str(fields["purpose"])
-                    )
-                )
+                preview.append(SalesActionPreviewItem(label="目的", value=str(fields["purpose"])))
             return preview, f"为 {customer_label} 创建拜访计划：{planned_at}"
 
         visited_at = (
@@ -480,13 +440,9 @@ class SalesActionService:
             else "现在"
         )
         preview.append(SalesActionPreviewItem(label="拜访时间", value=visited_at))
-        preview.append(
-            SalesActionPreviewItem(label="内容", value=str(fields["content"]))
-        )
+        preview.append(SalesActionPreviewItem(label="内容", value=str(fields["content"])))
         if fields.get("result"):
-            preview.append(
-                SalesActionPreviewItem(label="结果", value=str(fields["result"]))
-            )
+            preview.append(SalesActionPreviewItem(label="结果", value=str(fields["result"])))
         return preview, f"为 {customer_label} 记录一次拜访"
 
     @staticmethod

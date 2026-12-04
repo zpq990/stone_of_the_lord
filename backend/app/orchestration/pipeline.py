@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -14,7 +13,12 @@ from pydantic import ValidationError as PydanticValidationError
 
 from app.agents.copywriting.schemas import CopywritingRequest
 from app.agents.copywriting.service import CopywritingService
-from app.agents.generation import GenerationRunner, close_stream, prime_stream
+from app.agents.generation import (
+    GenerationRunner,
+    GenerationSlot,
+    close_stream,
+    prime_stream,
+)
 from app.agents.research.schemas import ResearchRequest
 from app.agents.research.service import ResearchService
 from app.agents.video.runner import VideoJobRunner
@@ -31,10 +35,17 @@ from app.common.errors import (
 )
 from app.common.pagination import PageParams
 from app.common.principal import Principal
+from app.common.sse import parse_sse_frame
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
 from app.gateway.rules import INTENTS, GatewayRouter, RouteDecision
+from app.orchestration.aggregate import (
+    STREAMABLE_INTENTS,
+    AggregateChild,
+    merge_streams,
+    validate_intents,
+)
 from app.orchestration.breaker import CircuitBreaker
 from app.orchestration.run_schemas import OrchestrationRunCreate
 from app.orchestration.run_service import OrchestrationService
@@ -50,7 +61,7 @@ SALES_SCOPE = "sales:rw"
 VIDEO_SCOPE = "video:rw"
 QUERY_SCOPES = (RESEARCH_SCOPE, COPYWRITING_SCOPE, SALES_SCOPE)
 
-_STREAMABLE = frozenset({"research", "copywriting"})
+_STREAMABLE = STREAMABLE_INTENTS
 _SYNC_ONLY = frozenset({"query", "sales", "general"})
 _ASYNC_ONLY = frozenset({"video", "orchestration"})
 _EXECUTABLE = frozenset({"research", "copywriting", "query"})
@@ -86,6 +97,7 @@ class DispatchOutcome:
     body: dict[str, Any] | None = None
     stream: AsyncIterator[str] | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    task_id: str | None = None
 
 
 CompleteCallback = Callable[[DispatchOutcome], Awaitable[None]]
@@ -144,6 +156,23 @@ class GatewayPipeline:
                 details={"reason": "service_principal"},
             )
 
+        if request.intents is not None and request.response_mode != "aggregate":
+            raise ValidationError(
+                "intents is only supported with aggregate response mode",
+                details={"responseMode": request.response_mode},
+            )
+        if request.response_mode == "aggregate":
+            return await self._dispatch_aggregate(
+                request=request,
+                principal=principal,
+                trace_id=trace_id,
+                data_layer=data_layer,
+                runner=runner,
+                search=search,
+                retrieval=retrieval,
+                on_complete=on_complete,
+            )
+
         decision = await self._decide(request)
         mode = self._resolve_mode(decision.intent, request.response_mode)
         breaker = self.breaker_for(decision.intent)
@@ -193,6 +222,180 @@ class GatewayPipeline:
             elif outcome.mode != "async":
                 await on_complete(outcome)
         return outcome
+
+    async def _dispatch_aggregate(
+        self,
+        *,
+        request: DispatchRequest,
+        principal: Principal,
+        trace_id: str | None,
+        data_layer: DataLayerService,
+        runner: GenerationRunner,
+        search: SearchProvider,
+        retrieval: RetrievalService | None,
+        on_complete: CompleteCallback | None,
+    ) -> DispatchOutcome:
+        intents = validate_intents(request.intent, request.intents)
+        runner.require_llm()
+
+        # Validate both payloads before any task or slot is created.
+        research_request = self._research_request(request) if "research" in intents else None
+        copywriting_request = (
+            self._copywriting_request(request) if "copywriting" in intents else None
+        )
+        models: dict[str, str] = {}
+        for intent in intents:
+            self._require_scope(principal, self._scope_for(intent))
+            agent_request = research_request if intent == "research" else copywriting_request
+            requested_model = agent_request.model if agent_request is not None else None
+            models[intent] = runner.resolve_model(intent, requested_model).alias
+
+        slots = await runner.acquire_slots(principal, len(intents))
+        breakers: dict[str, CircuitBreaker] = {}
+        for intent in intents:
+            breaker = self.breaker_for(intent)
+            allowed, retry_after = breaker.allow()
+            if not allowed:
+                for slot in slots:
+                    await slot.release()
+                raise ServiceUnavailable(
+                    "Gateway circuit is open for this intent",
+                    details={"intent": intent},
+                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                )
+            breakers[intent] = breaker
+
+        children: list[AggregateChild] = []
+        first_error: BaseException | None = None
+        started = False
+        for index, intent in enumerate(intents):
+            decision = RouteDecision(
+                intent=intent,
+                layer="aggregate",
+                matched=None,
+                confidence=1.0,
+            )
+            try:
+                if intent == "research":
+                    outcome = await self._dispatch_research(
+                        decision,
+                        "stream",
+                        request,
+                        principal,
+                        trace_id,
+                        data_layer,
+                        runner,
+                        search,
+                        retrieval,
+                        breakers[intent],
+                        None,
+                        slot=slots[index],
+                    )
+                else:
+                    outcome = await self._dispatch_copywriting(
+                        decision,
+                        "stream",
+                        request,
+                        principal,
+                        trace_id,
+                        data_layer,
+                        runner,
+                        search,
+                        retrieval,
+                        breakers[intent],
+                        None,
+                        slot=slots[index],
+                    )
+            except AppError as exc:
+                await slots[index].release()
+                children.append(
+                    AggregateChild(
+                        stream_id=intent,
+                        agent=intent,
+                        model=models[intent],
+                        status="failed",
+                        error={
+                            "code": exc.code,
+                            "message": exc.message,
+                            "retryable": isinstance(exc, (UpstreamError, UpstreamTimeout)),
+                        },
+                    )
+                )
+                first_error = first_error or exc
+                continue
+            except Exception as exc:
+                await slots[index].release()
+                children.append(
+                    AggregateChild(
+                        stream_id=intent,
+                        agent=intent,
+                        model=models[intent],
+                        status="failed",
+                        error={
+                            "code": "internal_error",
+                            "message": "Agent failed to start",
+                            "retryable": False,
+                        },
+                    )
+                )
+                first_error = first_error or exc
+                continue
+
+            if outcome.stream is None:
+                await slots[index].release()
+                error = ServiceUnavailable("Agent did not return a stream")
+                children.append(
+                    AggregateChild(
+                        stream_id=intent,
+                        agent=intent,
+                        model=models[intent],
+                        status="failed",
+                        error={
+                            "code": error.code,
+                            "message": error.message,
+                            "retryable": False,
+                        },
+                    )
+                )
+                first_error = first_error or error
+                continue
+
+            started = True
+            children.append(
+                AggregateChild(
+                    stream_id=intent,
+                    agent=intent,
+                    task_id=outcome.task_id,
+                    model=models[intent],
+                    stream=self._monitor(outcome.stream, breakers[intent]),
+                )
+            )
+
+        if not started:
+            for slot in slots:
+                await slot.release()
+            if isinstance(first_error, BaseException):
+                raise first_error
+            raise ServiceUnavailable("No aggregate stream could be started")
+
+        merged = merge_streams(children, ping_seconds=self.settings.sse_ping_seconds)
+        aggregate_outcome = DispatchOutcome(
+            intent="aggregate",
+            layer="aggregate",
+            mode="aggregate",
+            agent="aggregate",
+            status="streaming",
+            stream=merged,
+        )
+        if on_complete is not None:
+            aggregate_outcome.stream = self._finalize(merged, aggregate_outcome, on_complete)
+        return aggregate_outcome
+
+    @staticmethod
+    def _scope_for(intent: str) -> str:
+        if intent == "research":
+            return RESEARCH_SCOPE
+        return COPYWRITING_SCOPE
 
     async def _decide(self, request: DispatchRequest) -> RouteDecision:
         if request.intent is not None:
@@ -328,6 +531,7 @@ class GatewayPipeline:
         retrieval: RetrievalService | None,
         breaker: CircuitBreaker,
         on_complete: CompleteCallback | None,
+        slot: GenerationSlot | None = None,
     ) -> DispatchOutcome:
         self._require_scope(principal, RESEARCH_SCOPE)
         service = ResearchService(
@@ -338,7 +542,7 @@ class GatewayPipeline:
             retrieval=retrieval,
         )
         agent_request = self._research_request(request)
-        task_id, raw = await service.create_stream(principal, agent_request, trace_id)
+        task_id, raw = await service.create_stream(principal, agent_request, trace_id, slot=slot)
         return await self._generation_outcome(
             decision=decision,
             mode=mode,
@@ -362,6 +566,7 @@ class GatewayPipeline:
         retrieval: RetrievalService | None,
         breaker: CircuitBreaker,
         on_complete: CompleteCallback | None,
+        slot: GenerationSlot | None = None,
     ) -> DispatchOutcome:
         self._require_scope(principal, COPYWRITING_SCOPE)
         service = CopywritingService(
@@ -372,7 +577,7 @@ class GatewayPipeline:
             retrieval=retrieval,
         )
         agent_request = self._copywriting_request(request)
-        task_id, raw = await service.create_stream(principal, agent_request, trace_id)
+        task_id, raw = await service.create_stream(principal, agent_request, trace_id, slot=slot)
         return await self._generation_outcome(
             decision=decision,
             mode=mode,
@@ -403,6 +608,7 @@ class GatewayPipeline:
                 agent=agent,
                 status="accepted",
                 status_code=202,
+                task_id=task_id,
                 body={
                     "taskId": task_id,
                     "status": "running",
@@ -423,6 +629,7 @@ class GatewayPipeline:
             agent=agent,
             status="streaming",
             stream=stream,
+            task_id=task_id,
         )
 
     async def _dispatch_query(
@@ -787,7 +994,7 @@ class GatewayPipeline:
 
     @staticmethod
     def _observe(chunk: str, breaker: CircuitBreaker) -> None:
-        parsed = GatewayPipeline._parse_frame(chunk)
+        parsed = parse_sse_frame(chunk)
         if parsed is None:
             return
         event, payload = parsed
@@ -795,27 +1002,6 @@ class GatewayPipeline:
             breaker.record_success()
         elif event == "error" and str(payload.get("code")) in _UPSTREAM_FAILURE_CODES:
             breaker.record_failure()
-
-    @staticmethod
-    def _parse_frame(chunk: str) -> tuple[str, dict[str, Any]] | None:
-        event: str | None = None
-        data: str | None = None
-        for line in chunk.splitlines():
-            if line.startswith("event:"):
-                event = line[len("event:") :].strip()
-            elif line.startswith("data:"):
-                data = line[len("data:") :].strip()
-        if event is None:
-            return None
-        payload: dict[str, Any] = {}
-        if data:
-            try:
-                parsed = json.loads(data)
-            except (TypeError, ValueError):
-                parsed = {}
-            if isinstance(parsed, dict):
-                payload = parsed
-        return event, payload
 
     async def shutdown(self) -> None:
         tasks = list(self._background)

@@ -124,9 +124,7 @@ async def confirm_action(
     service: ServiceDep,
     guard: GuardDep,
 ) -> SalesActionConfirmResponse:
-    result = await service.confirm(
-        principal, action_id, trace_id=get_trace_id(request)
-    )
+    result = await service.confirm(principal, action_id, trace_id=get_trace_id(request))
     await _audit(
         request,
         principal,

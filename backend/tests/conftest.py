@@ -105,9 +105,7 @@ async def env(app) -> AsyncIterator[TestEnv]:
                 max_tokens=settings.sales_action_max_tokens,
                 confidence_threshold=settings.sales_action_confidence_threshold,
             ),
-            pending=PendingActionStore(
-                fake_redis, settings.sales_action_pending_ttl_seconds
-            ),
+            pending=PendingActionStore(fake_redis, settings.sales_action_pending_ttl_seconds),
             sales=SalesAgentService(app.state.data_layer),
         )
         app.state.generation_runner = GenerationRunner(
