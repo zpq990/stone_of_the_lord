@@ -858,6 +858,10 @@
             "title": "Createdat",
             "type": "string"
           },
+          "downloadUrl": {
+            "title": "Downloadurl",
+            "type": "string"
+          },
           "filename": {
             "anyOf": [
               {
@@ -896,6 +900,11 @@
             ],
             "title": "Sizebytes"
           },
+          "source": {
+            "default": "user_upload",
+            "title": "Source",
+            "type": "string"
+          },
           "type": {
             "title": "Type",
             "type": "string"
@@ -904,9 +913,42 @@
         "required": [
           "id",
           "type",
+          "downloadUrl",
           "createdAt"
         ],
         "title": "FileMeta",
+        "type": "object"
+      },
+      "FileMetaPage": {
+        "properties": {
+          "hasMore": {
+            "title": "Hasmore",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FileMeta"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nextcursor"
+          }
+        },
+        "required": [
+          "items",
+          "hasMore"
+        ],
+        "title": "FileMetaPage",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -5051,6 +5093,98 @@
       }
     },
     "/api/v1/files": {
+      "get": {
+        "operationId": "list_files_api_v1_files_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "image",
+                    "audio",
+                    "video",
+                    "text",
+                    "document"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order_by",
+            "required": false,
+            "schema": {
+              "default": "-created_at",
+              "title": "Order By",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileMetaPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Files",
+        "tags": [
+          "files"
+        ]
+      },
       "post": {
         "operationId": "upload_file_api_v1_files_post",
         "requestBody": {

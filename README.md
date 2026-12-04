@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排（含取消/重试/自动重试与检索索引）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排（含取消/重试/自动重试、检索索引与素材库复用）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图、sync/stream/async 三模式、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。多子流聚合、LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.11）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.12）。
 
 ## 目录
 
@@ -107,7 +107,7 @@ stone models list
 
 ## Web UI（Next.js，端口 3000）
 
-已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音上传、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），上传图片/音频后创建编排任务，详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
+已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音上传、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），图片/音频可从本地上传或**直接复用素材库**（支持一键选最近 5 张），创建编排任务；详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
 
 ```bash
 cd apps/web
@@ -220,9 +220,23 @@ curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/<outputMaterialId> -H "Aut
 - 单 worker 部署；服务启动时把遗留 `queued/running` 视频任务置为 failed（`server_restarted`），不自动重跑。
 - 配置见 `.env.example` 的 `STONE_VIDEO_*` / `STONE_FFMPEG_PATH`；上传上限按类型由 `STONE_UPLOAD_MAX_BYTES_IMAGE/AUDIO/VIDEO` 控制。
 
+## 素材库复用
+
+上传过的图片/音频可在编排页直接复用，无需重复上传；接口按类型筛选、按创建时间倒序分页，并保持用户隔离。
+
+```bash
+# 列出最近图片（type 可为 image/audio/video/text/document）
+curl -s "http://127.0.0.1:9560/api/v1/files?type=image&limit=24" -H "Authorization: Bearer $TOKEN"
+# -> {items:[{id,type,filename,mimeType,sizeBytes,source,downloadUrl,createdAt}],nextCursor,hasMore}
+```
+
+- 编排页支持从素材库多选 1–10 张图片、单选音频；也可一键自动选最近 5 张（仍受 10 张上限约束）。
+- 图片顺序即画面顺序，素材库与本地新上传可混合；音频二选一，后选覆盖。
+- 列表 `downloadUrl` 为 `/api/v1/files/{id}`，展示时仍需携带 Bearer。
+
 ## 跨 Agent 编排：数据 → 视频
 
-销售数据（客户名片 + 拜访记录）只影响**口播脚本**；画面仍由用户上传的 1–10 张图片 + 可选音频合成。一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片、TTS、字幕或自动配图）。需要同时具备 `sales:rw` 与 `video:rw`。
+销售数据（客户名片 + 拜访记录）只影响**口播脚本**；画面由用户上传或从素材库选择的 1–10 张图片 + 可选音频合成。一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片、TTS、字幕；生成式数据卡片为后续方案）。需要同时具备 `sales:rw` 与 `video:rw`。
 
 ```bash
 # 1. 创建编排任务（202）。visitRecordIds 省略/null = 每位客户最近 N 条；[] = 不取拜访

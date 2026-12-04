@@ -145,6 +145,7 @@ export interface VideoFileLimits {
   maxImages?: number;
   maxImageBytes?: number;
   maxAudioBytes?: number;
+  requireImages?: boolean;
 }
 
 export function validateVideoFiles(
@@ -155,7 +156,9 @@ export function validateVideoFiles(
   const maxImages = limits.maxImages ?? 10;
   const maxImageBytes = limits.maxImageBytes ?? 20 * 1024 * 1024;
   const maxAudioBytes = limits.maxAudioBytes ?? 100 * 1024 * 1024;
-  if (images.length < 1) return "请至少选择 1 张图片";
+  if (limits.requireImages !== false && images.length < 1) {
+    return "请至少选择 1 张图片";
+  }
   if (images.length > maxImages) return `最多选择 ${maxImages} 张图片`;
   for (const image of images) {
     if (!VIDEO_IMAGE_MIMES.includes(image.type)) {
@@ -173,6 +176,15 @@ export function validateVideoFiles(
       return `音频不能超过 ${Math.round(maxAudioBytes / 1024 / 1024)}MB`;
     }
   }
+  return null;
+}
+
+export function validateMediaSelection(
+  totalImages: number,
+  maxImages = 10,
+): string | null {
+  if (totalImages < 1) return "请至少选择或上传 1 张图片";
+  if (totalImages > maxImages) return `最多选择 ${maxImages} 张图片`;
   return null;
 }
 

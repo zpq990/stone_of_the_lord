@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.11）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**。
-- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕/自动配图、编排熔断/数据素材、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.12）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与编排页复用**。
+- **尚未实现**：多子流聚合、NL→销售执行、视频 TTS/字幕、Pillow 生成式数据卡片（`imageSource=generate`）、普通视频页复用素材库、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -534,6 +534,37 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/$RUN_ID/r
 - 自动化：`uv run pytest tests/integration/test_orchestration_runs.py -q`（13 个用例）。
 - 限制：取消依赖本进程内 runner/子任务映射；重启后无任务可取消，由 reconciliation 置 failed。
 
+### 2.15 素材库复用（v1.12）
+
+```bash
+# 1. 上传两张图 + 一段音频（复用 2.12 素材）
+curl -s -X POST http://127.0.0.1:9560/api/v1/files -H "Authorization: Bearer $TOKEN" \
+  -F "file=@first.png;type=image/png"     # 记下 id1
+curl -s -X POST http://127.0.0.1:9560/api/v1/files -H "Authorization: Bearer $TOKEN" \
+  -F "file=@second.png;type=image/png"    # 记下 id2
+curl -s -X POST http://127.0.0.1:9560/api/v1/files -H "Authorization: Bearer $TOKEN" \
+  -F "file=@voice.m4a;type=audio/mp4"     # 记下 audio
+
+# 2. 列表（最近上传应在前）
+curl -s "http://127.0.0.1:9560/api/v1/files?type=image&limit=10" -H "Authorization: Bearer $TOKEN"
+curl -s "http://127.0.0.1:9560/api/v1/files?type=audio" -H "Authorization: Bearer $TOKEN"
+# 预期：200 {items,nextCursor,hasMore}；item 含 source:"user_upload" 与
+#       downloadUrl:"/api/v1/files/<id>"；id1/id2/audio 均出现
+
+# 3. 用素材库 ID 创建编排（不再上传，且不传 images 文件）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"素材库复用冒烟","customerCardIds":["'$CARD_ID'"],"imageMaterialIds":["'$ID1'"],"audioMaterialId":"'$AUDIO'"}'
+# 预期：202；轮询 completed；ffprobe 成片 h264 1280x720 + aac + ≈10s
+
+# 4. 错误/隔离
+curl -s "http://127.0.0.1:9560/api/v1/files?type=unknown" -H "Authorization: Bearer $TOKEN"  # 400
+# 用户 B 列表看不到用户 A 的素材；用他人 material id 创建编排 -> 404
+```
+
+- 自动化：`uv run pytest tests/integration/test_files.py -q`（列表筛选/分页/隔离）。
+- 真实冒烟脚本：`backend/.data/video-smoke/material_library_smoke.py`（上传 → 列表 → 仅用素材库 ID 创建编排 → ffprobe）。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -593,7 +624,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 24 | 上传非法类型/超大文件 | 前端即时提示；不会发起创建请求 |
 | 25 | 视频页点“客户数据生成” | 进入 `/video/orchestrate`；页头/导航标题正确 |
 | 26 | 搜索并勾选 1–10 位客户；切自动/手动拜访记录 | 客户 chips 可移除；超过 10 位禁用；手动模式分组展示最近 20 条，超过 50 条禁用 |
-| 27 | 不选客户 / 不传图片直接提交 | 前端提示“请至少选择 1 位客户”/“请至少选择 1 张图片”，不发请求 |
+| 27 | 不选客户 / 不上传且不选素材图片直接提交 | 前端提示“请至少选择 1 位客户”/“请至少选择或上传 1 张图片”，不发请求 |
 | 28 | 正常提交（图 + 可选音频） | 显示上传/创建阶段；成功后跳 `/video/runs/{id}` |
 | 29 | 编排详情轮询 | 整体进度递增；步骤 collect=100、video 进行中；完成后可播放/下载，出现“查看子视频任务与脚本” |
 | 30 | 查看“数据来源”卡片 | 客户 chips 与拜访摘要来自所选资料；截断时有提示 |
@@ -604,6 +635,11 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 35 | 取消后再次点击取消 | 不显示取消按钮（已终态）；API 直接调用返回 409 |
 | 36 | 编排 failed 时点“重试任务” | toast“已创建重试任务”，跳转新 `/video/runs/{newId}`；旧历史仍为失败 |
 | 37 | 自动重试后查看详情 | 状态卡显示“已自动重试 1 次”；完成后可播放 |
+| 38 | 编排页点“从素材库选择” | 弹窗显示历史图片网格；已选数量/上限正确；加载更多可用；空库有引导 |
+| 39 | 选择 2 张图片 + 1 段音频并确认 | 编排页显示素材缩略图/文件名；总图片数 1–10；再选会受上限限制 |
+| 40 | 点“自动选最近 5 张”且不重复选择 | 一键填充最近图片，总数不超过 10；无更多素材时提示 |
+| 41 | 仅用素材库图片 + 音频提交 | 不显示上传阶段，直接创建；详情成片正常；再打开弹窗保持已选 |
+| 42 | 先选素材库音频再上传本地音频（或反向） | 后选覆盖前选，最终只有一个音频 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -623,6 +659,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过
+- [ ] 素材库：`GET /files` 类型筛选/分页/隔离、仅用素材库 ID 创建编排与 ffprobe（第 2.15 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

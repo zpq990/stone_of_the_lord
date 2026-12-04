@@ -14,6 +14,23 @@ export async function uploadFile(client: ApiClient, file: File): Promise<string>
   return meta.id;
 }
 
+export function mergeMediaSelection({
+  libraryImageIds = [],
+  uploadedImageIds = [],
+  libraryAudioId,
+  uploadedAudioId,
+}: {
+  libraryImageIds?: string[];
+  uploadedImageIds?: string[];
+  libraryAudioId?: string;
+  uploadedAudioId?: string;
+}): { imageMaterialIds: string[]; audioMaterialId?: string } {
+  return {
+    imageMaterialIds: [...libraryImageIds, ...uploadedImageIds].slice(0, 10),
+    audioMaterialId: libraryAudioId ?? uploadedAudioId,
+  };
+}
+
 export async function uploadMedia(
   client: ApiClient,
   images: File[],
@@ -21,9 +38,11 @@ export async function uploadMedia(
   onStage: (stage: MediaUploadStage) => void,
 ): Promise<{ imageMaterialIds: string[]; audioMaterialId?: string }> {
   const imageMaterialIds: string[] = [];
-  onStage("uploading-images");
-  for (const image of images) {
-    imageMaterialIds.push(await uploadFile(client, image));
+  if (images.length > 0) {
+    onStage("uploading-images");
+    for (const image of images) {
+      imageMaterialIds.push(await uploadFile(client, image));
+    }
   }
   let audioMaterialId: string | undefined;
   if (audio) {

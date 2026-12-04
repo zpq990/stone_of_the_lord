@@ -446,7 +446,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** List Files */
+        get: operations["list_files_api_v1_files_get"];
         put?: never;
         /** Upload File */
         post: operations["upload_file_api_v1_files_post"];
@@ -979,6 +980,8 @@ export interface components {
              * Format: date-time
              */
             createdAt: string;
+            /** Downloadurl */
+            downloadUrl: string;
             /** Filename */
             filename?: string | null;
             /**
@@ -990,8 +993,22 @@ export interface components {
             mimeType?: string | null;
             /** Sizebytes */
             sizeBytes?: number | null;
+            /**
+             * Source
+             * @default user_upload
+             */
+            source: string;
             /** Type */
             type: string;
+        };
+        /** FileMetaPage */
+        FileMetaPage: {
+            /** Hasmore */
+            hasMore: boolean;
+            /** Items */
+            items: components["schemas"]["FileMeta"][];
+            /** Nextcursor */
+            nextCursor?: string | null;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -2887,6 +2904,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LoginResponse"];
+                };
+            };
+        };
+    };
+    list_files_api_v1_files_get: {
+        parameters: {
+            query?: {
+                type?: ("image" | "audio" | "video" | "text" | "document") | null;
+                limit?: number;
+                cursor?: string | null;
+                order_by?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileMetaPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

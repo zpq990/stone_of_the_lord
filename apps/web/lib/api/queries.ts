@@ -18,6 +18,7 @@ import type {
   CustomerCardCreate,
   CustomerCardPage,
   CustomerCardUpdate,
+  FileMetaPage,
   ModelOut,
   OrchestrationRunPage,
   ResearchReport,
@@ -537,6 +538,25 @@ export function useCardsByIds(ids: string[]) {
         client.get<CustomerCard>(`${SALES}/cards/${id}`, { signal }),
       enabled: Boolean(id),
     })),
+  });
+}
+
+export function useMaterialsInfinite(
+  type: "image" | "audio" | "video" | "text" | "document",
+  limit = 24,
+  enabled = true,
+) {
+  const { client } = useAuth();
+  return useInfiniteQuery({
+    queryKey: ["materials", "infinite", type, limit],
+    queryFn: ({ pageParam, signal }) =>
+      client.get<FileMetaPage>("/api/v1/files", {
+        query: { type, limit, cursor: pageParam ?? undefined },
+        signal,
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    enabled,
   });
 }
 

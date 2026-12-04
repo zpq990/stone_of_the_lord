@@ -5,22 +5,24 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 
 from app.auth.deps import require_any_scope
 from app.common.deps import get_clock, get_settings_dep, get_storage
 from app.common.errors import PayloadTooLarge, ValidationError, get_trace_id
 from app.common.ids import new_uuid7
 from app.common.media import extension_for, material_type_for
+from app.common.pagination import PageParams, page_params
 from app.common.principal import Principal
 from app.common.schemas import CamelModel
 from app.core.clock import Clock
 from app.core.config import Settings
 from app.data_layer.deps import get_data_layer
+from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
 from app.data_layer.storage.base import ObjectStorage
 
@@ -28,6 +30,8 @@ router = APIRouter(prefix="/api/v1/files", tags=["files"])
 
 FILE_SCOPES: tuple[str, ...] = ("sales:rw", "research:rw", "copywriting:rw", "video:rw")
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+MaterialType = Literal["image", "audio", "video", "text", "document"]
 
 
 class FileMeta(CamelModel):
@@ -37,7 +41,41 @@ class FileMeta(CamelModel):
     mime_type: str | None = None
     size_bytes: int | None = None
     checksum: str | None = None
+    source: str = "user_upload"
+    download_url: str
     created_at: datetime
+
+
+class FileMetaPage(CamelModel):
+    items: list[FileMeta]
+    next_cursor: str | None = None
+    has_more: bool
+
+
+def _to_meta(record: dict[str, Any]) -> FileMeta:
+    return FileMeta.model_validate({**record, "download_url": f"/api/v1/files/{record['id']}"})
+
+
+@router.get("", response_model=FileMetaPage)
+async def list_files(
+    principal: Annotated[Principal, Depends(require_any_scope(*FILE_SCOPES))],
+    service: Annotated[DataLayerService, Depends(get_data_layer)],
+    page: Annotated[PageParams, Depends(page_params)],
+    file_type: Annotated[MaterialType | None, Query(alias="type")] = None,
+) -> FileMetaPage:
+    filters = FilterSet(equals={"type": file_type}) if file_type else None
+    result = await service.list(
+        "material",
+        principal.tenant_id,
+        principal.user_id,
+        page,
+        filters,
+    )
+    return FileMetaPage(
+        items=[_to_meta(item) for item in result.items],
+        next_cursor=result.next_cursor,
+        has_more=result.has_more,
+    )
 
 
 @router.post("", response_model=FileMeta, status_code=201)
@@ -100,7 +138,7 @@ async def upload_file(
     except Exception:
         await storage.delete(key)
         raise
-    return FileMeta.model_validate(result)
+    return _to_meta(result)
 
 
 @router.get("/{material_id}/meta", response_model=FileMeta)
@@ -110,7 +148,7 @@ async def get_file_meta(
     service: Annotated[DataLayerService, Depends(get_data_layer)],
 ) -> FileMeta:
     result = await service.get("material", material_id, principal.tenant_id, principal.user_id)
-    return FileMeta.model_validate(result)
+    return _to_meta(result)
 
 
 @router.get("/{material_id}")

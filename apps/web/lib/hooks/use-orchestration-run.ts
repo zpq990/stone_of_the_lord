@@ -9,7 +9,7 @@ import type {
   OrchestrationRunCreated,
   OrchestrationRunDetail,
 } from "@/lib/api/aliases";
-import { uploadMedia } from "@/lib/api/uploads";
+import { mergeMediaSelection, uploadMedia } from "@/lib/api/uploads";
 import { useAuth } from "@/lib/auth/session";
 import {
   toSubmissionError,
@@ -29,6 +29,8 @@ export interface OrchestrationSubmissionInput {
   visitLimitPerCustomer: number;
   images: File[];
   audio: File | null;
+  imageMaterialIds?: string[];
+  audioMaterialId?: string;
   model?: string;
 }
 
@@ -44,12 +46,18 @@ export function useOrchestrationSubmission() {
     ): Promise<OrchestrationRunCreated | null> => {
       setError(null);
       try {
-        const { imageMaterialIds, audioMaterialId } = await uploadMedia(
+        const uploaded = await uploadMedia(
           client,
           input.images,
           input.audio,
           (next) => setStage(next),
         );
+        const { imageMaterialIds, audioMaterialId } = mergeMediaSelection({
+          libraryImageIds: input.imageMaterialIds,
+          uploadedImageIds: uploaded.imageMaterialIds,
+          libraryAudioId: input.audioMaterialId,
+          uploadedAudioId: uploaded.audioMaterialId,
+        });
         setStage("creating");
         const created = await client.post<OrchestrationRunCreated>(
           "/api/v1/agents/orchestration/runs",

@@ -38,6 +38,7 @@ export type CopywritingPage = Schemas["CopywritingPage"];
 export type ModelOut = Schemas["ModelOut"];
 export type TaskOut = Schemas["TaskOut"];
 export type FileMeta = Schemas["FileMeta"];
+export type FileMetaPage = Schemas["FileMetaPage"];
 
 export type VideoJobCreate = Schemas["VideoJobCreate"];
 export type VideoJobCreated = Schemas["VideoJobCreated"];

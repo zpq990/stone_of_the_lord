@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { orchestrationFormSchema, validateOrchestrationSelection } from "@/lib/validators";
+import {
+  orchestrationFormSchema,
+  validateMediaSelection,
+  validateOrchestrationSelection,
+  validateVideoFiles,
+} from "@/lib/validators";
 
 describe("validateOrchestrationSelection", () => {
   it("requires at least one customer", () => {
@@ -27,6 +32,25 @@ describe("validateOrchestrationSelection", () => {
         Array.from({ length: 51 }, (_, index) => `visit-${index}`),
       ),
     ).toBe("最多选择 50 条拜访记录");
+  });
+});
+
+describe("validateMediaSelection", () => {
+  it("requires at least one image from uploads or the material library", () => {
+    expect(validateMediaSelection(0)).toBe("请至少选择或上传 1 张图片");
+    expect(validateMediaSelection(1)).toBeNull();
+  });
+
+  it("caps the combined image count", () => {
+    expect(validateMediaSelection(10)).toBeNull();
+    expect(validateMediaSelection(11)).toBe("最多选择 10 张图片");
+  });
+});
+
+describe("validateVideoFiles", () => {
+  it("can validate library-only selections without uploaded images", () => {
+    expect(validateVideoFiles([], null, { requireImages: false })).toBeNull();
+    expect(validateVideoFiles([], null)).toBe("请至少选择 1 张图片");
   });
 });
 
