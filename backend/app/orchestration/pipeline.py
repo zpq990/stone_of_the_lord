@@ -39,6 +39,7 @@ from app.common.sse import parse_sse_frame
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
+from app.gateway.multi_intent import split_multi_intent_inputs
 from app.gateway.rules import INTENTS, GatewayRouter, RouteDecision
 from app.orchestration.aggregate import (
     STREAMABLE_INTENTS,
@@ -238,10 +239,20 @@ class GatewayPipeline:
         intents = validate_intents(request.intent, request.intents)
         runner.require_llm()
 
+        split = split_multi_intent_inputs(request.input)
+        research_dispatch = (
+            request if split is None else request.model_copy(update={"input": split["research"]})
+        )
+        copywriting_dispatch = (
+            request if split is None else request.model_copy(update={"input": split["copywriting"]})
+        )
+
         # Validate both payloads before any task or slot is created.
-        research_request = self._research_request(request) if "research" in intents else None
+        research_request = (
+            self._research_request(research_dispatch) if "research" in intents else None
+        )
         copywriting_request = (
-            self._copywriting_request(request) if "copywriting" in intents else None
+            self._copywriting_request(copywriting_dispatch) if "copywriting" in intents else None
         )
         models: dict[str, str] = {}
         for intent in intents:
@@ -280,7 +291,7 @@ class GatewayPipeline:
                     outcome = await self._dispatch_research(
                         decision,
                         "stream",
-                        request,
+                        research_dispatch,
                         principal,
                         trace_id,
                         data_layer,
@@ -295,7 +306,7 @@ class GatewayPipeline:
                     outcome = await self._dispatch_copywriting(
                         decision,
                         "stream",
-                        request,
+                        copywriting_dispatch,
                         principal,
                         trace_id,
                         data_layer,
@@ -905,6 +916,8 @@ class GatewayPipeline:
                 ),
                 audio_material_id=payload.get("audioMaterialId", payload.get("audio_material_id")),
                 model=payload.get("model"),
+                subtitles=payload.get("subtitles", False),
+                tts=payload.get("tts", False),
             )
         except PydanticValidationError as exc:
             raise ValidationError(
@@ -930,6 +943,8 @@ class GatewayPipeline:
                 ),
                 audio_material_id=payload.get("audioMaterialId", payload.get("audio_material_id")),
                 model=payload.get("model"),
+                subtitles=payload.get("subtitles", False),
+                tts=payload.get("tts", False),
             )
         except PydanticValidationError as exc:
             raise ValidationError(

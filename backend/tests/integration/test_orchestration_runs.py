@@ -68,6 +68,8 @@ async def _create_run(
     visit_limit: int | None = None,
     audio_id: str | None = None,
     brief: str = "根据客户资料做一段口播视频",
+    subtitles: bool | None = None,
+    tts: bool | None = None,
 ) -> Any:
     payload: dict[str, Any] = {
         "brief": brief,
@@ -80,6 +82,10 @@ async def _create_run(
         payload["visitLimitPerCustomer"] = visit_limit
     if audio_id is not None:
         payload["audioMaterialId"] = audio_id
+    if subtitles is not None:
+        payload["subtitles"] = subtitles
+    if tts is not None:
+        payload["tts"] = tts
     return await env.client.post("/api/v1/agents/orchestration/runs", headers=headers, json=payload)
 
 
@@ -105,6 +111,8 @@ def _stub_video_service(
         "count": 0,
         "cancelled": [],
         "started": asyncio.Event(),
+        "subtitles": [],
+        "tts": [],
     }
 
     async def fake_create_job(
@@ -116,6 +124,8 @@ def _stub_video_service(
     ) -> VideoJobCreated:
         calls["count"] += 1
         calls["started"].set()
+        calls["subtitles"].append(request.subtitles)
+        calls["tts"].append(request.tts)
         fail_now = fail or (fail_first and calls["count"] == 1)
         status = "queued" if hold else ("failed" if fail_now else "completed")
         output_id = None if fail_now or hold else uuid4()
@@ -127,6 +137,8 @@ def _stub_video_service(
                 "type": "video",
                 "input": {
                     "brief": request.brief,
+                    "subtitles": request.subtitles,
+                    "tts": request.tts,
                     "dataContext": data_context,
                 },
                 "status": status,
@@ -152,6 +164,8 @@ def _stub_video_service(
                 "status": status,
                 "brief": request.brief,
                 "input_material_ids": [str(item) for item in request.image_material_ids],
+                "subtitles": request.subtitles,
+                "tts": request.tts,
                 "progress": 100 if status == "completed" else (30 if fail_now else 0),
                 "script": None if fail_now or hold else "fake script",
                 "output_material_id": output_id,
@@ -207,7 +221,7 @@ async def _setup_sales_data(env: Env, headers: dict[str, str]) -> tuple[str, str
 
 
 async def test_orchestration_run_completes_with_sales_context(env, create_user, login, monkeypatch):
-    _stub_video_service(env, monkeypatch)
+    calls = _stub_video_service(env, monkeypatch)
     await create_user("orch_ok")
     headers = _headers(await login("orch_ok"))
     card_a, card_b, record_a, record_b = await _setup_sales_data(env, headers)
@@ -222,6 +236,7 @@ async def test_orchestration_run_completes_with_sales_context(env, create_user, 
         image_ids=[image1, image2],
         visit_ids=[record_a, record_b],
         audio_id=audio,
+        subtitles=True,
     )
     assert created.status_code == 202, created.text
     body = created.json()
@@ -257,11 +272,52 @@ async def test_orchestration_run_completes_with_sales_context(env, create_user, 
     assert video.status_code == 200, video.text
     assert video.json()["status"] == "completed"
     assert video.json()["script"]
+    assert video.json()["subtitles"] is True
+    assert calls["subtitles"] == [True]
 
     child_task = await env.client.get(f"/api/v1/tasks/{run['videoAgentTaskId']}", headers=headers)
     assert child_task.status_code == 200, child_task.text
+    assert child_task.json()["input"]["subtitles"] is True
     data_context = child_task.json()["input"]["dataContext"]
     assert "张三" in data_context and "演示新品" in data_context
+
+
+async def test_orchestration_tts_passthrough(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch)
+    await create_user("orch_tts")
+    headers = _headers(await login("orch_tts"))
+    card = await _create_card(env, headers, "TTS 客户")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image], tts=True)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    run = (await env.client.get(body["runUrl"], headers=headers)).json()
+    assert run["status"] == "completed"
+    video = await env.client.get(f"/api/v1/agents/video/jobs/{run['videoJobId']}", headers=headers)
+    assert video.status_code == 200, video.text
+    assert video.json()["tts"] is True
+    assert calls["tts"] == [True]
+
+    child_task = await env.client.get(f"/api/v1/tasks/{run['videoAgentTaskId']}", headers=headers)
+    assert child_task.json()["input"]["tts"] is True
+
+
+async def test_orchestration_rejects_tts_with_audio(env, create_user, login, monkeypatch):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_tts_conflict")
+    headers = _headers(await login("orch_tts_conflict"))
+    card = await _create_card(env, headers, "冲突客户")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    audio = await _upload(env, headers, filename="v.mp3", content=MP3, mime="audio/mpeg")
+
+    created = await _create_run(
+        env, headers, card_ids=[card], image_ids=[image], audio_id=audio, tts=True
+    )
+    assert created.status_code == 400, created.text
+    assert created.json()["details"]["reason"] == "tts_audio_conflict"
 
 
 async def test_orchestration_auto_visits_and_manual_empty(env, create_user, login, monkeypatch):
@@ -627,7 +683,9 @@ async def test_orchestration_retry_creates_new_run(env, create_user, login, monk
     headers = _headers(await login("orch_retry"))
     card = await _create_card(env, headers, "冯六")
     image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
-    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    created = await _create_run(
+        env, headers, card_ids=[card], image_ids=[image], subtitles=True, tts=True
+    )
     assert created.status_code == 202, created.text
     await _wait(env)
     old = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
@@ -647,6 +705,9 @@ async def test_orchestration_retry_creates_new_run(env, create_user, login, monk
     old_again = (await env.client.get(created.json()["runUrl"], headers=headers)).json()
     assert old_again["status"] == "failed"
     assert calls["count"] == 4
+    # Retry rebuilds the child request from the stored input payload.
+    assert calls["subtitles"] == [True, True, True, True]
+    assert calls["tts"] == [True, True, True, True]
 
     hold_calls = _stub_video_service(env, monkeypatch, hold=True)
     monkeypatch.setattr(

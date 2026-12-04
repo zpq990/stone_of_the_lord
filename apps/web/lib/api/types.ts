@@ -1145,6 +1145,16 @@ export interface components {
             /** Model */
             model?: string | null;
             /**
+             * Subtitles
+             * @default false
+             */
+            subtitles: boolean;
+            /**
+             * Tts
+             * @default false
+             */
+            tts: boolean;
+            /**
              * Visitlimitpercustomer
              * @default 5
              */
@@ -1679,6 +1689,16 @@ export interface components {
             imageMaterialIds: string[];
             /** Model */
             model?: string | null;
+            /**
+             * Subtitles
+             * @default false
+             */
+            subtitles: boolean;
+            /**
+             * Tts
+             * @default false
+             */
+            tts: boolean;
         };
         /** VideoJobCreated */
         VideoJobCreated: {
@@ -1734,10 +1754,20 @@ export interface components {
             /** Status */
             status: string;
             /**
+             * Subtitles
+             * @default false
+             */
+            subtitles: boolean;
+            /**
              * Taskid
              * Format: uuid
              */
             taskId: string;
+            /**
+             * Tts
+             * @default false
+             */
+            tts: boolean;
             /**
              * Updatedat
              * Format: date-time
@@ -1775,10 +1805,20 @@ export interface components {
             /** Status */
             status: string;
             /**
+             * Subtitles
+             * @default false
+             */
+            subtitles: boolean;
+            /**
              * Taskid
              * Format: uuid
              */
             taskId: string;
+            /**
+             * Tts
+             * @default false
+             */
+            tts: boolean;
             /**
              * Updatedat
              * Format: date-time

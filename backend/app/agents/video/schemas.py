@@ -15,6 +15,8 @@ class VideoJobCreate(CamelModel):
     image_material_ids: list[UUID] = Field(min_length=1)
     audio_material_id: UUID | None = None
     model: str | None = None
+    subtitles: bool = False
+    tts: bool = False
 
     @field_validator("brief")
     @classmethod
@@ -53,6 +55,8 @@ class VideoJobOut(CamelModel):
     image_material_ids: list[UUID] = Field(default_factory=list)
     audio_material_id: UUID | None = None
     output_material_id: UUID | None = None
+    subtitles: bool = False
+    tts: bool = False
     progress: int
     error: str | None = None
     download_url: str | None = None

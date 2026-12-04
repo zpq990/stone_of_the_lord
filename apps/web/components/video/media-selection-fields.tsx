@@ -19,9 +19,11 @@ import type { MediaSelectionController } from "@/lib/hooks/use-media-selection";
 export function MediaSelectionFields({
   selection,
   disabled = false,
+  tts = false,
 }: {
   selection: MediaSelectionController;
   disabled?: boolean;
+  tts?: boolean;
 }) {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
@@ -214,7 +216,9 @@ export function MediaSelectionFields({
             </span>
           ) : (
             <span className="text-xs text-muted-foreground">
-              无音频时每张图 3 秒、静音
+              {tts
+                ? "未上传配音，将按脚本自动生成 TTS 配音"
+                : "无音频时每张图 3 秒、静音"}
             </span>
           )}
         </div>

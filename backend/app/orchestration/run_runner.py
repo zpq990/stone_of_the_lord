@@ -31,6 +31,7 @@ _RETRYABLE_CHILD_CODES = frozenset(
     {
         "video_render_failed",
         "video_script_failed",
+        "video_tts_failed",
         "internal_error",
         "upstream_error",
         "upstream_timeout",

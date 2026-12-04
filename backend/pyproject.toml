@@ -22,6 +22,7 @@ dependencies = [
   "pyyaml>=6.0",
   "fastembed>=0.9.1",
   "pgvector>=0.5.1",
+  "edge-tts>=7.4",
 ]
 
 [build-system]

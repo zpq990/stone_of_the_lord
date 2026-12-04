@@ -208,7 +208,19 @@ export default function VideoDetailPage() {
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">配音</dt>
-                <dd>{data.audioMaterialId ? "有" : "无"}</dd>
+                <dd>
+                  {data.tts ? "TTS" : data.audioMaterialId ? "上传" : "无"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">字幕</dt>
+                <dd>
+                  {!data.subtitles
+                    ? "无"
+                    : data.status === "completed"
+                      ? "已烧录"
+                      : "已开启"}
+                </dd>
               </div>
             </dl>
           </CardContent>

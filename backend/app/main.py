@@ -31,6 +31,7 @@ from app.agents.video.renderer import build_video_renderer
 from app.agents.video.routes import router as video_router
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.service import VideoService
+from app.agents.video.tts import build_tts_provider
 from app.auth.routes import apikeys_router
 from app.auth.routes import internal_router as auth_internal_router
 from app.auth.routes import router as auth_router
@@ -184,6 +185,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             clock=clock,
         )
         video_renderer = build_video_renderer(settings)
+        tts_provider = build_tts_provider(settings)
         video_job_runner = VideoJobRunner(
             settings=settings,
             redis=redis,
@@ -193,9 +195,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             llm_client=llm_client,
             clock=clock,
             renderer=video_renderer,
+            tts_provider=tts_provider,
         )
         if not video_renderer.available:
             logger.warning("video renderer is unavailable; video job creation will return 503")
+        if tts_provider is not None and not tts_provider.available:
+            logger.warning("video TTS provider is unavailable; tts jobs will return 503")
         video_service = VideoService(
             settings=settings,
             data_layer=data_layer,

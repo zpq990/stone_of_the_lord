@@ -41,6 +41,7 @@ class RenderSpec:
     fps: int
     crf: int
     preset: str
+    subtitles: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,10 @@ def build_ffmpeg_args(
         video_map = "[v]"
     else:
         video_map = "[v0]"
+    if spec.subtitles is not None:
+        # Relative name: render() runs ffmpeg with cwd=output.parent.
+        filters.append(f"{video_map}ass={spec.subtitles.name}[vsub]")
+        video_map = "[vsub]"
 
     audio_index = len(spec.images)
     args.extend(
@@ -285,6 +290,7 @@ class FfmpegVideoRenderer:
         args = build_ffmpeg_args(spec, ffmpeg_path=self.ffmpeg_path)
         process = await asyncio.create_subprocess_exec(
             *args,
+            cwd=str(spec.output.parent),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

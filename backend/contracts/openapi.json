@@ -1215,6 +1215,16 @@
             ],
             "title": "Model"
           },
+          "subtitles": {
+            "default": false,
+            "title": "Subtitles",
+            "type": "boolean"
+          },
+          "tts": {
+            "default": false,
+            "title": "Tts",
+            "type": "boolean"
+          },
           "visitLimitPerCustomer": {
             "default": 5,
             "maximum": 10.0,
@@ -2660,6 +2670,16 @@
               }
             ],
             "title": "Model"
+          },
+          "subtitles": {
+            "default": false,
+            "title": "Subtitles",
+            "type": "boolean"
+          },
+          "tts": {
+            "default": false,
+            "title": "Tts",
+            "type": "boolean"
           }
         },
         "required": [
@@ -2805,10 +2825,20 @@
             "title": "Status",
             "type": "string"
           },
+          "subtitles": {
+            "default": false,
+            "title": "Subtitles",
+            "type": "boolean"
+          },
           "taskId": {
             "format": "uuid",
             "title": "Taskid",
             "type": "string"
+          },
+          "tts": {
+            "default": false,
+            "title": "Tts",
+            "type": "boolean"
           },
           "updatedAt": {
             "format": "date-time",
@@ -2917,10 +2947,20 @@
             "title": "Status",
             "type": "string"
           },
+          "subtitles": {
+            "default": false,
+            "title": "Subtitles",
+            "type": "boolean"
+          },
           "taskId": {
             "format": "uuid",
             "title": "Taskid",
             "type": "string"
+          },
+          "tts": {
+            "default": false,
+            "title": "Tts",
+            "type": "boolean"
           },
           "updatedAt": {
             "format": "date-time",

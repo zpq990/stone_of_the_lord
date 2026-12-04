@@ -24,6 +24,8 @@ export interface VideoSubmissionInput {
   imageMaterialIds?: string[];
   audioMaterialId?: string;
   model?: string;
+  subtitles?: boolean;
+  tts?: boolean;
 }
 
 export interface VideoSubmissionError {
@@ -79,6 +81,8 @@ export function useVideoSubmission() {
             imageMaterialIds,
             audioMaterialId,
             model: input.model || undefined,
+            subtitles: input.subtitles ?? false,
+            tts: input.tts ?? false,
           },
         );
         void queryClient.invalidateQueries({ queryKey: ["video"] });

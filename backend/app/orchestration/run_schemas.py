@@ -22,6 +22,8 @@ class OrchestrationRunCreate(CamelModel):
     image_material_ids: list[UUID] = Field(min_length=1)
     audio_material_id: UUID | None = None
     model: str | None = None
+    subtitles: bool = False
+    tts: bool = False
 
     @field_validator("brief")
     @classmethod

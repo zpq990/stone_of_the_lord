@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.agents.video.renderer import VideoRenderError
+from app.agents.video.tts import MockTTSProvider
 from app.auth.models import AuditLog
 from app.data_layer.models.generation import AgentTask
 from tests.conftest import TestEnv as Env
@@ -46,12 +47,18 @@ async def _create_job(
     image_ids: list[str],
     audio_id: str | None = None,
     model: str | None = None,
+    subtitles: bool | None = None,
+    tts: bool | None = None,
 ) -> Any:
     payload: dict[str, Any] = {"brief": brief, "imageMaterialIds": image_ids}
     if audio_id is not None:
         payload["audioMaterialId"] = audio_id
     if model is not None:
         payload["model"] = model
+    if subtitles is not None:
+        payload["subtitles"] = subtitles
+    if tts is not None:
+        payload["tts"] = tts
     return await env.client.post("/api/v1/agents/video/jobs", headers=headers, json=payload)
 
 
@@ -125,6 +132,97 @@ async def test_video_job_without_audio_uses_default_duration(env, create_user, l
     assert spec.audio is None
     assert spec.duration == 6.0
     assert spec.has_audio is False
+    assert spec.subtitles is None
+
+
+async def test_video_job_burns_subtitles(env, create_user, login):
+    await create_user("video_subtitles")
+    headers = _headers(await login("video_subtitles"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    created = await _create_job(env, headers, image_ids=[image], subtitles=True)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["status"] == "completed"
+    assert detail.json()["subtitles"] is True
+
+    task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
+    assert task.json()["result"]["hasSubtitles"] is True
+
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    spec = renderer.last_spec
+    assert spec is not None
+    assert spec.subtitles is not None
+    assert spec.subtitles.name == "subtitles.ass"
+    assert renderer.last_subtitle_text is not None
+    assert "[Script Info]" in renderer.last_subtitle_text
+    assert "[V4+ Styles]" in renderer.last_subtitle_text
+    assert "Dialogue: 0," in renderer.last_subtitle_text
+
+
+async def test_video_job_generates_tts_voiceover(env, create_user, login):
+    await create_user("video_tts")
+    headers = _headers(await login("video_tts"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    created = await _create_job(env, headers, image_ids=[image], tts=True)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    job = detail.json()
+    assert job["status"] == "completed"
+    assert job["tts"] is True
+    assert job["audioMaterialId"] is None
+    assert [item["role"] for item in job["inputs"]] == ["image"]
+
+    task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
+    assert task.json()["result"]["hasTts"] is True
+    assert task.json()["result"]["audioSource"] == "tts"
+    assert task.json()["result"]["hasAudio"] is True
+
+    runner = env.app.state.video_job_runner
+    assert isinstance(runner.tts_provider, MockTTSProvider)
+    assert runner.tts_provider.last_text
+    renderer = runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    spec = renderer.last_spec
+    assert spec is not None
+    assert spec.audio is not None
+    assert spec.audio.name == "voice.wav"
+    assert spec.has_audio is True
+    assert renderer.last_audio_size is not None and renderer.last_audio_size > 0
+
+
+async def test_video_job_rejects_tts_with_uploaded_audio(env, create_user, login):
+    await create_user("video_tts_conflict")
+    headers = _headers(await login("video_tts_conflict"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    audio = await _upload(env, headers, filename="voice.mp3", content=MP3, mime="audio/mpeg")
+
+    created = await _create_job(env, headers, image_ids=[image], audio_id=audio, tts=True)
+    assert created.status_code == 400, created.text
+    assert created.json()["details"]["reason"] == "tts_audio_conflict"
+
+
+async def test_video_job_rejects_tts_when_provider_unavailable(
+    env, create_user, login, monkeypatch
+):
+    await create_user("video_tts_unavailable")
+    headers = _headers(await login("video_tts_unavailable"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    monkeypatch.setattr(env.app.state.video_job_runner, "tts_provider", None)
+
+    created = await _create_job(env, headers, image_ids=[image], tts=True)
+    assert created.status_code == 503, created.text
+    assert created.json()["details"]["reason"] == "tts_unavailable"
 
 
 async def test_video_job_failure_marks_task_failed_and_releases_slot(env, create_user, login):
@@ -293,12 +391,22 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
     image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
 
     runner = env.app.state.video_job_runner
+    captured: dict[str, Any] = {}
 
     async def submit_without_background(
-        principal, *, brief, inputs, model, trace_id, data_context=None
+        principal,
+        *,
+        brief,
+        inputs,
+        model,
+        trace_id,
+        data_context=None,
+        subtitles=False,
+        tts=False,
     ):
         from uuid import UUID
 
+        captured["tts"] = tts
         task = await env.app.state.data_layer.create(
             "agent_task",
             principal.tenant_id,
@@ -335,7 +443,7 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
             "input": "用这张图做一段口播",
             "intent": "video",
             "responseMode": "async",
-            "payload": {"imageMaterialIds": [image]},
+            "payload": {"imageMaterialIds": [image], "tts": True},
         },
     )
     assert response.status_code == 202, response.text
@@ -344,6 +452,7 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
     assert body["agent"] == "video"
     assert body["jobId"]
     assert body["taskId"]
+    assert captured["tts"] is True
 
     task = await env.client.get(body["statusUrl"], headers=headers)
     assert task.status_code == 200

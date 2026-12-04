@@ -1,10 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import { validateVideoFiles } from "@/lib/validators";
+import { validateVideoFiles, videoFormSchema } from "@/lib/validators";
 
 function makeFile(name: string, type: string, size = 10): File {
   return new File([new Uint8Array(size)], name, { type });
 }
+
+describe("videoFormSchema", () => {
+  it("defaults subtitles and tts to false and accepts true toggles", () => {
+    const parsed = videoFormSchema.parse({ brief: "做一段口播" });
+    expect(parsed.subtitles).toBe(false);
+    expect(parsed.tts).toBe(false);
+    expect(
+      videoFormSchema.parse({ brief: "做一段口播", subtitles: true, tts: true })
+        .tts,
+    ).toBe(true);
+  });
+});
 
 describe("validateVideoFiles", () => {
   it("accepts a valid image and optional audio", () => {

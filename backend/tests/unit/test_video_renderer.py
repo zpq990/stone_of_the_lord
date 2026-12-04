@@ -17,7 +17,13 @@ from app.agents.video.renderer import (
 )
 
 
-def _spec(tmp_path: Path, *, with_audio: bool, images: int = 2) -> RenderSpec:
+def _spec(
+    tmp_path: Path,
+    *,
+    with_audio: bool,
+    images: int = 2,
+    subtitles: Path | None = None,
+) -> RenderSpec:
     paths = tuple(tmp_path / f"img{i}.png" for i in range(images))
     return RenderSpec(
         images=paths,
@@ -31,6 +37,7 @@ def _spec(tmp_path: Path, *, with_audio: bool, images: int = 2) -> RenderSpec:
         fps=30,
         crf=23,
         preset="veryfast",
+        subtitles=subtitles,
     )
 
 
@@ -85,6 +92,29 @@ def test_build_ffmpeg_args_silent_single_image(tmp_path: Path) -> None:
     assert "concat=n=" not in filter_graph
     assert "anullsrc=channel_layout=stereo:sample_rate=44100" in args
     assert "[v0]" in args
+    assert "ass=" not in filter_graph
+
+
+def test_build_ffmpeg_args_burns_subtitles(tmp_path: Path) -> None:
+    subtitle = tmp_path / "subtitles.ass"
+    spec = _spec(tmp_path, with_audio=False, images=1, subtitles=subtitle)
+    args = build_ffmpeg_args(spec, ffmpeg_path="ffmpeg")
+    filter_graph = args[args.index("-filter_complex") + 1]
+    assert "[v0]ass=subtitles.ass[vsub]" in filter_graph
+    assert "[vsub]" in args
+    assert "-vf" not in args
+    assert str(subtitle) not in filter_graph
+    # The relative name is resolved by render() running ffmpeg in the output directory.
+    assert args[args.index("-map") + 1] == "[vsub]"
+
+
+def test_build_ffmpeg_args_burns_subtitles_after_concat(tmp_path: Path) -> None:
+    spec = _spec(tmp_path, with_audio=True, images=2, subtitles=tmp_path / "subtitles.ass")
+    args = build_ffmpeg_args(spec, ffmpeg_path="ffmpeg")
+    filter_graph = args[args.index("-filter_complex") + 1]
+    assert "concat=n=2:v=1:a=0" in filter_graph
+    assert "[v]ass=subtitles.ass[vsub]" in filter_graph
+    assert args[args.index("-map") + 1] == "[vsub]"
 
 
 def test_rotation_degrees_reads_side_data_then_tags() -> None:

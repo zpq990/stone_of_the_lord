@@ -110,12 +110,16 @@ export const videoFormSchema = z.object({
     .min(1, "请输入视频主题")
     .max(2000, "主题不能超过 2000 个字符"),
   model: z.string().trim().optional(),
+  subtitles: z.boolean().default(false),
+  tts: z.boolean().default(false),
 });
 
 export const orchestrationFormSchema = z.object({
   brief: z.string().trim().max(2000, "主题不能超过 2000 个字符"),
   visitLimitPerCustomer: z.number().int().min(0).max(10),
   model: z.string().trim().optional(),
+  subtitles: z.boolean().default(false),
+  tts: z.boolean().default(false),
 });
 
 export function validateOrchestrationSelection(
@@ -201,4 +205,6 @@ export type ApiKeyFormValues = z.infer<typeof apiKeyFormSchema>;
 export type ResearchFormValues = z.infer<typeof researchFormSchema>;
 export type CopywritingFormValues = z.infer<typeof copywritingFormSchema>;
 export type VideoFormValues = z.infer<typeof videoFormSchema>;
+export type VideoFormInput = z.input<typeof videoFormSchema>;
 export type OrchestrationFormValues = z.infer<typeof orchestrationFormSchema>;
+export type OrchestrationFormInput = z.input<typeof orchestrationFormSchema>;

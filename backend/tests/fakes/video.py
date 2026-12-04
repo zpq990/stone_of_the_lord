@@ -24,6 +24,8 @@ class FakeVideoRenderer:
         self.fail = fail
         self.gate = gate
         self.last_spec: RenderSpec | None = None
+        self.last_subtitle_text: str | None = None
+        self.last_audio_size: int | None = None
 
     @property
     def available(self) -> bool:
@@ -37,6 +39,12 @@ class FakeVideoRenderer:
 
     async def render(self, spec: RenderSpec, on_progress: ProgressCallback) -> RenderResult:
         self.last_spec = spec
+        self.last_subtitle_text = (
+            spec.subtitles.read_text(encoding="utf-8") if spec.subtitles is not None else None
+        )
+        self.last_audio_size = (
+            spec.audio.stat().st_size if spec.audio is not None and spec.audio.is_file() else None
+        )
         for percent in self.steps:
             await on_progress(percent)
         if self.gate is not None:

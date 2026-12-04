@@ -133,6 +133,11 @@ class Settings(BaseSettings):
     video_preset: str = "veryfast"
     video_output_max_bytes: int = 500 * 1024 * 1024
     video_script_max_tokens: int = 1200
+    video_subtitle_font: str = "Microsoft YaHei"
+    video_tts_provider: Literal["edge", "mock", "none"] = "edge"
+    video_tts_voice: str = "zh-CN-XiaoxiaoNeural"
+    video_tts_rate: str = "+0%"
+    video_tts_timeout_seconds: float = Field(default=60.0, gt=0)
     video_temp_dir: Path = ROOT_DIR / "backend" / ".data" / "video"
 
     # Orchestration (sales data -> video, single worker)

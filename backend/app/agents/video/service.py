@@ -55,6 +55,7 @@ class VideoService:
                 "Video renderer is not available",
                 details={"reason": "ffmpeg_missing"},
             )
+        self.validate_options(request)
         inputs = await self.resolve_inputs(principal, request)
         task, job = await self.runner.submit(
             principal,
@@ -63,6 +64,8 @@ class VideoService:
             model=model,
             trace_id=trace_id,
             data_context=data_context,
+            subtitles=request.subtitles,
+            tts=request.tts,
         )
         task_id = UUID(str(task["id"]))
         job_id = UUID(str(job["id"]))
@@ -113,6 +116,21 @@ class VideoService:
             audio = _resolved(row)
 
         return ResolvedInputs(images=tuple(images), audio=audio)
+
+    def validate_options(self, request: VideoJobCreate) -> None:
+        if not request.tts:
+            return
+        if request.audio_material_id is not None:
+            raise ValidationError(
+                "tts and audioMaterialId cannot be used together",
+                details={"reason": "tts_audio_conflict"},
+            )
+        provider = self.runner.tts_provider
+        if provider is None or not provider.available:
+            raise ServiceUnavailable(
+                "TTS provider is not available",
+                details={"reason": "tts_unavailable"},
+            )
 
     async def list_jobs(
         self,
@@ -196,6 +214,8 @@ class VideoService:
             image_material_ids=image_ids,
             audio_material_id=audio_id,
             output_material_id=output_id,
+            subtitles=bool(row.get("subtitles")),
+            tts=bool(row.get("tts")),
             progress=int(row.get("progress") or 0),
             error=row.get("error"),
             download_url=f"/api/v1/files/{output_id}" if output_id else None,

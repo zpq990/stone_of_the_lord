@@ -13,13 +13,18 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { ModelSelect } from "@/components/generation/model-select";
 import { MediaSelectionFields } from "@/components/video/media-selection-fields";
 import { useMediaSelection } from "@/lib/hooks/use-media-selection";
 import { useVideoSubmission } from "@/lib/hooks/use-video-job";
-import { videoFormSchema, type VideoFormValues } from "@/lib/validators";
+import {
+  videoFormSchema,
+  type VideoFormInput,
+  type VideoFormValues,
+} from "@/lib/validators";
 
 export function VideoGenerationPanel() {
   const router = useRouter();
@@ -32,11 +37,18 @@ export function VideoGenerationPanel() {
     handleSubmit,
     setValue,
     formState: { errors },
-  } = useForm<VideoFormValues>({
+  } = useForm<VideoFormInput, unknown, VideoFormValues>({
     resolver: zodResolver(videoFormSchema),
-    defaultValues: { brief: "", model: "" },
+    defaultValues: { brief: "", model: "", subtitles: false, tts: false },
   });
   const model = useWatch({ control, name: "model", defaultValue: "" });
+  const subtitles = useWatch({
+    control,
+    name: "subtitles",
+    defaultValue: false,
+  });
+  const tts = useWatch({ control, name: "tts", defaultValue: false });
+  const audioSelected = Boolean(selection.audio || selection.libraryAudio);
 
   async function onSubmit(values: VideoFormValues) {
     const validation = selection.validate();
@@ -48,6 +60,8 @@ export function VideoGenerationPanel() {
       brief: values.brief.trim(),
       ...selection.toPayload(),
       model: values.model || undefined,
+      subtitles: values.subtitles,
+      tts: values.tts && !audioSelected,
     });
     if (created) router.push(`/video/${created.jobId}`);
   }
@@ -92,7 +106,41 @@ export function VideoGenerationPanel() {
             </div>
           </div>
 
-          <MediaSelectionFields selection={selection} disabled={busy} />
+          <MediaSelectionFields
+            selection={selection}
+            disabled={busy}
+            tts={tts && !audioSelected}
+          />
+
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <Checkbox
+              checked={tts && !audioSelected}
+              onCheckedChange={(checked) =>
+                setValue("tts", checked === true)
+              }
+              disabled={busy || audioSelected}
+            />
+            <span>自动配音（TTS）</span>
+            <span className="text-xs text-muted-foreground">
+              {audioSelected
+                ? "已选择配音，TTS 自动关闭"
+                : "无上传配音时按脚本生成语音"}
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <Checkbox
+              checked={subtitles}
+              onCheckedChange={(checked) =>
+                setValue("subtitles", checked === true)
+              }
+              disabled={busy}
+            />
+            <span>烧录字幕</span>
+            <span className="text-xs text-muted-foreground">
+              按生成脚本逐句显示；有配音时按音频时长对齐
+            </span>
+          </label>
 
           <div>
             <Label htmlFor="video-model" className="mb-1.5">

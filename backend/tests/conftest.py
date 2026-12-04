@@ -17,6 +17,7 @@ from app.agents.sales.actions.service import SalesActionService
 from app.agents.sales.service import SalesAgentService
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.service import VideoService
+from app.agents.video.tts import MockTTSProvider
 from app.auth.crypto import hash_password
 from app.auth.models import User
 from app.auth.service import AuthService
@@ -52,6 +53,7 @@ def settings(tmp_path) -> Settings:
             "retrieval_min_score": 0.0,
             "video_reconcile_on_startup": False,
             "video_renderer": "mock",
+            "video_tts_provider": "mock",
             "video_temp_dir": tmp_path / "video",
             "orchestration_reconcile_on_startup": False,
             "orchestration_poll_seconds": 0.05,
@@ -127,6 +129,7 @@ async def env(app) -> AsyncIterator[TestEnv]:
             llm_client=app.state.llm_client,
             clock=app.state.clock,
             renderer=fake_renderer,
+            tts_provider=MockTTSProvider(),
         )
         video_service = VideoService(
             settings=settings,

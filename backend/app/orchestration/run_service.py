@@ -66,6 +66,8 @@ class OrchestrationService:
             image_material_ids=request.image_material_ids,
             audio_material_id=request.audio_material_id,
             model=request.model,
+            subtitles=request.subtitles,
+            tts=request.tts,
         )
         model = self.video_service.runner.resolve_model(request.model)
         self.video_service.runner.require_llm()
@@ -74,6 +76,7 @@ class OrchestrationService:
                 "Video renderer is not available",
                 details={"reason": "ffmpeg_missing"},
             )
+        self.video_service.validate_options(video_request)
         await self.video_service.resolve_inputs(principal, video_request)
         snapshot, context = await fetch_sources(
             self.data_layer,
@@ -99,6 +102,8 @@ class OrchestrationService:
                 str(request.audio_material_id) if request.audio_material_id else None
             ),
             "model": model.alias,
+            "subtitles": request.subtitles,
+            "tts": request.tts,
         }
         task: dict[str, Any] | None = None
         run: dict[str, Any] | None = None
@@ -508,6 +513,8 @@ def _request_from_input(value: Any) -> OrchestrationRunCreate:
             image_material_ids=value["imageMaterialIds"],
             audio_material_id=value.get("audioMaterialId"),
             model=value.get("model"),
+            subtitles=bool(value.get("subtitles", False)),
+            tts=bool(value.get("tts", False)),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValidationError("Run input is incomplete") from exc

@@ -192,6 +192,112 @@ async def test_aggregate_streams_two_agents_and_audits_once(
     assert int(await env.redis.get(f"gen:active:{user.id}") or 0) == 0
 
 
+async def test_aggregate_splits_input_per_intent(
+    env, create_user, login, serialized_data_layer
+) -> None:
+    await create_user("agg-split")
+    headers = await _headers(login, "agg-split")
+
+    response = await _aggregate(
+        env,
+        headers,
+        input="调研 AI CRM 趋势并写一条朋友圈文案",
+    )
+    assert response.status_code == 200, response.text
+
+    frames = parse_sse(response.text)
+    done = frames[-1][1]
+    assert done["status"] == "completed"
+    result_by_stream = {
+        payload["stream_id"]: payload["result_id"]
+        for event, payload in frames
+        if event == "stream_done"
+    }
+
+    research = await env.client.get(
+        f"/api/v1/agents/research/{result_by_stream['research']}", headers=headers
+    )
+    assert research.status_code == 200, research.text
+    assert research.json()["topic"] == "调研 AI CRM 趋势"
+
+    copywriting = await env.client.get(
+        f"/api/v1/agents/copywriting/{result_by_stream['copywriting']}",
+        headers=headers,
+    )
+    assert copywriting.status_code == 200, copywriting.text
+    assert copywriting.json()["purpose"] == "AI CRM 趋势，写一条朋友圈文案"
+
+
+async def test_aggregate_explicit_payload_wins_over_split(
+    env, create_user, login, serialized_data_layer
+) -> None:
+    await create_user("agg-split-override")
+    headers = await _headers(login, "agg-split-override")
+
+    response = await _aggregate(
+        env,
+        headers,
+        input="调研 AI CRM 趋势并写一条朋友圈文案",
+        payload={
+            "useSearch": False,
+            "topic": "自定义调研主题",
+            "purpose": "自定义文案用途",
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    frames = parse_sse(response.text)
+    result_by_stream = {
+        payload["stream_id"]: payload["result_id"]
+        for event, payload in frames
+        if event == "stream_done"
+    }
+
+    research = await env.client.get(
+        f"/api/v1/agents/research/{result_by_stream['research']}", headers=headers
+    )
+    assert research.status_code == 200, research.text
+    assert research.json()["topic"] == "自定义调研主题"
+
+    copywriting = await env.client.get(
+        f"/api/v1/agents/copywriting/{result_by_stream['copywriting']}",
+        headers=headers,
+    )
+    assert copywriting.status_code == 200, copywriting.text
+    assert copywriting.json()["purpose"] == "自定义文案用途"
+
+
+async def test_aggregate_falls_back_to_full_input_when_not_splittable(
+    env, create_user, login, serialized_data_layer
+) -> None:
+    await create_user("agg-split-fallback")
+    headers = await _headers(login, "agg-split-fallback")
+    input_text = "AI CRM 趋势，写一条朋友圈文案"
+
+    response = await _aggregate(env, headers, input=input_text)
+    assert response.status_code == 200, response.text
+
+    frames = parse_sse(response.text)
+    result_by_stream = {
+        payload["stream_id"]: payload["result_id"]
+        for event, payload in frames
+        if event == "stream_done"
+    }
+
+    research = await env.client.get(
+        f"/api/v1/agents/research/{result_by_stream['research']}", headers=headers
+    )
+    assert research.status_code == 200, research.text
+    assert research.json()["topic"] == input_text
+
+    copywriting = await env.client.get(
+        f"/api/v1/agents/copywriting/{result_by_stream['copywriting']}",
+        headers=headers,
+    )
+    assert copywriting.status_code == 200, copywriting.text
+    assert copywriting.json()["purpose"] == input_text
+
+
 async def test_aggregate_partial_failure_keeps_successful_stream(
     env, create_user, login, serialized_data_layer
 ) -> None:

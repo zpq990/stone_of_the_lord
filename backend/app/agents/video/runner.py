@@ -24,6 +24,8 @@ from app.agents.video.renderer import (
     even_dimensions,
     plan_image_durations,
 )
+from app.agents.video.subtitles import build_cues, clean_script, write_ass
+from app.agents.video.tts import TTSError, TTSProvider
 from app.agents.video.types import ResolvedInputs
 from app.common.errors import AppError, ServiceUnavailable
 from app.common.ids import new_uuid7
@@ -54,6 +56,7 @@ class VideoJobRunner:
         llm_client: LLMClient | None,
         clock: Clock,
         renderer: VideoRenderer,
+        tts_provider: TTSProvider | None = None,
     ) -> None:
         self.settings = settings
         self.redis = redis
@@ -63,6 +66,7 @@ class VideoJobRunner:
         self.llm_client = llm_client
         self.clock = clock
         self.renderer = renderer
+        self.tts_provider = tts_provider
         self.settings.video_temp_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task[None]] = set()
         self._job_tasks: dict[UUID, asyncio.Task[None]] = {}
@@ -95,6 +99,8 @@ class VideoJobRunner:
         model: ModelInfo,
         trace_id: str | None,
         data_context: str | None = None,
+        subtitles: bool = False,
+        tts: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         slot = await acquire_generation_slot(
             self.redis,
@@ -115,6 +121,8 @@ class VideoJobRunner:
                         "audioMaterialId": str(inputs.audio.id) if inputs.audio else None,
                         "model": model.alias,
                         "dataContext": data_context,
+                        "subtitles": subtitles,
+                        "tts": tts,
                     },
                     "status": "queued",
                     "trace_id": trace_id,
@@ -132,6 +140,8 @@ class VideoJobRunner:
                     "brief": brief,
                     "input_material_ids": [str(item.id) for item in inputs.images],
                     "audio_material_id": inputs.audio.id if inputs.audio else None,
+                    "subtitles": subtitles,
+                    "tts": tts,
                     "progress": 0,
                 },
                 trace_id=trace_id,
@@ -161,6 +171,8 @@ class VideoJobRunner:
                 slot=slot,
                 trace_id=trace_id,
                 data_context=data_context,
+                subtitles=subtitles,
+                tts=tts,
             )
         )
         self._tasks.add(background)
@@ -212,6 +224,8 @@ class VideoJobRunner:
         slot: GenerationSlot,
         trace_id: str | None,
         data_context: str | None = None,
+        subtitles: bool = False,
+        tts: bool = False,
     ) -> None:
         temp_dir = Path(
             tempfile.mkdtemp(prefix=f"video-{job_id.hex[:12]}-", dir=self.settings.video_temp_dir)
@@ -234,21 +248,22 @@ class VideoJobRunner:
                 audio_duration: float | None = await self.renderer.probe_audio_duration(audio_path)
             else:
                 audio_duration = None
-            durations = plan_image_durations(
-                len(image_paths),
-                audio_duration,
-                self.settings.video_default_image_seconds,
+            script_duration = (
+                audio_duration
+                if audio_duration is not None
+                else len(image_paths) * self.settings.video_default_image_seconds
             )
-            total_duration = sum(durations)
 
             stage = "script"
             script = await self._generate_script(
                 brief,
                 image_count=len(image_paths),
                 has_audio=audio_path is not None,
-                duration_seconds=total_duration,
+                duration_seconds=script_duration,
                 model=model,
                 data_context=data_context,
+                subtitles=subtitles,
+                tts=tts,
             )
             await self._set_job(
                 principal,
@@ -257,6 +272,60 @@ class VideoJobRunner:
                 trace_id=trace_id,
             )
             await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
+
+            if tts:
+                if audio_path is not None:
+                    raise VideoRenderError(
+                        "video_invalid_media",
+                        "Uploaded audio and TTS cannot be used together",
+                    )
+                if self.tts_provider is None or not self.tts_provider.available:
+                    raise VideoRenderError("video_tts_unavailable", "TTS provider is not available")
+                stage = "tts"
+                await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
+                tts_text = clean_script(script)
+                if not tts_text:
+                    raise VideoRenderError("video_tts_failed", "模型未生成可朗读的脚本")
+                tts_path = temp_dir / f"voice{self.tts_provider.output_suffix}"
+                try:
+                    await self.tts_provider.synthesize(tts_text, tts_path)
+                except TTSError as exc:
+                    raise VideoRenderError(exc.code, exc.message) from exc
+                audio_path = tts_path
+                try:
+                    audio_duration = await self.renderer.probe_audio_duration(tts_path)
+                except VideoRenderError as exc:
+                    raise VideoRenderError("video_tts_failed", "生成的配音无法读取") from exc
+
+            durations = plan_image_durations(
+                len(image_paths),
+                audio_duration,
+                self.settings.video_default_image_seconds,
+            )
+            total_duration = sum(durations)
+
+            subtitle_path: Path | None = None
+            if subtitles:
+                try:
+                    cues = build_cues(script, total_duration)
+                    if cues:
+                        subtitle_path = temp_dir / "subtitles.ass"
+                        write_ass(
+                            cues,
+                            subtitle_path,
+                            width=width,
+                            height=height,
+                            font=self.settings.video_subtitle_font,
+                        )
+                    else:
+                        logger.warning(
+                            "video script produced no subtitle cues",
+                            extra={"job_id": str(job_id)},
+                        )
+                except OSError as exc:
+                    raise VideoRenderError(
+                        "video_subtitles_failed", "Unable to write subtitle file"
+                    ) from exc
 
             stage = "rendering"
             await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
@@ -273,6 +342,7 @@ class VideoJobRunner:
                 fps=self.settings.video_fps,
                 crf=self.settings.video_crf,
                 preset=self.settings.video_preset,
+                subtitles=subtitle_path,
             )
             last_progress = {"value": -100, "at": 0.0}
 
@@ -311,6 +381,7 @@ class VideoJobRunner:
             checksum = await asyncio.to_thread(_sha256_file, output_path)
             with output_path.open("rb") as handle:
                 await self.storage.put_stream(storage_key, handle, "video/mp4", output_size)
+            audio_source = "tts" if tts else ("upload" if audio_path is not None else "none")
             try:
                 material = await self.data_layer.create(
                     "material",
@@ -329,6 +400,9 @@ class VideoJobRunner:
                             "height": height,
                             "durationSeconds": round(total_duration, 3),
                             "hasAudio": audio_path is not None,
+                            "hasSubtitles": subtitle_path is not None,
+                            "hasTts": tts,
+                            "audioSource": audio_source,
                         },
                     },
                     trace_id=trace_id,
@@ -366,6 +440,9 @@ class VideoJobRunner:
                         "height": height,
                         "imageCount": len(image_paths),
                         "hasAudio": audio_path is not None,
+                        "hasSubtitles": subtitle_path is not None,
+                        "hasTts": tts,
+                        "audioSource": audio_source,
                         "progress": 100,
                         "stage": "completed",
                     },
@@ -413,6 +490,8 @@ class VideoJobRunner:
         duration_seconds: float,
         model: ModelInfo,
         data_context: str | None = None,
+        subtitles: bool = False,
+        tts: bool = False,
     ) -> str:
         llm = self.require_llm()
         messages = build_script_messages(
@@ -421,6 +500,8 @@ class VideoJobRunner:
             has_audio=has_audio,
             duration_seconds=duration_seconds,
             data_context=data_context,
+            subtitles=subtitles,
+            tts=tts,
         )
         parts: list[str] = []
         async for delta in llm.stream_chat(

@@ -6,6 +6,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Index,
     SmallInteger,
@@ -41,6 +42,12 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     audio_material_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    subtitles: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    tts: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     script: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     output_material_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)

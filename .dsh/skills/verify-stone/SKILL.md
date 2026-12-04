@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent + 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.13）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**。
-- **尚未实现**：多子流聚合、视频 TTS/字幕、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.18）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（可选字幕烧录 + Edge TTS 自动配音）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**。
+- **尚未实现**：字幕逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -448,7 +448,7 @@ curl -s -X POST ... -d '{"brief":"静音","imageMaterialIds":["'$IMG1'"]}'
 ```
 
 - 服务重启后遗留 `queued/running` 任务应变为 `failed`，`error` 含 `server_restarted`（`STONE_VIDEO_RECONCILE_ON_STARTUP=true`）。
-- 自动化：`uv run pytest tests/unit/test_video_renderer.py tests/integration/test_video_jobs.py -q`。
+- 自动化：`uv run pytest tests/unit/test_video_renderer.py tests/unit/test_video_subtitles.py tests/integration/test_video_jobs.py -q`。
 
 ### 2.13 跨 Agent 编排（数据 → 视频）
 
@@ -654,7 +654,97 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
 
 - 用第 1 步返回的 `intents` 手动调 `POST /api/v1/gateway/dispatch`（`responseMode=aggregate`），预期与 2.17 一致：两路 completed、一条 `gateway.dispatch` 审计、`gen:active` 归零。
 - 自动化：`uv run pytest tests/unit/test_multi_intent.py tests/integration/test_gateway.py -q`。
-- 边界：只识别 research + copywriting；未改规则 YAML/classifier；两路子流共享原输入；route 不做 scope 预检（缺 scope 时 aggregate 返回 403）。
+- 边界：只识别 research + copywriting；未改规则 YAML/classifier；v1.15 时两路子流共享原输入（v1.16 已按意图拆分，见 2.19）；route 不做 scope 预检（缺 scope 时 aggregate 返回 403）。
+
+### 2.19 aggregate 按意图拆分输入（v1.16）
+
+```bash
+# 1. 混合输入：两路子流使用拆分后的输入
+curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"调研 AI CRM 趋势并写一条朋友圈文案","responseMode":"aggregate","intents":["research","copywriting"],"payload":{"useSearch":false}}'
+# 预期：两路 completed；research 详情 topic="调研 AI CRM 趋势"；
+#       copywriting 详情 purpose="AI CRM 趋势，写一条朋友圈文案"
+
+# 2. 显式 payload 覆盖自动拆分
+#    同一 input，payload 增加 {"topic":"自定义调研主题","purpose":"自定义文案用途"}
+# 预期：research.topic=自定义调研主题；copywriting.purpose=自定义文案用途
+
+# 3. 不可拆分回退：没有调研动作词
+curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"AI CRM 趋势，写一条朋友圈文案","responseMode":"aggregate","intents":["research","copywriting"],"payload":{"useSearch":false}}'
+# 预期：两路仍使用完整 input；research.topic=完整 input，copywriting.purpose=完整 input 前 64 字
+```
+
+- 自动化：`uv run pytest tests/unit/test_multi_intent.py tests/integration/test_gateway_aggregate.py -q`（拆分、显式覆盖、聚合回归）。
+- 边界：只在 aggregate 执行时拆分；单意图 dispatch 不变；无新增请求字段/OpenAPI 变更。
+
+### 2.20 视频字幕烧录（v1.17）
+
+> 前置：同 2.12（真实 ffmpeg + `STONE_VIDEO_RENDERER=ffmpeg`）；本机需有 CJK 字体，默认 `STONE_VIDEO_SUBTITLE_FONT=Microsoft YaHei`（Linux 可改为 `Noto Sans CJK SC` 等）。
+
+```bash
+# 1. 开启字幕（无音频：单图 3s）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"字幕静音冒烟","imageMaterialIds":["'$IMG1'"],"subtitles":true}'
+# 轮询详情预期：completed；subtitles=true；script 非空；task.result.hasSubtitles=true
+# 下载后 ffprobe：h264 1280x720 + aac + duration≈3s（没有独立 subtitle 流，字幕已烧进画面）
+
+# 2. 有音频：字幕按 10s 音频时长分配
+curl -s -X POST ... -d '{"brief":"字幕配音冒烟","imageMaterialIds":["'$IMG1'"],"audioMaterialId":"'$AUDIO'","subtitles":true}'
+# 预期：completed；duration≈10s；抽帧可见底部逐句字幕（ffmpeg -ss 1.5 -i out.mp4 -frames:v 1 frame.png）
+
+# 3. 关闭字幕（默认）：保持旧行为
+curl -s -X POST ... -d '{"brief":"关闭字幕冒烟","imageMaterialIds":["'$IMG1'"],"audioMaterialId":"'$AUDIO'"}'
+# 预期：completed；subtitles=false；画面无字幕
+
+# 4. 编排/网关透传
+# POST /api/v1/agents/orchestration/runs 带 "subtitles":true
+# 预期：子视频 detail.subtitles=true；重试后仍为 true（input_payload 保留）
+# POST /api/v1/gateway/dispatch（video/orchestration，payload.subtitles=true）同上
+```
+
+- 自动化：`uv run pytest tests/unit/test_video_subtitles.py tests/unit/test_video_renderer.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py -q`。
+- 边界：无逐字时间戳，长脚本在短视频里可能切换较快；无有效 cue 时只告警不失败；字幕文件写在临时目录，任务结束即删除；不生成外挂 SRT。
+- 迁移：`uv run alembic upgrade head` 应执行 `0005_video_task_subtitles`。
+
+### 2.21 视频 TTS 自动配音（v1.18）
+
+> 前置：同 2.12；`STONE_VIDEO_TTS_PROVIDER=edge`（默认，需联网；无网可改 `mock` 只验证链路，不能冒充真实语音通过）。
+
+```bash
+# 1. TTS（无上传音频；单图）：脚本自动合成配音
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"TTS 配音冒烟","imageMaterialIds":["'$IMG1'"],"tts":true}'
+# 预期：completed；detail.tts=true；audioMaterialId=null；
+#       task.result.audioSource="tts"、hasTts=true、hasAudio=true
+# 下载后 ffprobe：h264 1280x720 + aac；duration≈脚本语音时长（非固定 3s）
+# 音轨非静音：ffmpeg -i out.mp4 -af volumedetect -f null -（mean_volume 明显大于 -50dB）
+
+# 2. TTS + 字幕
+curl -s -X POST ... -d '{"brief":"TTS 字幕冒烟","imageMaterialIds":["'$IMG1'"],"tts":true,"subtitles":true}'
+# 预期：completed；tts=true、subtitles=true；字幕按生成语音总时长分配；抽帧可见字幕
+
+# 3. 互斥：上传音频 + TTS
+curl -s -X POST ... -d '{"brief":"冲突","imageMaterialIds":["'$IMG1'"],"audioMaterialId":"'$AUDIO'","tts":true}'
+# 预期：400；details.reason="tts_audio_conflict"
+
+# 4. TTS 关闭：沿用上传音频（10s）或静音（每图 3s）
+curl -s -X POST ... -d '{"brief":"关闭 TTS","imageMaterialIds":["'$IMG1'"],"audioMaterialId":"'$AUDIO'"}'
+# 预期：completed；tts=false；duration≈10s
+
+# 5. 编排/网关透传
+# POST /api/v1/agents/orchestration/runs 带 "tts":true
+# 预期：子视频 detail.tts=true；重试后仍为 true；与 audioMaterialId 同时出现 -> 400
+# POST /api/v1/gateway/dispatch（video/orchestration，payload.tts=true）同上
+```
+
+- 自动化：`uv run pytest tests/unit/test_video_tts.py tests/unit/test_video_subtitles.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py -q`。
+- 边界：TTS 为整段脚本合成，无逐字时间戳/音色选择 UI；音频只写临时目录，不落素材库；Edge 失败为 `video_tts_failed`（编排自动重试 1 次），Provider 不可用为 `tts_unavailable`（503）。
+- 迁移：`uv run alembic upgrade head` 应执行 `0006_video_task_tts`。
 
 ---
 
@@ -710,7 +800,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 19 | 窄屏（<1024px）打开 | 侧边栏收起，可通过菜单打开导航 |
 | 20 | 视频页选择 1–3 张图片 + 可选音频 → 创建 | 逐张上传提示；成功后跳 `/video/{id}`；首图提示“决定分辨率/方向” |
 | 21 | 视频详情轮询 | 状态 queued→running→completed，进度条递增；完成后 `<video>` 可播放 |
-| 22 | 检查成片与脚本 | 成片分辨率/方向跟随首图；脚本完整展示且可复制；无字幕 |
+| 22 | 检查成片与脚本 | 成片分辨率/方向跟随首图；脚本完整展示且可复制；未开启字幕时画面无字幕 |
 | 23 | 返回 `/video` 历史 | 新任务出现在历史列表；状态/时间/缩略图正确；点击回到详情 |
 | 24 | 上传非法类型/超大文件 | 前端即时提示；不会发起创建请求 |
 | 25 | 视频页点“客户数据生成” | 进入 `/video/orchestrate`；页头/导航标题正确 |
@@ -749,6 +839,12 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 58 | 全局页输入“调研 AI CRM 趋势并写一条朋友圈文案” | 显示「并行意图」两路徽章与“建议并行”卡片；不自动发请求 |
 | 59 | 点击卡片内“并行生成” | 两栏流式增长；完成后各自出现“查看结果”；调研/文案历史出现新记录 |
 | 60 | 并行生成中点“停止接收”后重新输入单意图句子 | 提示“已停止接收”与后台继续；单意图结果不显示并行卡片 |
+| 61 | 普通视频页勾选「烧录字幕」后提交 | 请求体含 `subtitles:true`；详情“字幕”显示“已开启/已烧录”；成片画面底部出现逐句字幕 |
+| 62 | 编排页勾选「烧录字幕」后提交 | 子视频 `subtitles=true`；重试后仍保留；详情同 61 |
+| 63 | 不勾选字幕提交（默认） | 请求体 `subtitles:false`；详情“字幕”显示“无”；画面无字幕 |
+| 64 | 普通视频页勾选「自动配音（TTS）」后提交 | 请求体 `tts:true`；详情配音显示“TTS”；成片有非静音音轨，时长跟随语音 |
+| 65 | 已上传/选择配音音频后查看 TTS 开关 | 开关禁用并提示“已选择配音，TTS 自动关闭”；提交 `tts:false` |
+| 66 | 编排页勾选 TTS 后提交并重试 | 子视频 `tts=true`；重试后仍保留；详情同 64 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -772,6 +868,9 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] NL 销售执行：plan/confirm/cancel、澄清、过期、重复确认、跨用户 404、审计脱敏（第 2.16 部分）通过
 - [ ] 多子流聚合：aggregate 双流、stream_done/stream_error、部分失败、槽位预占、单条审计、断连继续（第 2.17 部分）通过
 - [ ] 自动多意图建议：route 多意图/单意图/销售不升级、Web 并行卡片、显式点击与停止（第 2.18 部分）通过
+- [ ] aggregate 输入拆分：混合输入 topic/purpose、显式覆盖、不可拆分回退（第 2.19 部分）通过
+- [ ] 字幕烧录：普通视频/编排/网关切换、无音频 3s、有音频 10s、关闭保持旧行为（第 2.20 部分）通过
+- [ ] TTS 自动配音：Edge 真实语音、TTS+字幕、音频互斥 400、关闭沿用旧行为、编排透传/重试（第 2.21 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

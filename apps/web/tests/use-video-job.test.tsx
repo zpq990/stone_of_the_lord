@@ -54,7 +54,40 @@ describe("useVideoSubmission", () => {
       imageMaterialIds: ["library-1", "library-2", "upload-1"],
       audioMaterialId: "library-audio",
       model: undefined,
+      subtitles: false,
+      tts: false,
     });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["materials"] });
+  });
+
+  it("passes the tts toggle to the create endpoint", async () => {
+    vi.mocked(uploadMedia).mockResolvedValue({
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: undefined,
+    });
+    post.mockClear();
+    post.mockResolvedValue({ jobId: "job-2", taskId: "task-2" });
+    const queryClient = new QueryClient();
+    const { result } = renderHook(() => useVideoSubmission(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      await result.current.submit({
+        brief: "TTS",
+        images: [new File(["image"], "local.png", { type: "image/png" })],
+        audio: null,
+        tts: true,
+      });
+    });
+
+    expect(post).toHaveBeenCalledWith("/api/v1/agents/video/jobs", {
+      brief: "TTS",
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: undefined,
+      model: undefined,
+      subtitles: false,
+      tts: true,
+    });
   });
 });
