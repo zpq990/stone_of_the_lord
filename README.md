@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合（含取消/重试/自动重试、检索索引与素材库复用）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议（含取消/重试/自动重试、检索索引与素材库复用）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音 → 口播脚本 → ffmpeg 异步合成 MP4）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.14）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.15）。
 
 ## 目录
 
@@ -170,6 +170,13 @@ curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $
 ## 网关 Pipeline（统一分发）
 
 ```bash
+# 自动多意图建议：route 返回可选的 intents（仅建议，不自动执行）
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"调研 AI CRM 趋势并写一条朋友圈文案"}'
+# -> {intent:"copywriting",...,"intents":["research","copywriting"]}；单意图输入 intents 为 null
+# 全局页据此展示“并行意图”卡片，用户点击后才以 responseMode=aggregate 启动两路
+
 # 自动识别意图 -> research -> 默认 stream（转发 SSE）
 curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -192,7 +199,7 @@ curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
   -d '{"input":"AI CRM 市场趋势，写一条朋友圈新品文案","responseMode":"aggregate","intents":["research","copywriting"],"payload":{"useSearch":false}}'
 ```
 
-- `aggregate`：仅支持 `research` + `copywriting` 两路，必须传 2 个及以上且不重复的可流式 `intents`；帧为 `meta`（含两路 `task_id`）/ `token`（带 `stream_id`）/ `stream_done` / `stream_error`，全部结束发一次 `done{status}`。子流失败不会中断另一路；每个子流仍可用 `/api/v1/tasks/{id}` 与对应结果端点查询。一次性预占两路并发槽位，所以用户已有生成任务时会 429。
+- `aggregate`：仅支持 `research` + `copywriting` 两路，必须传 2 个及以上且不重复的可流式 `intents`；也可先调 `/gateway/route` 获取自动建议后由用户点击启动。帧为 `meta`（含两路 `task_id`）/ `token`（带 `stream_id`）/ `stream_done` / `stream_error`，全部结束发一次 `done{status}`。子流失败不会中断另一路；每个子流仍可用 `/api/v1/tasks/{id}` 与对应结果端点查询。一次性预占两路并发槽位，所以用户已有生成任务时会 429。
 - `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`；`video` / `orchestration`：仅 `async`（`auto`/`async` 都返回 202，`sync`/`stream` 返回 400）。
 - `query` 的 `references` 会按 scope 合并调研/文案历史与编排任务（编排需同时具备 `sales:rw + video:rw`）；`orchestration` 需要同时具备 `sales:rw` 与 `video:rw`，返回体额外包含 `runId` / `runUrl`。
 - `sales` 返回 `needs_structured_request` 与结构化端点链接，不基于自然语言直接写入。

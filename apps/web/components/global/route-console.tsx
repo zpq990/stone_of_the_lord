@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { ErrorState } from "@/components/common/error-state";
+import { AggregatePrompt } from "@/components/global/aggregate-prompt";
 import { SalesActionConsole } from "@/components/global/sales-action-console";
 import { useRoute } from "@/lib/api/queries";
 import {
@@ -45,6 +46,7 @@ const EXAMPLES = [
   "查一下最近的拜访记录",
   "写一条朋友圈新品文案",
   "用客户拜访记录做一段口播视频",
+  "调研 AI CRM 趋势并写一条朋友圈文案",
 ];
 
 export function RouteConsole() {
@@ -68,6 +70,9 @@ export function RouteConsole() {
   }
 
   const result = route.data;
+  const currentResult = !route.isPending && !route.error;
+  const intents = currentResult ? (result?.intents ?? []) : [];
+  const isMulti = intents.length > 1;
 
   return (
     <Card>
@@ -125,24 +130,40 @@ export function RouteConsole() {
         {result ? (
           <div className="space-y-4 rounded-xl border bg-muted/20 p-4">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge>{intentLabel(result.intent)}</Badge>
-              <Badge variant="outline">{layerLabel(result.layer)}</Badge>
-              <Badge variant="secondary">
-                置信度 {confidenceLabel(result.confidence)}
-              </Badge>
-              {result.matched ? (
-                <Badge variant="outline">命中：{result.matched}</Badge>
-              ) : null}
+              {isMulti ? (
+                <>
+                  <Badge>并行意图</Badge>
+                  {intents.map((intent) => (
+                    <Badge key={intent} variant="outline">
+                      {intentLabel(intent)}
+                    </Badge>
+                  ))}
+                  <Badge variant="outline">{layerLabel(result.layer)}</Badge>
+                </>
+              ) : (
+                <>
+                  <Badge>{intentLabel(result.intent)}</Badge>
+                  <Badge variant="outline">{layerLabel(result.layer)}</Badge>
+                  <Badge variant="secondary">
+                    置信度 {confidenceLabel(result.confidence)}
+                  </Badge>
+                  {result.matched ? (
+                    <Badge variant="outline">命中：{result.matched}</Badge>
+                  ) : null}
+                </>
+              )}
             </div>
             <div className="space-y-1">
               <p className="text-sm font-medium">
-                “{lastInput}” → {intentLabel(result.intent)}
+                “{lastInput}” → {isMulti ? "调研 + 文案" : intentLabel(result.intent)}
               </p>
               <p className="text-sm text-muted-foreground">
-                {intentDescription(result.intent)}
+                {isMulti
+                  ? "检测到同时需要调研与文案，可点击下方一次并行生成。"
+                  : intentDescription(result.intent)}
               </p>
             </div>
-            {result.intent === "sales" ? (
+            {!isMulti && result.intent === "sales" ? (
               <div className="space-y-2 border-t pt-3">
                 <p className="text-xs font-medium text-muted-foreground">
                   直接执行（写入前需确认）
@@ -154,7 +175,15 @@ export function RouteConsole() {
                 <p className="text-xs text-muted-foreground">或手动录入：</p>
               </div>
             ) : null}
-            <IntentActions intent={result.intent} />
+            {isMulti ? (
+              <AggregatePrompt
+                key={`${submissionSeq}-${lastInput}`}
+                input={lastInput}
+                intents={intents}
+                disabled={route.isPending}
+              />
+            ) : null}
+            <IntentActions intent={result.intent} intents={intents} />
           </div>
         ) : null}
       </CardContent>
@@ -162,7 +191,32 @@ export function RouteConsole() {
   );
 }
 
-function IntentActions({ intent }: { intent: string }) {
+function IntentActions({
+  intent,
+  intents = [],
+}: {
+  intent: string;
+  intents?: string[];
+}) {
+  if (intents.length > 1) {
+    return (
+      <div className="flex flex-wrap gap-2">
+        <Button asChild size="sm">
+          <Link href="/research">
+            <Search className="size-4" />
+            打开调研 Agent
+          </Link>
+        </Button>
+        <Button asChild variant="outline" size="sm">
+          <Link href="/copywriting">
+            <FilePenLine className="size-4" />
+            打开文案 Agent
+          </Link>
+        </Button>
+      </div>
+    );
+  }
+
   if (intent === "sales") {
     return (
       <div className="flex flex-wrap gap-2">

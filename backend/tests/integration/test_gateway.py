@@ -29,6 +29,59 @@ async def test_gateway_route_uses_rules(env, create_user, login):
     assert fallback.json()["layer"] == "fallback"
 
 
+async def test_gateway_route_suggests_multi_intent(env, create_user, login):
+    await create_user("multi_user")
+    result = await login("multi_user")
+    headers = {"Authorization": f"Bearer {result['accessToken']}"}
+
+    multi = await env.client.post(
+        "/api/v1/gateway/route",
+        headers=headers,
+        json={"input": "调研 AI CRM 趋势并写一条文案"},
+    )
+    assert multi.status_code == 200, multi.text
+    payload = multi.json()
+    assert payload["intents"] == ["research", "copywriting"]
+    assert payload["intent"] in {"research", "copywriting"}
+    assert payload["layer"] == "rule"
+
+    longer_product = await env.client.post(
+        "/api/v1/gateway/route",
+        headers=headers,
+        json={"input": "调研 AI CRM 趋势并写一条朋友圈文案"},
+    )
+    assert longer_product.status_code == 200, longer_product.text
+    assert longer_product.json()["intents"] == ["research", "copywriting"]
+    assert longer_product.json()["intent"] in {"research", "copywriting"}
+
+    for single_input in ("帮我调研 AI CRM 趋势", "写一条朋友圈文案"):
+        single = await env.client.post(
+            "/api/v1/gateway/route",
+            headers=headers,
+            json={"input": single_input},
+        )
+        assert single.status_code == 200, single.text
+        assert single.json()["intents"] is None
+
+    sales = await env.client.post(
+        "/api/v1/gateway/route",
+        headers=headers,
+        json={"input": "整理拜访计划前先调研竞品，再写一条朋友圈文案"},
+    )
+    assert sales.status_code == 200, sales.text
+    assert sales.json()["intent"] == "sales"
+    assert sales.json()["intents"] is None
+
+    orchestration = await env.client.post(
+        "/api/v1/gateway/route",
+        headers=headers,
+        json={"input": "用客户数据调研竞品并写一条文案"},
+    )
+    assert orchestration.status_code == 200, orchestration.text
+    assert orchestration.json()["intent"] == "orchestration"
+    assert orchestration.json()["intents"] is None
+
+
 async def test_gateway_route_uses_llm_fallback(env, create_user, login):
     await create_user("llm_user")
     result = await login("llm_user")

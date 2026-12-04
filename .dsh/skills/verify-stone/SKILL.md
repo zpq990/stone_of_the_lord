@@ -629,6 +629,33 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
 - 自动化：`uv run pytest tests/unit/test_aggregate_merge.py tests/integration/test_gateway_aggregate.py -q`（合并器、成功/部分失败/启动失败/scope/熔断/容量/断连/审计）。
 - 注意：默认 `generation_max_concurrent=2`，两路聚合会占满并发；先停掉其他生成任务再验证。
 
+### 2.18 自动多意图建议（v1.15）
+
+```bash
+# 1. 多意图：route 返回两路建议，但不自动执行
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"调研 AI CRM 趋势并写一条朋友圈文案"}'
+# 预期：200；intent=copywriting（朋友圈长度 3 胜出），layer=rule，
+#       intents=["research","copywriting"]，无副作用（无 task、无审计）
+
+# 2. 单意图：不返回建议
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"帮我调研 AI CRM 趋势"}'
+# 预期：intent=research，intents=null
+
+# 3. 销售/编排主意图不升级（即使句子里同时有调研与文案词）
+curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"input":"整理拜访计划前先调研竞品，再写一条朋友圈文案"}'
+# 预期：intent=sales，intents=null（拜访计划长度 4 胜出）
+```
+
+- 用第 1 步返回的 `intents` 手动调 `POST /api/v1/gateway/dispatch`（`responseMode=aggregate`），预期与 2.17 一致：两路 completed、一条 `gateway.dispatch` 审计、`gen:active` 归零。
+- 自动化：`uv run pytest tests/unit/test_multi_intent.py tests/integration/test_gateway.py -q`。
+- 边界：只识别 research + copywriting；未改规则 YAML/classifier；两路子流共享原输入；route 不做 scope 预检（缺 scope 时 aggregate 返回 403）。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -719,6 +746,9 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 55 | 只勾选 1 项 / 不输入主题 | “至少选择两项”提示；开始按钮禁用；不发请求 |
 | 56 | 并行生成中点击“停止接收” | 两栏变“后台继续”，出现“已停止接收”提示与调研/文案历史入口；后台任务最终可在历史看到 |
 | 57 | 模拟单路失败（如停掉一个模型/只给单边 scope） | 失败栏显示错误，另一栏继续完成；整体不因单路失败中断 |
+| 58 | 全局页输入“调研 AI CRM 趋势并写一条朋友圈文案” | 显示「并行意图」两路徽章与“建议并行”卡片；不自动发请求 |
+| 59 | 点击卡片内“并行生成” | 两栏流式增长；完成后各自出现“查看结果”；调研/文案历史出现新记录 |
+| 60 | 并行生成中点“停止接收”后重新输入单意图句子 | 提示“已停止接收”与后台继续；单意图结果不显示并行卡片 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -741,6 +771,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 素材库：`GET /files` 类型筛选/分页/隔离、仅用素材库 ID 创建编排/视频任务与 ffprobe（第 2.15 部分）通过
 - [ ] NL 销售执行：plan/confirm/cancel、澄清、过期、重复确认、跨用户 404、审计脱敏（第 2.16 部分）通过
 - [ ] 多子流聚合：aggregate 双流、stream_done/stream_error、部分失败、槽位预占、单条审计、断连继续（第 2.17 部分）通过
+- [ ] 自动多意图建议：route 多意图/单意图/销售不升级、Web 并行卡片、显式点击与停止（第 2.18 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

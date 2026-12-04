@@ -1929,6 +1929,20 @@
             "title": "Intent",
             "type": "string"
           },
+          "intents": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intents"
+          },
           "layer": {
             "title": "Layer",
             "type": "string"

@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.14（多子流聚合：aggregate 响应模式、同连接多 stream 标记、槽位预占与部分启动语义）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行与多子流聚合已落地**；LangChain/搜索缓存、Pillow 数据卡片后置
+> 版本：v1.15（自动多意图拆解：`/gateway/route` 规则型建议 research + copywriting，Web 全局页并行 CTA；执行沿用 v1.14 aggregate）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合与自动多意图建议已落地**；LangChain/搜索缓存、Pillow 数据卡片后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -494,6 +494,8 @@ rules:
 ```
 
 **冲突处理**：最长匹配优先；多命中取优先级高者。
+
+**多意图建议（v1.15）**：规则层仍只返回一个主意图。`POST /gateway/route` 在返回前用确定性检测器补充可选的 `intents`：仅当主意图为 `research` / `copywriting` / `general`，且输入同时包含调研动作（如“调研/研究/分析”）与“生成动词 + 文案产物”（如“写一条朋友圈文案”）时，返回 `["research","copywriting"]`；`sales` / `video` / `orchestration` / `query` 不升级，避免误伤结构化执行。该字段只是**建议**，不会自动发起第二次生成；Web 全局页展示“并行意图”卡片，用户点击后才以 `responseMode="aggregate"` 调 dispatch。检测按标点分句，要求生成动词位于文案产物之前；两路子流仍共享原始 `input`，不做按意图裁剪。
 
 **LLM 兜底层（结构化输出 + 缓存 + 超时）**：
 
@@ -1307,7 +1309,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/gateway/route` | 仅意图判定（规则 + LLM 兜底） |
+| POST | `/gateway/route` | 意图判定（规则 + LLM 兜底）；v1.15 额外返回可选的并行 `intents` 建议 |
 | POST | `/gateway/dispatch` | 单意图执行入口（sync / stream / async） |
 
 ```json
@@ -2077,6 +2079,15 @@ stone-agent/
 ---
 
 ## 22. 变更记录
+
+### v1.15（2026-12-04，自动多意图拆解）
+
+- **协议**：`RouteResponse` 新增可选 `intents: string[] | null`；`intent/layer/matched/confidence` 仍描述主意图，旧消费者不受影响。多意图时固定返回 `["research","copywriting"]`，仅作为建议，不自动执行。
+- **检测**：新增 `app/gateway/multi_intent.py::detect_multi_intents`，按标点分句，要求同时命中调研动作与“生成动词在文案产物之前”（如“写一条朋友圈文案”）；主意图为 `sales/video/orchestration/query` 时不升级，避免误伤结构化执行。未改规则 YAML、classifier prompt、`GatewayRouter/RouteDecision` 与 dispatch 协议。
+- **前端**：从 `AggregateConsole` 抽出 `StreamPane`；新增 `AggregatePrompt`（显式点击才启动 aggregate，显示建议并行徽章、两栏流式、停止/后台继续与错误重试）；`RouteConsole` 对多意图结果显示「并行意图」徽章、调研 + 文案说明和 CTA，并保留单意图原有行为；手动「多 Agent 并行」面板继续作为兜底。
+- **边界**：只支持 research + copywriting；两路子流共享完整 `input`；`/gateway/route` 不做 scope 预检，缺少 `research:rw`/`copywriting:rw` 时由 aggregate dispatch 返回 403 并在 CTA 内展示。不做 LLM 自动拆解、三意图或按意图裁剪输入。
+- **测试/契约**：新增检测单测与 route 集成断言（多意图/单意图/sales/orchestration 不升级）；前端新增 `AggregatePrompt` 与 `RouteConsole` 测试；OpenAPI 与前端类型已重新生成。
+- **验证**：pytest 214 passed；ruff check/format、mypy、import-linter、alembic check 全绿；前端 Vitest 103 passed、lint/typecheck/build 全绿；mock LLM 冒烟 route 多/单/销售三例符合预期，aggregate 两路 completed、两路结果端点 200、`gen:active` 为空。浏览器人工点击未执行（环境无浏览器自动化），由组件测试与构建覆盖。
 
 ### v1.14（2026-12-04，多子流聚合）
 

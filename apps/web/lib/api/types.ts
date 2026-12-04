@@ -1413,6 +1413,8 @@ export interface components {
             confidence: number;
             /** Intent */
             intent: string;
+            /** Intents */
+            intents?: string[] | null;
             /** Layer */
             layer: string;
             /** Matched */
