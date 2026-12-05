@@ -7,6 +7,15 @@ from uuid import UUID
 
 
 @dataclass(frozen=True)
+class SpeechBoundary:
+    """A spoken segment reported by the TTS engine, in seconds."""
+
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True)
 class ResolvedMaterial:
     id: UUID
     type: str

@@ -64,6 +64,7 @@ export function OrchestrationPanel({
       model: "",
       subtitles: false,
       tts: false,
+      storyboard: false,
     },
   });
   const model = useWatch({ control, name: "model", defaultValue: "" });
@@ -73,6 +74,11 @@ export function OrchestrationPanel({
     defaultValue: false,
   });
   const tts = useWatch({ control, name: "tts", defaultValue: false });
+  const storyboard = useWatch({
+    control,
+    name: "storyboard",
+    defaultValue: false,
+  });
   const audioSelected = Boolean(media.audio || media.libraryAudio);
   const visitLimit = useWatch({
     control,
@@ -109,6 +115,7 @@ export function OrchestrationPanel({
       model: values.model || undefined,
       subtitles: values.subtitles,
       tts: values.tts && !audioSelected,
+      storyboard: values.storyboard,
     });
     if (created) router.push(`/video/runs/${created.runId}`);
   }
@@ -193,6 +200,20 @@ export function OrchestrationPanel({
             <span>烧录字幕</span>
             <span className="text-xs text-muted-foreground">
               按生成脚本逐句显示；有配音时按音频时长对齐
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <Checkbox
+              checked={storyboard}
+              onCheckedChange={(checked) =>
+                setValue("storyboard", checked === true)
+              }
+              disabled={busy}
+            />
+            <span>AI 分镜</span>
+            <span className="text-xs text-muted-foreground">
+              自动把脚本切成镜头，画面切换跟随句子节奏
             </span>
           </label>
 

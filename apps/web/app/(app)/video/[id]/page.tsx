@@ -22,6 +22,7 @@ import {
   AuthenticatedVideo,
 } from "@/components/video/authenticated-media";
 import { VideoStatusBadge } from "@/components/video/video-status-badge";
+import { StoryboardTimeline } from "@/components/video/storyboard-timeline";
 import { useVideoJob } from "@/lib/hooks/use-video-job";
 import { ProgressBar } from "@/components/video/progress-bar";
 import { formatBytes, formatDateTime } from "@/lib/format";
@@ -155,11 +156,18 @@ export default function VideoDetailPage() {
                 </div>
               ) : (
                 <p className="text-xs text-muted-foreground">
-                  无配音：成片为静音，每张图片 3 秒。
+                  {data.storyboard
+                    ? "无配音：成片为静音，图片按分镜节奏切换。"
+                    : "无配音：成片为静音，每张图片 3 秒。"}
                 </p>
               )}
             </CardContent>
           </Card>
+
+          <StoryboardTimeline
+            plan={data.storyboardPlan}
+            timing={data.subtitleTiming}
+          />
         </div>
 
         <Card>
@@ -220,6 +228,20 @@ export default function VideoDetailPage() {
                     : data.status === "completed"
                       ? "已烧录"
                       : "已开启"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">分镜</dt>
+                <dd>
+                  {!data.storyboard
+                    ? "无"
+                    : data.storyboardPlan
+                      ? data.storyboardPlan.source === "llm"
+                        ? "AI 分镜"
+                        : "自动分镜"
+                      : data.status === "completed"
+                        ? "无"
+                        : "已开启"}
                 </dd>
               </div>
             </dl>

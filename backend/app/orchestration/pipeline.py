@@ -918,6 +918,7 @@ class GatewayPipeline:
                 model=payload.get("model"),
                 subtitles=payload.get("subtitles", False),
                 tts=payload.get("tts", False),
+                storyboard=payload.get("storyboard", False),
             )
         except PydanticValidationError as exc:
             raise ValidationError(
@@ -945,6 +946,7 @@ class GatewayPipeline:
                 model=payload.get("model"),
                 subtitles=payload.get("subtitles", False),
                 tts=payload.get("tts", False),
+                storyboard=payload.get("storyboard", False),
             )
         except PydanticValidationError as exc:
             raise ValidationError(

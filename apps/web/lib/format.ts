@@ -127,6 +127,15 @@ export function orchestrationStepLabel(name: string): string {
   return ORCHESTRATION_STEP_LABELS[name] ?? name;
 }
 
+export function formatSeconds(value?: number | null): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
+  const rounded = Math.round(value * 10) / 10;
+  const minutes = Math.floor(rounded / 60);
+  const seconds = rounded - minutes * 60;
+  if (minutes === 0) return `${seconds.toFixed(1)}s`;
+  return `${minutes}:${seconds.toFixed(1).padStart(4, "0")}`;
+}
+
 export function formatBytes(value?: number | null): string {
   if (!value || value <= 0) return "—";
   const units = ["B", "KB", "MB", "GB"];

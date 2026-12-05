@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.18）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（可选字幕烧录 + Edge TTS 自动配音）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**。
-- **尚未实现**：字幕逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.19）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**。
+- **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -746,6 +746,41 @@ curl -s -X POST ... -d '{"brief":"关闭 TTS","imageMaterialIds":["'$IMG1'"],"au
 - 边界：TTS 为整段脚本合成，无逐字时间戳/音色选择 UI；音频只写临时目录，不落素材库；Edge 失败为 `video_tts_failed`（编排自动重试 1 次），Provider 不可用为 `tts_unavailable`（503）。
 - 迁移：`uv run alembic upgrade head` 应执行 `0006_video_task_tts`。
 
+### 2.22 字幕精确时间戳 + AI 分镜（v1.19）
+
+> 前置：同 2.12；`STONE_VIDEO_TTS_PROVIDER=edge` 且可联网；LLM 可用（真实或 `mock`）。
+
+```bash
+# 1. TTS + 字幕 + AI 分镜（2 张图；脚本尽量包含数字）
+curl -s -X POST ... -d '{"brief":"客户跟进三步法，重点有三个","imageMaterialIds":["'$IMG1'","'$IMG2'"],"tts":true,"subtitles":true,"storyboard":true}'
+# 预期：completed；detail.storyboard=true；
+# subtitleTiming.source="tts"；cues 起止单调、不重叠，文本与脚本句子一致；
+# storyboardPlan.shots 相邻首尾相接，末镜 end≈durationSeconds；shotCount/cueCount 与 agent_task.result 一致。
+
+# 2. 成片与字幕
+# ffprobe：h264 + aac、时长与 DB 一致；volumedetect 非静音；
+# ffmpeg -ss <某条 cue 中点> 抽帧可见底部字幕。
+
+# 3. 关闭字幕、只开分镜（无 TTS/音频）
+curl -s -X POST ... -d '{"brief":"分镜静音冒烟","imageMaterialIds":["'$IMG1'","'$IMG2'"],"storyboard":true}'
+# 预期：completed；无 ASS；subtitleTiming.source="estimated"；图片时长按镜头分配（非均分）。
+
+# 4. 上传音频 + 分镜
+curl -s -X POST ... -d '{"brief":"分镜音频冒烟","imageMaterialIds":["'$IMG1'"],"audioMaterialId":"'$AUDIO'","storyboard":true}'
+# 预期：completed；subtitleTiming.source="estimated"；storyboardPlan 存在。
+
+# 5. 分镜降级：让 LLM 不可用或返回非法 JSON
+# 预期：storyboardPlan.source="fallback"，视频仍 completed，任务不失败。
+
+# 6. 编排/网关透传
+# POST /api/v1/agents/orchestration/runs 带 "storyboard":true -> 子视频 detail.storyboard=true；重试后仍保留
+# POST /api/v1/gateway/dispatch（video/orchestration，payload.storyboard=true）同上
+```
+
+- 自动化：`uv run pytest tests/unit/test_video_timing.py tests/unit/test_video_storyboard.py tests/unit/test_video_tts.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py tests/contract -q`。
+- 迁移：`uv run alembic upgrade head` 应执行 `0007_video_task_storyboard`。
+- 边界：时间戳为 TTS 句级（非逐字）；边界文本不匹配时整体回退字符占比；镜头数 ≤ min(句子数, 图片数, `STONE_VIDEO_STORYBOARD_MAX_SHOTS`)；不做画面生成/视觉匹配，分镜只决定图片顺序与时长。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -845,6 +880,9 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 64 | 普通视频页勾选「自动配音（TTS）」后提交 | 请求体 `tts:true`；详情配音显示“TTS”；成片有非静音音轨，时长跟随语音 |
 | 65 | 已上传/选择配音音频后查看 TTS 开关 | 开关禁用并提示“已选择配音，TTS 自动关闭”；提交 `tts:false` |
 | 66 | 编排页勾选 TTS 后提交并重试 | 子视频 `tts=true`；重试后仍保留；详情同 64 |
+| 67 | 普通视频页勾选「AI 分镜」后提交 | 请求体含 `storyboard:true`；详情“分镜”显示“AI 分镜/自动分镜”；右侧出现镜头时间轴与字幕时间轴卡片 |
+| 68 | TTS + 字幕 + 分镜同时开启 | 时间轴徽章显示“TTS 精准”；镜头切点与句子起止一致；cue 列表显示起止时间与文本 |
+| 69 | 关闭字幕只开分镜（静音） | 成片仍正常；卡片显示“字符估算”；无 ASS 烧录但时间轴可见 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -871,6 +909,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] aggregate 输入拆分：混合输入 topic/purpose、显式覆盖、不可拆分回退（第 2.19 部分）通过
 - [ ] 字幕烧录：普通视频/编排/网关切换、无音频 3s、有音频 10s、关闭保持旧行为（第 2.20 部分）通过
 - [ ] TTS 自动配音：Edge 真实语音、TTS+字幕、音频互斥 400、关闭沿用旧行为、编排透传/重试（第 2.21 部分）通过
+- [ ] 字幕时间戳/AI 分镜：TTS 句级时间戳、镜头覆盖与图片分配、仅分镜/上传音频/LLM 降级、编排透传/重试（第 2.22 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

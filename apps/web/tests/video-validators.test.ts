@@ -7,13 +7,18 @@ function makeFile(name: string, type: string, size = 10): File {
 }
 
 describe("videoFormSchema", () => {
-  it("defaults subtitles and tts to false and accepts true toggles", () => {
+  it("defaults subtitles, tts and storyboard to false and accepts true toggles", () => {
     const parsed = videoFormSchema.parse({ brief: "做一段口播" });
     expect(parsed.subtitles).toBe(false);
     expect(parsed.tts).toBe(false);
+    expect(parsed.storyboard).toBe(false);
     expect(
-      videoFormSchema.parse({ brief: "做一段口播", subtitles: true, tts: true })
-        .tts,
+      videoFormSchema.parse({
+        brief: "做一段口播",
+        subtitles: true,
+        tts: true,
+        storyboard: true,
+      }).storyboard,
     ).toBe(true);
   });
 });

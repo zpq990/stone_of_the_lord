@@ -133,6 +133,8 @@ class Settings(BaseSettings):
     video_preset: str = "veryfast"
     video_output_max_bytes: int = 500 * 1024 * 1024
     video_script_max_tokens: int = 1200
+    video_storyboard_max_shots: int = Field(default=8, ge=1, le=20)
+    video_storyboard_max_tokens: int = Field(default=800, gt=0)
     video_subtitle_font: str = "Microsoft YaHei"
     video_tts_provider: Literal["edge", "mock", "none"] = "edge"
     video_tts_voice: str = "zh-CN-XiaoxiaoNeural"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
@@ -17,6 +18,7 @@ class VideoJobCreate(CamelModel):
     model: str | None = None
     subtitles: bool = False
     tts: bool = False
+    storyboard: bool = False
 
     @field_validator("brief")
     @classmethod
@@ -46,6 +48,34 @@ class VideoInputOut(CamelModel):
     download_url: str
 
 
+class VideoCueOut(CamelModel):
+    start: float
+    end: float
+    text: str
+
+
+class SubtitleTimingOut(CamelModel):
+    source: Literal["tts", "estimated"]
+    cues: list[VideoCueOut] = Field(default_factory=list)
+
+
+class StoryboardShotOut(CamelModel):
+    index: int
+    sentence_start: int | None = None
+    sentence_end: int | None = None
+    start: float
+    end: float
+    duration: float
+    visual: str = ""
+    text: str = ""
+    image_indexes: list[int] = Field(default_factory=list)
+
+
+class StoryboardPlanOut(CamelModel):
+    source: Literal["llm", "fallback"]
+    shots: list[StoryboardShotOut] = Field(default_factory=list)
+
+
 class VideoJobOut(CamelModel):
     id: UUID
     task_id: UUID
@@ -57,6 +87,7 @@ class VideoJobOut(CamelModel):
     output_material_id: UUID | None = None
     subtitles: bool = False
     tts: bool = False
+    storyboard: bool = False
     progress: int
     error: str | None = None
     download_url: str | None = None
@@ -65,6 +96,8 @@ class VideoJobOut(CamelModel):
 
 
 class VideoJobDetail(VideoJobOut):
+    subtitle_timing: SubtitleTimingOut | None = None
+    storyboard_plan: StoryboardPlanOut | None = None
     inputs: list[VideoInputOut] = Field(default_factory=list)
 
 

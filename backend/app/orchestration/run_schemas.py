@@ -24,6 +24,7 @@ class OrchestrationRunCreate(CamelModel):
     model: str | None = None
     subtitles: bool = False
     tts: bool = False
+    storyboard: bool = False
 
     @field_validator("brief")
     @classmethod

@@ -24,9 +24,24 @@ from app.agents.video.renderer import (
     even_dimensions,
     plan_image_durations,
 )
-from app.agents.video.subtitles import build_cues, clean_script, write_ass
+from app.agents.video.storyboard import (
+    ShotRange,
+    StoryboardPlan,
+    build_fallback_plan,
+    build_llm_plan,
+    build_storyboard_messages,
+    flatten_image_durations,
+    parse_storyboard,
+)
+from app.agents.video.subtitles import (
+    Timing,
+    build_timing,
+    clean_script,
+    split_sentences,
+    write_ass,
+)
 from app.agents.video.tts import TTSError, TTSProvider
-from app.agents.video.types import ResolvedInputs
+from app.agents.video.types import ResolvedInputs, SpeechBoundary
 from app.common.errors import AppError, ServiceUnavailable
 from app.common.ids import new_uuid7
 from app.common.media import MIME_TO_EXT
@@ -101,6 +116,7 @@ class VideoJobRunner:
         data_context: str | None = None,
         subtitles: bool = False,
         tts: bool = False,
+        storyboard: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         slot = await acquire_generation_slot(
             self.redis,
@@ -123,6 +139,7 @@ class VideoJobRunner:
                         "dataContext": data_context,
                         "subtitles": subtitles,
                         "tts": tts,
+                        "storyboard": storyboard,
                     },
                     "status": "queued",
                     "trace_id": trace_id,
@@ -142,6 +159,7 @@ class VideoJobRunner:
                     "audio_material_id": inputs.audio.id if inputs.audio else None,
                     "subtitles": subtitles,
                     "tts": tts,
+                    "storyboard": storyboard,
                     "progress": 0,
                 },
                 trace_id=trace_id,
@@ -173,6 +191,7 @@ class VideoJobRunner:
                 data_context=data_context,
                 subtitles=subtitles,
                 tts=tts,
+                storyboard=storyboard,
             )
         )
         self._tasks.add(background)
@@ -226,6 +245,7 @@ class VideoJobRunner:
         data_context: str | None = None,
         subtitles: bool = False,
         tts: bool = False,
+        storyboard: bool = False,
     ) -> None:
         temp_dir = Path(
             tempfile.mkdtemp(prefix=f"video-{job_id.hex[:12]}-", dir=self.settings.video_temp_dir)
@@ -273,6 +293,20 @@ class VideoJobRunner:
             )
             await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
 
+            storyboard_sentences = split_sentences(script) if storyboard else []
+            max_shots = (
+                min(
+                    len(storyboard_sentences),
+                    len(image_paths),
+                    self.settings.video_storyboard_max_shots,
+                )
+                if storyboard
+                else 0
+            )
+            stage = "storyboard" if storyboard else ("tts" if tts else stage)
+            await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
+
+            tts_text = ""
             if tts:
                 if audio_path is not None:
                     raise VideoRenderError(
@@ -281,33 +315,117 @@ class VideoJobRunner:
                     )
                 if self.tts_provider is None or not self.tts_provider.available:
                     raise VideoRenderError("video_tts_unavailable", "TTS provider is not available")
-                stage = "tts"
-                await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
                 tts_text = clean_script(script)
                 if not tts_text:
                     raise VideoRenderError("video_tts_failed", "模型未生成可朗读的脚本")
-                tts_path = temp_dir / f"voice{self.tts_provider.output_suffix}"
+
+            async def synthesize_voiceover() -> tuple[Path, float, list[SpeechBoundary]]:
+                provider = self.tts_provider
+                assert provider is not None
+                voice_path = temp_dir / f"voice{provider.output_suffix}"
                 try:
-                    await self.tts_provider.synthesize(tts_text, tts_path)
+                    speech_boundaries = await provider.synthesize(tts_text, voice_path)
                 except TTSError as exc:
                     raise VideoRenderError(exc.code, exc.message) from exc
-                audio_path = tts_path
                 try:
-                    audio_duration = await self.renderer.probe_audio_duration(tts_path)
+                    duration = await self.renderer.probe_audio_duration(voice_path)
                 except VideoRenderError as exc:
                     raise VideoRenderError("video_tts_failed", "生成的配音无法读取") from exc
+                return voice_path, duration, speech_boundaries
 
-            durations = plan_image_durations(
-                len(image_paths),
-                audio_duration,
-                self.settings.video_default_image_seconds,
+            async def generate_storyboard_safe() -> list[ShotRange] | None:
+                try:
+                    return await self._generate_storyboard(
+                        brief,
+                        script,
+                        storyboard_sentences,
+                        image_count=len(image_paths),
+                        max_shots=max_shots,
+                        model=model,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "video storyboard generation failed",
+                        exc_info=True,
+                        extra={"job_id": str(job_id)},
+                    )
+                    return None
+
+            tts_task = asyncio.create_task(synthesize_voiceover()) if tts else None
+            story_task = asyncio.create_task(generate_storyboard_safe()) if max_shots > 0 else None
+            storyboard_ranges: list[ShotRange] | None = None
+            boundaries: list[SpeechBoundary] = []
+            try:
+                if tts_task is not None:
+                    audio_path, audio_duration, boundaries = await tts_task
+                if story_task is not None:
+                    storyboard_ranges = await story_task
+            finally:
+                pending = [
+                    task for task in (tts_task, story_task) if task is not None and not task.done()
+                ]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+            total_duration = (
+                audio_duration
+                if audio_duration is not None
+                else len(image_paths) * self.settings.video_default_image_seconds
             )
-            total_duration = sum(durations)
+            timing = Timing("none", (), ())
+            if subtitles or storyboard:
+                timing = build_timing(
+                    script,
+                    total_duration,
+                    boundaries if tts else None,
+                )
+
+            plan: StoryboardPlan | None = None
+            if storyboard:
+                if storyboard_ranges is not None and timing.sentences:
+                    plan = build_llm_plan(
+                        storyboard_ranges,
+                        timing,
+                        total_duration,
+                        len(image_paths),
+                    )
+                else:
+                    plan = build_fallback_plan(timing, total_duration, len(image_paths))
+                durations = flatten_image_durations(plan, total_duration)
+                if len(durations) != len(image_paths):
+                    plan = build_fallback_plan(timing, total_duration, len(image_paths))
+                    durations = flatten_image_durations(plan, total_duration)
+                if len(durations) != len(image_paths):
+                    durations = plan_image_durations(
+                        len(image_paths),
+                        audio_duration,
+                        self.settings.video_default_image_seconds,
+                    )
+                    total_duration = sum(durations)
+            else:
+                durations = plan_image_durations(
+                    len(image_paths),
+                    audio_duration,
+                    self.settings.video_default_image_seconds,
+                )
+                total_duration = sum(durations)
+
+            planning_update: dict[str, Any] = {"progress": 32}
+            if timing.source != "none":
+                planning_update["subtitle_timing"] = _timing_payload(timing)
+            if plan is not None:
+                planning_update["storyboard_plan"] = _plan_payload(plan)
+            await self._set_job(principal, job_id, planning_update, trace_id=trace_id)
+            await self._set_task_progress(principal, task_id, job_id, 32, stage, trace_id)
 
             subtitle_path: Path | None = None
             if subtitles:
                 try:
-                    cues = build_cues(script, total_duration)
+                    cues = list(timing.cues)
                     if cues:
                         subtitle_path = temp_dir / "subtitles.ass"
                         write_ass(
@@ -328,7 +446,7 @@ class VideoJobRunner:
                     ) from exc
 
             stage = "rendering"
-            await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
+            await self._set_task_progress(principal, task_id, job_id, 32, stage, trace_id)
             output_path = temp_dir / "out.mp4"
             spec = RenderSpec(
                 images=tuple(image_paths),
@@ -347,7 +465,7 @@ class VideoJobRunner:
             last_progress = {"value": -100, "at": 0.0}
 
             async def on_progress(percent: int) -> None:
-                mapped = min(95, 20 + int(percent * 0.75))
+                mapped = min(95, 32 + int(percent * 0.63))
                 now = time.monotonic()
                 if (
                     mapped - last_progress["value"] < _PROGRESS_MIN_DELTA
@@ -403,6 +521,11 @@ class VideoJobRunner:
                             "hasSubtitles": subtitle_path is not None,
                             "hasTts": tts,
                             "audioSource": audio_source,
+                            "hasStoryboard": plan is not None,
+                            "storyboardSource": plan.source if plan is not None else None,
+                            "timingSource": timing.source,
+                            "shotCount": len(plan.shots) if plan is not None else 0,
+                            "cueCount": len(timing.cues),
                         },
                     },
                     trace_id=trace_id,
@@ -443,6 +566,11 @@ class VideoJobRunner:
                         "hasSubtitles": subtitle_path is not None,
                         "hasTts": tts,
                         "audioSource": audio_source,
+                        "hasStoryboard": plan is not None,
+                        "storyboardSource": plan.source if plan is not None else None,
+                        "timingSource": timing.source,
+                        "shotCount": len(plan.shots) if plan is not None else 0,
+                        "cueCount": len(timing.cues),
                         "progress": 100,
                         "stage": "completed",
                     },
@@ -515,6 +643,40 @@ class VideoJobRunner:
         if not script:
             raise VideoRenderError("video_script_failed", "模型未生成口播脚本")
         return script
+
+    async def _generate_storyboard(
+        self,
+        brief: str,
+        script: str,
+        sentences: list[str],
+        *,
+        image_count: int,
+        max_shots: int,
+        model: ModelInfo,
+    ) -> list[ShotRange] | None:
+        if not sentences or max_shots <= 0:
+            return None
+        llm = self.require_llm()
+        messages = build_storyboard_messages(
+            brief,
+            script,
+            sentences,
+            image_count=image_count,
+            max_shots=max_shots,
+        )
+        parts: list[str] = []
+        async for delta in llm.stream_chat(
+            messages,
+            model=model,
+            temperature=self.settings.llm_temperature,
+            max_tokens=self.settings.video_storyboard_max_tokens,
+        ):
+            parts.append(delta)
+        return parse_storyboard(
+            "".join(parts),
+            sentence_count=len(sentences),
+            max_shots=max_shots,
+        )
 
     async def _set_job(
         self,
@@ -642,3 +804,30 @@ def _sha256_file(path: Path) -> str:
 def _safe_filename(brief: str) -> str:
     cleaned = "".join(char for char in brief[:32] if char not in '\\/:*?"<>|').strip()
     return cleaned or "video"
+
+
+def _timing_payload(timing: Timing) -> dict[str, Any]:
+    return {
+        "source": timing.source,
+        "cues": [{"start": cue.start, "end": cue.end, "text": cue.text} for cue in timing.cues],
+    }
+
+
+def _plan_payload(plan: StoryboardPlan) -> dict[str, Any]:
+    return {
+        "source": plan.source,
+        "shots": [
+            {
+                "index": shot.index,
+                "sentenceStart": shot.sentence_start,
+                "sentenceEnd": shot.sentence_end,
+                "start": shot.start,
+                "end": shot.end,
+                "duration": round(shot.end - shot.start, 3),
+                "visual": shot.visual,
+                "text": shot.text,
+                "imageIndexes": list(shot.image_indexes),
+            }
+            for shot in plan.shots
+        ],
+    }

@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+
+from app.agents.video.types import SpeechBoundary
 
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;]+|\n+")
 _CHUNK_SPLIT = re.compile(r"[，,、：:]+")
 _MARKDOWN_LINE = re.compile(r"^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)", re.MULTILINE)
 _CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE = re.compile(r"`([^`]*)`")
+_NON_WORD = re.compile(r"[\s\W_]+")
+
+TimingSource = Literal["tts", "estimated", "none"]
 
 
 @dataclass(frozen=True)
@@ -19,6 +27,23 @@ class Cue:
     start: float
     end: float
     text: str
+
+
+@dataclass(frozen=True)
+class SentenceTiming:
+    index: int
+    text: str
+    start: float
+    end: float
+    cue_start: int
+    cue_end: int
+
+
+@dataclass(frozen=True)
+class Timing:
+    source: TimingSource
+    cues: tuple[Cue, ...]
+    sentences: tuple[SentenceTiming, ...]
 
 
 def clean_script(script: str) -> str:
@@ -57,30 +82,71 @@ def _split_long(text: str, max_chars: int) -> list[str]:
     return chunks
 
 
-def split_script(script: str, *, max_chars: int = 24) -> list[str]:
-    """Split a script into readable caption chunks."""
-    if max_chars < 4:
-        raise ValueError("max_chars must be at least 4")
+def split_sentences(script: str) -> list[str]:
+    """Split a script into trimmed sentences without chunking long ones."""
     cleaned = clean_script(script)
     if not cleaned:
         return []
-    chunks: list[str] = []
+    sentences: list[str] = []
     for sentence in _SENTENCE_SPLIT.split(cleaned):
         sentence = sentence.strip(" ，,、：:；;。！？!?")
         if len(sentence) < 2:
             continue
+        sentences.append(sentence)
+    return sentences
+
+
+def split_script(script: str, *, max_chars: int = 24) -> list[str]:
+    """Split a script into readable caption chunks."""
+    if max_chars < 4:
+        raise ValueError("max_chars must be at least 4")
+    chunks: list[str] = []
+    for sentence in split_sentences(script):
         chunks.extend(_split_long(sentence, max_chars))
     return [chunk for chunk in chunks if chunk]
 
 
 def build_cues(script: str, duration: float, *, max_chars: int = 24) -> list[Cue]:
     """Distribute caption chunks across the video duration by character count."""
+    return list(build_timing(script, duration, max_chars=max_chars).cues)
+
+
+def build_timing(
+    script: str,
+    duration: float,
+    boundaries: Sequence[SpeechBoundary] | None = None,
+    *,
+    max_chars: int = 24,
+) -> Timing:
+    """Build caption timing, anchored to TTS boundaries when they line up."""
+    if max_chars < 4:
+        raise ValueError("max_chars must be at least 4")
     if not math.isfinite(duration) or duration <= 0:
-        return []
-    texts = split_script(script, max_chars=max_chars)
+        return Timing("none", (), ())
+
+    sentences = split_sentences(script)
+    if not sentences:
+        return Timing("none", (), ())
+
+    chunks_by_sentence = [_split_long(sentence, max_chars) for sentence in sentences]
+    estimated_cues = _estimated_cues(chunks_by_sentence, duration)
+    estimated_sentences = _sentence_timings(sentences, chunks_by_sentence, estimated_cues)
+
+    if boundaries:
+        windows = _align_sentences_to_boundaries(sentences, boundaries, duration)
+        if windows is not None:
+            tts_result = _tts_cues(sentences, chunks_by_sentence, windows, duration)
+            if tts_result is not None:
+                cues, sentence_timings = tts_result
+                return Timing("tts", tuple(cues), tuple(sentence_timings))
+
+    return Timing("estimated", tuple(estimated_cues), tuple(estimated_sentences))
+
+
+def _estimated_cues(chunks_by_sentence: Sequence[list[str]], duration: float) -> list[Cue]:
+    texts = [chunk for chunks in chunks_by_sentence for chunk in chunks]
     if not texts:
         return []
-
     weights = [max(1, len(text)) for text in texts]
     total_weight = sum(weights)
     cues: list[Cue] = []
@@ -96,6 +162,168 @@ def build_cues(script: str, duration: float, *, max_chars: int = 24) -> list[Cue
         cues.append(Cue(start=round(start, 3), end=round(end, 3), text=text))
         cursor = end
     return cues
+
+
+def _sentence_timings(
+    sentences: Sequence[str],
+    chunks_by_sentence: Sequence[list[str]],
+    cues: Sequence[Cue],
+) -> list[SentenceTiming]:
+    timings: list[SentenceTiming] = []
+    cue_index = 0
+    for index, (sentence, chunks) in enumerate(zip(sentences, chunks_by_sentence, strict=True)):
+        count = len(chunks)
+        if count == 0 or cue_index >= len(cues):
+            timings.append(SentenceTiming(index, sentence, 0.0, 0.0, cue_index, cue_index))
+            continue
+        timings.append(
+            SentenceTiming(
+                index=index,
+                text=sentence,
+                start=cues[cue_index].start,
+                end=cues[cue_index + count - 1].end,
+                cue_start=cue_index,
+                cue_end=cue_index + count,
+            )
+        )
+        cue_index += count
+    return timings
+
+
+def _normalize_for_match(text: str) -> str:
+    return _NON_WORD.sub("", text)
+
+
+def _align_sentences_to_boundaries(
+    sentences: Sequence[str],
+    boundaries: Sequence[SpeechBoundary],
+    duration: float,
+) -> list[tuple[float, float]] | None:
+    """Map normalized character positions to speech time; None means no alignment."""
+    normalized_sentences = [_normalize_for_match(sentence) for sentence in sentences]
+    if not all(normalized_sentences):
+        return None
+
+    normalized_boundaries: list[str] = []
+    windows: list[tuple[float, float]] = []
+    previous_start = -1.0
+    for boundary in boundaries:
+        text = _normalize_for_match(boundary.text)
+        if not text:
+            continue
+        start = min(max(0.0, boundary.start), duration)
+        end = min(max(0.0, boundary.end), duration)
+        if end - start <= 0:
+            continue
+        if start + 1e-6 < previous_start:
+            return None
+        previous_start = start
+        normalized_boundaries.append(text)
+        windows.append((start, end))
+    if not windows:
+        return None
+    if "".join(normalized_boundaries) != "".join(normalized_sentences):
+        return None
+
+    offsets = [0]
+    for text in normalized_boundaries:
+        offsets.append(offsets[-1] + len(text))
+    total_chars = offsets[-1]
+    if total_chars <= 0:
+        return None
+
+    def interpolate(position: int, boundary_index: int) -> float:
+        start, end = windows[boundary_index]
+        char_start = offsets[boundary_index]
+        char_end = offsets[boundary_index + 1]
+        if char_end <= char_start:
+            return start
+        ratio = (position - char_start) / (char_end - char_start)
+        return start + (end - start) * ratio
+
+    def time_at_start(position: int) -> float:
+        if position <= 0:
+            return windows[0][0]
+        if position >= total_chars:
+            return windows[-1][1]
+        index = bisect_left(offsets, position)
+        if index < len(windows) and offsets[index] == position:
+            return windows[index][0]
+        return interpolate(position, index - 1)
+
+    def time_at_end(position: int) -> float:
+        if position <= 0:
+            return windows[0][0]
+        if position >= total_chars:
+            return windows[-1][1]
+        index = bisect_left(offsets, position)
+        if index <= len(windows) and offsets[index] == position:
+            return windows[index - 1][1]
+        return interpolate(position, index - 1)
+
+    sentence_windows: list[tuple[float, float]] = []
+    cursor = 0
+    for normalized in normalized_sentences:
+        start_position = cursor
+        end_position = cursor + len(normalized)
+        cursor = end_position
+        sentence_windows.append((time_at_start(start_position), time_at_end(end_position)))
+
+    adjusted: list[tuple[float, float]] = []
+    previous_end = 0.0
+    for start, end in sentence_windows:
+        start = max(start, previous_end)
+        end = min(duration, end)
+        if end - start < 0.01:
+            return None
+        adjusted.append((start, end))
+        previous_end = end
+    return adjusted
+
+
+def _tts_cues(
+    sentences: Sequence[str],
+    chunks_by_sentence: Sequence[list[str]],
+    windows: Sequence[tuple[float, float]],
+    duration: float,
+) -> tuple[list[Cue], list[SentenceTiming]] | None:
+    cues: list[Cue] = []
+    sentence_timings: list[SentenceTiming] = []
+    previous_end = 0.0
+    for index, (sentence, chunks, window) in enumerate(
+        zip(sentences, chunks_by_sentence, windows, strict=True)
+    ):
+        if not chunks:
+            return None
+        window_start, window_end = window
+        weights = [max(1, len(chunk)) for chunk in chunks]
+        total_weight = sum(weights)
+        cursor = max(window_start, previous_end)
+        cue_start = len(cues)
+        for position, (chunk, weight) in enumerate(zip(chunks, weights, strict=True)):
+            start = min(cursor, duration)
+            if position == len(chunks) - 1:
+                end = window_end
+            else:
+                end = min(
+                    window_end,
+                    start + (window_end - window_start) * weight / total_weight,
+                )
+            end = min(max(end, start + 0.001), duration)
+            cues.append(Cue(start=round(start, 3), end=round(end, 3), text=chunk))
+            cursor = end
+        sentence_timings.append(
+            SentenceTiming(
+                index=index,
+                text=sentence,
+                start=round(window_start, 3),
+                end=round(window_end, 3),
+                cue_start=cue_start,
+                cue_end=len(cues),
+            )
+        )
+        previous_end = cursor
+    return cues, sentence_timings
 
 
 def _ass_time(seconds: float) -> str:

@@ -34,6 +34,7 @@ export interface OrchestrationSubmissionInput {
   model?: string;
   subtitles?: boolean;
   tts?: boolean;
+  storyboard?: boolean;
 }
 
 export function useOrchestrationSubmission() {
@@ -73,6 +74,7 @@ export function useOrchestrationSubmission() {
             model: input.model || undefined,
             subtitles: input.subtitles ?? false,
             tts: input.tts ?? false,
+            storyboard: input.storyboard ?? false,
           },
         );
         void queryClient.invalidateQueries({ queryKey: ["orchestration"] });

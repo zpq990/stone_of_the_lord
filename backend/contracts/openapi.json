@@ -1215,6 +1215,11 @@
             ],
             "title": "Model"
           },
+          "storyboard": {
+            "default": false,
+            "title": "Storyboard",
+            "type": "boolean"
+          },
           "subtitles": {
             "default": false,
             "title": "Subtitles",
@@ -2421,6 +2426,121 @@
         "title": "SourceVisitOut",
         "type": "object"
       },
+      "StoryboardPlanOut": {
+        "properties": {
+          "shots": {
+            "items": {
+              "$ref": "#/components/schemas/StoryboardShotOut"
+            },
+            "title": "Shots",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "llm",
+              "fallback"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "StoryboardPlanOut",
+        "type": "object"
+      },
+      "StoryboardShotOut": {
+        "properties": {
+          "duration": {
+            "title": "Duration",
+            "type": "number"
+          },
+          "end": {
+            "title": "End",
+            "type": "number"
+          },
+          "imageIndexes": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Imageindexes",
+            "type": "array"
+          },
+          "index": {
+            "title": "Index",
+            "type": "integer"
+          },
+          "sentenceEnd": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentenceend"
+          },
+          "sentenceStart": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentencestart"
+          },
+          "start": {
+            "title": "Start",
+            "type": "number"
+          },
+          "text": {
+            "default": "",
+            "title": "Text",
+            "type": "string"
+          },
+          "visual": {
+            "default": "",
+            "title": "Visual",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "start",
+          "end",
+          "duration"
+        ],
+        "title": "StoryboardShotOut",
+        "type": "object"
+      },
+      "SubtitleTimingOut": {
+        "properties": {
+          "cues": {
+            "items": {
+              "$ref": "#/components/schemas/VideoCueOut"
+            },
+            "title": "Cues",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "tts",
+              "estimated"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "SubtitleTimingOut",
+        "type": "object"
+      },
       "TaskOut": {
         "properties": {
           "createdAt": {
@@ -2569,6 +2689,29 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VideoCueOut": {
+        "properties": {
+          "end": {
+            "title": "End",
+            "type": "number"
+          },
+          "start": {
+            "title": "Start",
+            "type": "number"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "text"
+        ],
+        "title": "VideoCueOut",
+        "type": "object"
+      },
       "VideoInputOut": {
         "properties": {
           "downloadUrl": {
@@ -2670,6 +2813,11 @@
               }
             ],
             "title": "Model"
+          },
+          "storyboard": {
+            "default": false,
+            "title": "Storyboard",
+            "type": "boolean"
           },
           "subtitles": {
             "default": false,
@@ -2825,6 +2973,31 @@
             "title": "Status",
             "type": "string"
           },
+          "storyboard": {
+            "default": false,
+            "title": "Storyboard",
+            "type": "boolean"
+          },
+          "storyboardPlan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoryboardPlanOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subtitleTiming": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubtitleTimingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "subtitles": {
             "default": false,
             "title": "Subtitles",
@@ -2946,6 +3119,11 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "storyboard": {
+            "default": false,
+            "title": "Storyboard",
+            "type": "boolean"
           },
           "subtitles": {
             "default": false,

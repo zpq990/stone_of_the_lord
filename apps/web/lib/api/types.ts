@@ -1145,6 +1145,11 @@ export interface components {
             /** Model */
             model?: string | null;
             /**
+             * Storyboard
+             * @default false
+             */
+            storyboard: boolean;
+            /**
              * Subtitles
              * @default false
              */
@@ -1598,6 +1603,53 @@ export interface components {
             /** Visitedat */
             visitedAt: string;
         };
+        /** StoryboardPlanOut */
+        StoryboardPlanOut: {
+            /** Shots */
+            shots?: components["schemas"]["StoryboardShotOut"][];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "llm" | "fallback";
+        };
+        /** StoryboardShotOut */
+        StoryboardShotOut: {
+            /** Duration */
+            duration: number;
+            /** End */
+            end: number;
+            /** Imageindexes */
+            imageIndexes?: number[];
+            /** Index */
+            index: number;
+            /** Sentenceend */
+            sentenceEnd?: number | null;
+            /** Sentencestart */
+            sentenceStart?: number | null;
+            /** Start */
+            start: number;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+            /**
+             * Visual
+             * @default
+             */
+            visual: string;
+        };
+        /** SubtitleTimingOut */
+        SubtitleTimingOut: {
+            /** Cues */
+            cues?: components["schemas"]["VideoCueOut"][];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "tts" | "estimated";
+        };
         /** TaskOut */
         TaskOut: {
             /**
@@ -1659,6 +1711,15 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /** VideoCueOut */
+        VideoCueOut: {
+            /** End */
+            end: number;
+            /** Start */
+            start: number;
+            /** Text */
+            text: string;
+        };
         /** VideoInputOut */
         VideoInputOut: {
             /** Downloadurl */
@@ -1689,6 +1750,11 @@ export interface components {
             imageMaterialIds: string[];
             /** Model */
             model?: string | null;
+            /**
+             * Storyboard
+             * @default false
+             */
+            storyboard: boolean;
             /**
              * Subtitles
              * @default false
@@ -1754,6 +1820,13 @@ export interface components {
             /** Status */
             status: string;
             /**
+             * Storyboard
+             * @default false
+             */
+            storyboard: boolean;
+            storyboardPlan?: components["schemas"]["StoryboardPlanOut"] | null;
+            subtitleTiming?: components["schemas"]["SubtitleTimingOut"] | null;
+            /**
              * Subtitles
              * @default false
              */
@@ -1804,6 +1877,11 @@ export interface components {
             script?: string | null;
             /** Status */
             status: string;
+            /**
+             * Storyboard
+             * @default false
+             */
+            storyboard: boolean;
             /**
              * Subtitles
              * @default false

@@ -46,6 +46,10 @@ export type VideoJob = Schemas["VideoJobOut"];
 export type VideoJobDetail = Schemas["VideoJobDetail"];
 export type VideoJobPage = Schemas["VideoJobPage"];
 export type VideoInput = Schemas["VideoInputOut"];
+export type SubtitleTiming = Schemas["SubtitleTimingOut"];
+export type VideoCue = Schemas["VideoCueOut"];
+export type StoryboardPlan = Schemas["StoryboardPlanOut"];
+export type StoryboardShot = Schemas["StoryboardShotOut"];
 
 export type OrchestrationRunCreate = Schemas["OrchestrationRunCreate"];
 export type OrchestrationRunCreated = Schemas["OrchestrationRunCreated"];

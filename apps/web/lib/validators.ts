@@ -112,6 +112,7 @@ export const videoFormSchema = z.object({
   model: z.string().trim().optional(),
   subtitles: z.boolean().default(false),
   tts: z.boolean().default(false),
+  storyboard: z.boolean().default(false),
 });
 
 export const orchestrationFormSchema = z.object({
@@ -120,6 +121,7 @@ export const orchestrationFormSchema = z.object({
   model: z.string().trim().optional(),
   subtitles: z.boolean().default(false),
   tts: z.boolean().default(false),
+  storyboard: z.boolean().default(false),
 });
 
 export function validateOrchestrationSelection(

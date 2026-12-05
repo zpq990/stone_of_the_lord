@@ -64,17 +64,20 @@ describe("orchestrationFormSchema", () => {
     expect(parsed.visitLimitPerCustomer).toBe(5);
     expect(parsed.subtitles).toBe(false);
     expect(parsed.tts).toBe(false);
+    expect(parsed.storyboard).toBe(false);
   });
 
-  it("accepts the subtitle and tts toggles", () => {
+  it("accepts the subtitle, tts and storyboard toggles", () => {
     const parsed = orchestrationFormSchema.parse({
       brief: "",
       visitLimitPerCustomer: 5,
       subtitles: true,
       tts: true,
+      storyboard: true,
     });
     expect(parsed.subtitles).toBe(true);
     expect(parsed.tts).toBe(true);
+    expect(parsed.storyboard).toBe(true);
   });
 
   it("rejects a brief over 2000 characters and an out-of-range limit", () => {

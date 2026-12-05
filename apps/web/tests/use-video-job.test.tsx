@@ -56,6 +56,7 @@ describe("useVideoSubmission", () => {
       model: undefined,
       subtitles: false,
       tts: false,
+      storyboard: false,
     });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["materials"] });
   });
@@ -78,6 +79,7 @@ describe("useVideoSubmission", () => {
         images: [new File(["image"], "local.png", { type: "image/png" })],
         audio: null,
         tts: true,
+        storyboard: true,
       });
     });
 
@@ -88,6 +90,7 @@ describe("useVideoSubmission", () => {
       model: undefined,
       subtitles: false,
       tts: true,
+      storyboard: true,
     });
   });
 });

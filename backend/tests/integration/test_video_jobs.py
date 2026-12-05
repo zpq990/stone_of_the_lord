@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
 from app.agents.video.renderer import VideoRenderError
@@ -12,10 +13,16 @@ from app.agents.video.tts import MockTTSProvider
 from app.auth.models import AuditLog
 from app.data_layer.models.generation import AgentTask
 from tests.conftest import TestEnv as Env
+from tests.fakes.llm import ScriptedLLMClient
 from tests.fakes.video import FakeVideoRenderer
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
 MP3 = b"ID3fake-audio"
+SCRIPT = "第一句。第二句。第三句。"
+STORYBOARD = (
+    '{"shots":[{"sentenceStart":1,"sentenceEnd":1,"visual":"开场"},'
+    '{"sentenceStart":2,"sentenceEnd":3,"visual":"展开"}]}'
+)
 
 
 def _headers(login_result: dict) -> dict[str, str]:
@@ -49,6 +56,7 @@ async def _create_job(
     model: str | None = None,
     subtitles: bool | None = None,
     tts: bool | None = None,
+    storyboard: bool | None = None,
 ) -> Any:
     payload: dict[str, Any] = {"brief": brief, "imageMaterialIds": image_ids}
     if audio_id is not None:
@@ -59,6 +67,8 @@ async def _create_job(
         payload["subtitles"] = subtitles
     if tts is not None:
         payload["tts"] = tts
+    if storyboard is not None:
+        payload["storyboard"] = storyboard
     return await env.client.post("/api/v1/agents/video/jobs", headers=headers, json=payload)
 
 
@@ -149,6 +159,7 @@ async def test_video_job_burns_subtitles(env, create_user, login):
     assert detail.status_code == 200, detail.text
     assert detail.json()["status"] == "completed"
     assert detail.json()["subtitles"] is True
+    assert detail.json()["subtitleTiming"]["source"] == "estimated"
 
     task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
     assert task.json()["result"]["hasSubtitles"] is True
@@ -199,6 +210,156 @@ async def test_video_job_generates_tts_voiceover(env, create_user, login):
     assert spec.audio.name == "voice.wav"
     assert spec.has_audio is True
     assert renderer.last_audio_size is not None and renderer.last_audio_size > 0
+
+
+async def test_video_job_storyboard_with_tts_persists_plan_and_timing(
+    env, create_user, login, monkeypatch
+):
+    await create_user("video_storyboard")
+    headers = _headers(await login("video_storyboard"))
+    image1 = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    image2 = await _upload(env, headers, filename="b.png", content=PNG, mime="image/png")
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, storyboard=STORYBOARD),
+    )
+
+    created = await _create_job(
+        env,
+        headers,
+        image_ids=[image1, image2],
+        subtitles=True,
+        tts=True,
+        storyboard=True,
+    )
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    job = detail.json()
+    assert job["status"] == "completed"
+    assert job["storyboard"] is True
+
+    timing = job["subtitleTiming"]
+    assert timing["source"] == "tts"
+    assert [cue["text"] for cue in timing["cues"]] == ["第一句", "第二句", "第三句"]
+    assert timing["cues"][0]["start"] == 0.0
+    assert timing["cues"][1]["start"] == pytest.approx(timing["cues"][0]["end"])
+
+    plan = job["storyboardPlan"]
+    assert plan["source"] == "llm"
+    assert len(plan["shots"]) == 2
+    assert [shot["imageIndexes"] for shot in plan["shots"]] == [[0], [1]]
+    assert plan["shots"][0]["start"] == 0.0
+    assert plan["shots"][1]["start"] == pytest.approx(timing["cues"][1]["start"])
+    assert plan["shots"][-1]["end"] == 10.0
+    assert plan["shots"][0]["text"] == "第一句"
+
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    spec = renderer.last_spec
+    assert spec is not None
+    assert len(spec.image_durations) == 2
+    assert sum(spec.image_durations) == pytest.approx(spec.duration)
+    assert renderer.last_subtitle_text is not None
+    assert renderer.last_subtitle_text.count("Dialogue: 0,") == 3
+
+    task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
+    result = task.json()["result"]
+    assert result["hasStoryboard"] is True
+    assert result["storyboardSource"] == "llm"
+    assert result["timingSource"] == "tts"
+    assert result["shotCount"] == 2
+    assert result["cueCount"] == 3
+
+
+async def test_video_job_storyboard_falls_back_when_llm_invalid(
+    env, create_user, login, monkeypatch
+):
+    await create_user("video_storyboard_fallback")
+    headers = _headers(await login("video_storyboard_fallback"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, storyboard="not json"),
+    )
+
+    created = await _create_job(env, headers, image_ids=[image], storyboard=True, subtitles=True)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    job = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    assert job["status"] == "completed"
+    assert job["storyboardPlan"]["source"] == "fallback"
+    assert job["subtitleTiming"]["source"] == "estimated"
+
+
+async def test_video_job_storyboard_with_uploaded_audio_uses_estimated_timing(
+    env, create_user, login, monkeypatch
+):
+    await create_user("video_storyboard_audio")
+    headers = _headers(await login("video_storyboard_audio"))
+    image1 = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    image2 = await _upload(env, headers, filename="b.png", content=PNG, mime="image/png")
+    audio = await _upload(env, headers, filename="voice.mp3", content=MP3, mime="audio/mpeg")
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, storyboard=STORYBOARD),
+    )
+
+    created = await _create_job(
+        env, headers, image_ids=[image1, image2], audio_id=audio, storyboard=True
+    )
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    job = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    assert job["status"] == "completed"
+    assert job["subtitleTiming"]["source"] == "estimated"
+    assert job["storyboardPlan"]["source"] == "llm"
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    assert renderer.last_spec is not None
+    assert renderer.last_spec.subtitles is None
+
+
+async def test_video_job_storyboard_survives_llm_failure(env, create_user, login, monkeypatch):
+    await create_user("video_storyboard_error")
+    headers = _headers(await login("video_storyboard_error"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, storyboard_error=RuntimeError("boom")),
+    )
+
+    created = await _create_job(env, headers, image_ids=[image], storyboard=True)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    job = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    assert job["status"] == "completed"
+    assert job["storyboardPlan"]["source"] == "fallback"
+    assert job["subtitleTiming"]["source"] == "estimated"
+    assert job["subtitleTiming"]["cues"]
 
 
 async def test_video_job_rejects_tts_with_uploaded_audio(env, create_user, login):
@@ -403,10 +564,12 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
         data_context=None,
         subtitles=False,
         tts=False,
+        storyboard=False,
     ):
         from uuid import UUID
 
         captured["tts"] = tts
+        captured["storyboard"] = storyboard
         task = await env.app.state.data_layer.create(
             "agent_task",
             principal.tenant_id,
@@ -443,7 +606,7 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
             "input": "用这张图做一段口播",
             "intent": "video",
             "responseMode": "async",
-            "payload": {"imageMaterialIds": [image], "tts": True},
+            "payload": {"imageMaterialIds": [image], "tts": True, "storyboard": True},
         },
     )
     assert response.status_code == 202, response.text
@@ -453,6 +616,7 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
     assert body["jobId"]
     assert body["taskId"]
     assert captured["tts"] is True
+    assert captured["storyboard"] is True
 
     task = await env.client.get(body["statusUrl"], headers=headers)
     assert task.status_code == 200

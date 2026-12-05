@@ -68,6 +68,7 @@ class OrchestrationService:
             model=request.model,
             subtitles=request.subtitles,
             tts=request.tts,
+            storyboard=request.storyboard,
         )
         model = self.video_service.runner.resolve_model(request.model)
         self.video_service.runner.require_llm()
@@ -104,6 +105,7 @@ class OrchestrationService:
             "model": model.alias,
             "subtitles": request.subtitles,
             "tts": request.tts,
+            "storyboard": request.storyboard,
         }
         task: dict[str, Any] | None = None
         run: dict[str, Any] | None = None
@@ -515,6 +517,7 @@ def _request_from_input(value: Any) -> OrchestrationRunCreate:
             model=value.get("model"),
             subtitles=bool(value.get("subtitles", False)),
             tts=bool(value.get("tts", False)),
+            storyboard=bool(value.get("storyboard", False)),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValidationError("Run input is incomplete") from exc

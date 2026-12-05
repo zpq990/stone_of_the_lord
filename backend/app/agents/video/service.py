@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.schemas import (
+    StoryboardPlanOut,
+    SubtitleTimingOut,
     VideoInputOut,
     VideoJobCreate,
     VideoJobCreated,
@@ -22,6 +25,8 @@ from app.common.principal import Principal
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
+
+logger = logging.getLogger(__name__)
 
 _JOB_STATUSES = frozenset({"queued", "running", "completed", "failed"})
 
@@ -66,6 +71,7 @@ class VideoService:
             data_context=data_context,
             subtitles=request.subtitles,
             tts=request.tts,
+            storyboard=request.storyboard,
         )
         task_id = UUID(str(task["id"]))
         job_id = UUID(str(job["id"]))
@@ -199,7 +205,14 @@ class VideoService:
                     download_url=f"/api/v1/files/{material['id']}",
                 )
             )
-        return VideoJobDetail(**base.model_dump(), inputs=inputs)
+        subtitle_timing = _parse_jsonb(SubtitleTimingOut, row.get("subtitle_timing"), job_id=job_id)
+        storyboard_plan = _parse_jsonb(StoryboardPlanOut, row.get("storyboard_plan"), job_id=job_id)
+        return VideoJobDetail(
+            **base.model_dump(),
+            subtitle_timing=subtitle_timing,
+            storyboard_plan=storyboard_plan,
+            inputs=inputs,
+        )
 
     def _to_out(self, row: dict[str, Any]) -> VideoJobOut:
         image_ids = [UUID(str(item)) for item in row.get("input_material_ids") or []]
@@ -216,6 +229,7 @@ class VideoService:
             output_material_id=output_id,
             subtitles=bool(row.get("subtitles")),
             tts=bool(row.get("tts")),
+            storyboard=bool(row.get("storyboard")),
             progress=int(row.get("progress") or 0),
             error=row.get("error"),
             download_url=f"/api/v1/files/{output_id}" if output_id else None,
@@ -278,3 +292,17 @@ def _resolved(row: dict[str, Any]) -> ResolvedMaterial:
 
 def _optional_uuid(value: Any) -> UUID | None:
     return UUID(str(value)) if value else None
+
+
+def _parse_jsonb(model_cls: type[Any], value: Any, *, job_id: UUID) -> Any | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return model_cls.model_validate(value)
+    except (ValueError, TypeError):
+        logger.warning(
+            "invalid video job jsonb",
+            exc_info=True,
+            extra={"job_id": str(job_id)},
+        )
+        return None
