@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
+from app.agents.video.schemas import ImageSelectionOut
 from app.common.schemas import CamelModel
 
 DEFAULT_BRIEF = "根据客户资料生成口播视频"
@@ -19,7 +20,7 @@ class OrchestrationRunCreate(CamelModel):
     customer_card_ids: list[UUID] = Field(min_length=1, max_length=10)
     visit_record_ids: list[UUID] | None = Field(default=None, max_length=50)
     visit_limit_per_customer: int = Field(default=5, ge=0, le=10)
-    image_material_ids: list[UUID] = Field(min_length=1)
+    image_material_ids: list[UUID] = Field(default_factory=list)
     audio_material_id: UUID | None = None
     model: str | None = None
     subtitles: bool = False
@@ -87,6 +88,7 @@ class OrchestrationRunDetail(OrchestrationRunOut):
     steps: list[OrchestrationStepOut] = Field(default_factory=list)
     sources: SourceSnapshotOut = Field(default_factory=SourceSnapshotOut)
     image_material_ids: list[UUID] = Field(default_factory=list)
+    image_selection: ImageSelectionOut | None = None
     audio_material_id: UUID | None = None
 
 

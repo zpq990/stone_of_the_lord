@@ -7,9 +7,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from app.agents.video.schemas import VideoJobCreate
+from app.agents.video.schemas import ImageSelectionOut, VideoJobCreate
 from app.agents.video.service import VideoService
-from app.common.errors import Conflict, ServiceUnavailable, ValidationError
+from app.common.errors import Conflict, NotFound, ServiceUnavailable, ValidationError
 from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.core.config import Settings
@@ -468,12 +468,32 @@ class OrchestrationService:
         raw_input = row.get("input")
         input_payload: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
         image_ids = [UUID(str(item)) for item in input_payload.get("imageMaterialIds") or []]
+        image_selection: ImageSelectionOut | None = None
+        if base.video_job_id is not None:
+            try:
+                video_row = await self.data_layer.get(
+                    "video_task",
+                    base.video_job_id,
+                    principal.tenant_id,
+                    principal.user_id,
+                )
+            except NotFound:
+                video_row = None
+            if video_row is not None:
+                image_ids = [UUID(str(item)) for item in video_row.get("input_material_ids") or []]
+                raw_selection = video_row.get("image_selection")
+                if isinstance(raw_selection, dict):
+                    try:
+                        image_selection = ImageSelectionOut.model_validate(raw_selection)
+                    except (ValueError, TypeError):
+                        image_selection = None
         audio_id = input_payload.get("audioMaterialId")
         return OrchestrationRunDetail(
             **base.model_dump(),
             steps=steps,
             sources=snapshot,
             image_material_ids=image_ids,
+            image_selection=image_selection,
             audio_material_id=UUID(str(audio_id)) if audio_id else None,
         )
 
@@ -512,7 +532,7 @@ def _request_from_input(value: Any) -> OrchestrationRunCreate:
             customer_card_ids=value["customerCardIds"],
             visit_record_ids=value.get("visitRecordIds"),
             visit_limit_per_customer=value.get("visitLimitPerCustomer", 5),
-            image_material_ids=value["imageMaterialIds"],
+            image_material_ids=value.get("imageMaterialIds", []),
             audio_material_id=value.get("audioMaterialId"),
             model=value.get("model"),
             subtitles=bool(value.get("subtitles", False)),

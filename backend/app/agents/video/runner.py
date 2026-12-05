@@ -8,6 +8,7 @@ import logging
 import shutil
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -15,6 +16,17 @@ from uuid import UUID
 from redis.asyncio import Redis
 
 from app.agents.generation import GenerationSlot, acquire_generation_slot
+from app.agents.video.materials import (
+    MaterialCandidate,
+    MaterialSelection,
+    SelectionSource,
+    build_image_selection,
+    build_material_messages,
+    fallback_indexes,
+    filter_candidates,
+    initial_image_selection,
+    parse_material_selection,
+)
 from app.agents.video.prompts import build_script_messages
 from app.agents.video.renderer import (
     ProgressCallback,
@@ -41,13 +53,15 @@ from app.agents.video.subtitles import (
     write_ass,
 )
 from app.agents.video.tts import TTSError, TTSProvider
-from app.agents.video.types import ResolvedInputs, SpeechBoundary
+from app.agents.video.types import ResolvedInputs, ResolvedMaterial, SpeechBoundary
 from app.common.errors import AppError, ServiceUnavailable
 from app.common.ids import new_uuid7
 from app.common.media import MIME_TO_EXT
+from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.core.clock import Clock
 from app.core.config import Settings
+from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
 from app.data_layer.storage.base import ObjectStorage
 from app.llm.base import LLMClient, ModelInfo
@@ -124,6 +138,26 @@ class VideoJobRunner:
             limit=self.settings.video_max_concurrent,
         )
         task: dict[str, Any] | None = None
+        target = min(self.settings.video_auto_material_target, self.settings.video_max_images)
+        pending_selection = (
+            self.settings.video_auto_material_enabled and len(inputs.images) < target
+        )
+        initial_selection = initial_image_selection(
+            user_count=len(inputs.images),
+            target=target,
+            selected_ids=[item.id for item in inputs.images],
+            pending=pending_selection,
+        )
+        task_input: dict[str, Any] = {
+            "brief": brief,
+            "imageMaterialIds": [str(item.id) for item in inputs.images],
+            "audioMaterialId": str(inputs.audio.id) if inputs.audio else None,
+            "model": model.alias,
+            "dataContext": data_context,
+            "subtitles": subtitles,
+            "tts": tts,
+            "storyboard": storyboard,
+        }
         try:
             task = await self.data_layer.create(
                 "agent_task",
@@ -131,16 +165,7 @@ class VideoJobRunner:
                 principal.user_id,
                 {
                     "type": "video",
-                    "input": {
-                        "brief": brief,
-                        "imageMaterialIds": [str(item.id) for item in inputs.images],
-                        "audioMaterialId": str(inputs.audio.id) if inputs.audio else None,
-                        "model": model.alias,
-                        "dataContext": data_context,
-                        "subtitles": subtitles,
-                        "tts": tts,
-                        "storyboard": storyboard,
-                    },
+                    "input": task_input,
                     "status": "queued",
                     "trace_id": trace_id,
                 },
@@ -160,6 +185,7 @@ class VideoJobRunner:
                     "subtitles": subtitles,
                     "tts": tts,
                     "storyboard": storyboard,
+                    "image_selection": initial_selection,
                     "progress": 0,
                 },
                 trace_id=trace_id,
@@ -192,6 +218,7 @@ class VideoJobRunner:
                 subtitles=subtitles,
                 tts=tts,
                 storyboard=storyboard,
+                task_input=task_input,
             )
         )
         self._tasks.add(background)
@@ -246,38 +273,49 @@ class VideoJobRunner:
         subtitles: bool = False,
         tts: bool = False,
         storyboard: bool = False,
+        task_input: dict[str, Any] | None = None,
     ) -> None:
         temp_dir = Path(
             tempfile.mkdtemp(prefix=f"video-{job_id.hex[:12]}-", dir=self.settings.video_temp_dir)
         )
         stage = "inputs"
+        auto_selection: MaterialSelection | None = None
         try:
             await self._set_job(
                 principal, job_id, {"status": "running", "progress": 2}, trace_id=trace_id
             )
             await self._set_task_progress(principal, task_id, job_id, 2, stage, trace_id)
 
-            image_paths = await self._download_inputs(inputs, temp_dir)
-            first_width, first_height = await self.renderer.probe_image(image_paths[0])
-            width, height = even_dimensions(first_width, first_height, self.settings.video_max_edge)
-            audio_path: Path | None = None
-            if inputs.audio is not None:
-                suffix = MIME_TO_EXT.get((inputs.audio.mime_type or "").lower(), ".bin")
-                audio_path = temp_dir / f"voice{suffix}"
-                await self.storage.get_to_file(inputs.audio.storage_key, audio_path)
-                audio_duration: float | None = await self.renderer.probe_audio_duration(audio_path)
-            else:
-                audio_duration = None
+            audio_path, audio_duration = await self._prepare_audio(inputs, temp_dir)
+
+            target = min(self.settings.video_auto_material_target, self.settings.video_max_images)
+            auto_requested = (
+                self.settings.video_auto_material_enabled and len(inputs.images) < target
+            )
+            need = max(0, target - len(inputs.images)) if auto_requested else 0
+            candidates = (
+                await self._load_candidates(
+                    principal,
+                    excluded_ids={item.id for item in inputs.images},
+                )
+                if need > 0
+                else []
+            )
+            need = min(need, len(candidates))
+            planned_count = len(inputs.images) + need
+            if planned_count <= 0:
+                raise VideoRenderError("video_no_images", "没有可用图片")
+
             script_duration = (
                 audio_duration
                 if audio_duration is not None
-                else len(image_paths) * self.settings.video_default_image_seconds
+                else planned_count * self.settings.video_default_image_seconds
             )
 
             stage = "script"
             script = await self._generate_script(
                 brief,
-                image_count=len(image_paths),
+                image_count=planned_count,
                 has_audio=audio_path is not None,
                 duration_seconds=script_duration,
                 model=model,
@@ -291,19 +329,6 @@ class VideoJobRunner:
                 {"script": script, "progress": 20},
                 trace_id=trace_id,
             )
-            await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
-
-            storyboard_sentences = split_sentences(script) if storyboard else []
-            max_shots = (
-                min(
-                    len(storyboard_sentences),
-                    len(image_paths),
-                    self.settings.video_storyboard_max_shots,
-                )
-                if storyboard
-                else 0
-            )
-            stage = "storyboard" if storyboard else ("tts" if tts else stage)
             await self._set_task_progress(principal, task_id, job_id, 20, stage, trace_id)
 
             tts_text = ""
@@ -333,6 +358,84 @@ class VideoJobRunner:
                     raise VideoRenderError("video_tts_failed", "生成的配音无法读取") from exc
                 return voice_path, duration, speech_boundaries
 
+            async def select_materials() -> MaterialSelection | None:
+                if need <= 0:
+                    return None
+                return await self._select_materials_safe(
+                    brief,
+                    script,
+                    candidates,
+                    selected_filenames=[item.filename or "" for item in inputs.images],
+                    need=need,
+                    model=model,
+                    job_id=job_id,
+                )
+
+            selection_task = asyncio.create_task(select_materials()) if need > 0 else None
+            tts_task = asyncio.create_task(synthesize_voiceover()) if tts else None
+            boundaries: list[SpeechBoundary] = []
+            storyboard_ranges: list[ShotRange] | None = None
+            try:
+                if selection_task is not None:
+                    auto_selection = await selection_task
+                auto_materials = tuple(
+                    _as_resolved(candidate)
+                    for candidate in (auto_selection.picked if auto_selection is not None else ())
+                )
+                final_images = (*inputs.images, *auto_materials)
+                if not final_images:
+                    raise VideoRenderError("video_no_images", "没有可用图片")
+                image_paths = await self._download_materials(final_images, temp_dir)
+                first_width, first_height = await self.renderer.probe_image(image_paths[0])
+                width, height = even_dimensions(
+                    first_width, first_height, self.settings.video_max_edge
+                )
+                if auto_requested:
+                    selection_payload = build_image_selection(
+                        user_count=len(inputs.images),
+                        target=target,
+                        candidate_count=len(candidates),
+                        selected_ids=[item.id for item in final_images],
+                        auto_material_ids=[item.id for item in auto_materials],
+                        source=auto_selection.source if auto_selection is not None else "none",
+                    )
+                    await self._persist_selection(
+                        principal,
+                        job_id,
+                        task_id,
+                        final_images,
+                        selection_payload,
+                        trace_id,
+                        task_input or {},
+                    )
+                if tts_task is not None:
+                    audio_path, audio_duration, boundaries = await tts_task
+            finally:
+                pending = [
+                    task
+                    for task in (selection_task, tts_task)
+                    if task is not None and not task.done()
+                ]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+            storyboard_sentences = split_sentences(script) if storyboard else []
+            max_shots = (
+                min(
+                    len(storyboard_sentences),
+                    len(image_paths),
+                    self.settings.video_storyboard_max_shots,
+                )
+                if storyboard
+                else 0
+            )
+            stage = "storyboard" if storyboard else ("tts" if tts else stage)
+            await self._set_task_progress(
+                principal, task_id, job_id, 26 if auto_requested else 20, stage, trace_id
+            )
+
             async def generate_storyboard_safe() -> list[ShotRange] | None:
                 try:
                     return await self._generate_storyboard(
@@ -353,23 +456,14 @@ class VideoJobRunner:
                     )
                     return None
 
-            tts_task = asyncio.create_task(synthesize_voiceover()) if tts else None
             story_task = asyncio.create_task(generate_storyboard_safe()) if max_shots > 0 else None
-            storyboard_ranges: list[ShotRange] | None = None
-            boundaries: list[SpeechBoundary] = []
-            try:
-                if tts_task is not None:
-                    audio_path, audio_duration, boundaries = await tts_task
-                if story_task is not None:
+            if story_task is not None:
+                try:
                     storyboard_ranges = await story_task
-            finally:
-                pending = [
-                    task for task in (tts_task, story_task) if task is not None and not task.done()
-                ]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                finally:
+                    if not story_task.done():
+                        story_task.cancel()
+                        await asyncio.gather(story_task, return_exceptions=True)
 
             total_duration = (
                 audio_duration
@@ -500,6 +594,8 @@ class VideoJobRunner:
             with output_path.open("rb") as handle:
                 await self.storage.put_stream(storage_key, handle, "video/mp4", output_size)
             audio_source = "tts" if tts else ("upload" if audio_path is not None else "none")
+            auto_image_count = len(auto_selection.picked) if auto_selection is not None else 0
+            image_selection_source = auto_selection.source if auto_selection is not None else "none"
             try:
                 material = await self.data_layer.create(
                     "material",
@@ -526,6 +622,8 @@ class VideoJobRunner:
                             "timingSource": timing.source,
                             "shotCount": len(plan.shots) if plan is not None else 0,
                             "cueCount": len(timing.cues),
+                            "autoImageCount": auto_image_count,
+                            "imageSelectionSource": image_selection_source,
                         },
                     },
                     trace_id=trace_id,
@@ -571,6 +669,8 @@ class VideoJobRunner:
                         "timingSource": timing.source,
                         "shotCount": len(plan.shots) if plan is not None else 0,
                         "cueCount": len(timing.cues),
+                        "autoImageCount": auto_image_count,
+                        "imageSelectionSource": image_selection_source,
                         "progress": 100,
                         "stage": "completed",
                     },
@@ -596,18 +696,165 @@ class VideoJobRunner:
             self._job_slots.pop(job_id, None)
             await asyncio.to_thread(shutil.rmtree, temp_dir, True)
 
-    async def _download_inputs(
+    async def _prepare_audio(
         self,
         inputs: ResolvedInputs,
         temp_dir: Path,
+    ) -> tuple[Path | None, float | None]:
+        if inputs.audio is None:
+            return None, None
+        suffix = MIME_TO_EXT.get((inputs.audio.mime_type or "").lower(), ".bin")
+        audio_path = temp_dir / f"voice{suffix}"
+        await self.storage.get_to_file(inputs.audio.storage_key, audio_path)
+        duration = await self.renderer.probe_audio_duration(audio_path)
+        return audio_path, duration
+
+    async def _download_materials(
+        self,
+        materials: Sequence[ResolvedMaterial],
+        temp_dir: Path,
     ) -> list[Path]:
         paths: list[Path] = []
-        for index, item in enumerate(inputs.images):
+        for index, item in enumerate(materials):
             suffix = MIME_TO_EXT.get((item.mime_type or "").lower(), ".img")
             path = temp_dir / f"img_{index}{suffix}"
             await self.storage.get_to_file(item.storage_key, path)
             paths.append(path)
         return paths
+
+    async def _load_candidates(
+        self,
+        principal: Principal,
+        *,
+        excluded_ids: set[UUID],
+    ) -> list[MaterialCandidate]:
+        result = await self.data_layer.list(
+            "material",
+            principal.tenant_id,
+            principal.user_id,
+            PageParams(limit=self.settings.video_auto_material_candidates),
+            FilterSet(equals={"type": "image"}),
+        )
+        return filter_candidates(
+            result.items,
+            excluded_ids=excluded_ids,
+            max_bytes=self.settings.upload_limit_for("image"),
+            limit=self.settings.video_auto_material_candidates,
+        )
+
+    async def _select_materials_safe(
+        self,
+        brief: str,
+        script: str,
+        candidates: Sequence[MaterialCandidate],
+        *,
+        selected_filenames: Sequence[str],
+        need: int,
+        model: ModelInfo,
+        job_id: UUID,
+    ) -> MaterialSelection:
+        max_pick = min(need, len(candidates))
+        if max_pick <= 0:
+            return MaterialSelection(picked=(), source="fallback")
+        source: SelectionSource = "llm"
+        try:
+            raw = await asyncio.wait_for(
+                self._collect_material_selection(
+                    brief,
+                    script,
+                    candidates,
+                    selected_filenames=selected_filenames,
+                    max_pick=max_pick,
+                    model=model,
+                ),
+                timeout=self.settings.video_material_timeout_seconds,
+            )
+            indexes = parse_material_selection(
+                raw,
+                candidate_count=len(candidates),
+                max_pick=max_pick,
+            )
+            if indexes is None:
+                indexes = fallback_indexes(len(candidates), max_pick)
+                source = "fallback"
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "video material selection failed",
+                exc_info=True,
+                extra={"job_id": str(job_id)},
+            )
+            indexes = fallback_indexes(len(candidates), max_pick)
+            source = "fallback"
+        return MaterialSelection(
+            picked=tuple(candidates[index] for index in indexes),
+            source=source,
+        )
+
+    async def _collect_material_selection(
+        self,
+        brief: str,
+        script: str,
+        candidates: Sequence[MaterialCandidate],
+        *,
+        selected_filenames: Sequence[str],
+        max_pick: int,
+        model: ModelInfo,
+    ) -> str:
+        llm = self.require_llm()
+        messages = build_material_messages(
+            brief,
+            script,
+            candidates,
+            selected_filenames=selected_filenames,
+            max_pick=max_pick,
+        )
+        parts: list[str] = []
+        async for delta in llm.stream_chat(
+            messages,
+            model=model,
+            temperature=self.settings.llm_temperature,
+            max_tokens=self.settings.video_material_max_tokens,
+        ):
+            parts.append(delta)
+        return "".join(parts)
+
+    async def _persist_selection(
+        self,
+        principal: Principal,
+        job_id: UUID,
+        task_id: UUID,
+        final_images: Sequence[ResolvedMaterial],
+        payload: dict[str, Any],
+        trace_id: str | None,
+        task_input: dict[str, Any],
+    ) -> None:
+        ids = [str(item.id) for item in final_images]
+        await self._set_job(
+            principal,
+            job_id,
+            {
+                "progress": 26,
+                "input_material_ids": ids,
+                "image_selection": payload,
+            },
+            trace_id=trace_id,
+        )
+        await self._set_task_progress(principal, task_id, job_id, 26, "materials", trace_id)
+        try:
+            await self.data_layer.update(
+                "agent_task",
+                task_id,
+                principal.tenant_id,
+                principal.user_id,
+                {"input": {**task_input, "imageMaterialIds": ids, "imageSelection": payload}},
+                trace_id=trace_id,
+                audit=False,
+                publish_event=False,
+            )
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("failed to update agent_task input", exc_info=True)
 
     async def _generate_script(
         self,
@@ -791,6 +1038,17 @@ class VideoJobRunner:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+
+
+def _as_resolved(candidate: MaterialCandidate) -> ResolvedMaterial:
+    return ResolvedMaterial(
+        id=candidate.id,
+        type="image",
+        storage_key=candidate.storage_key,
+        mime_type=candidate.mime_type,
+        filename=candidate.filename,
+        size_bytes=candidate.size_bytes,
+    )
 
 
 def _sha256_file(path: Path) -> str:

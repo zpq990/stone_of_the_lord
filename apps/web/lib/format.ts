@@ -118,6 +118,18 @@ export function videoStatusLabel(status: string): string {
   return VIDEO_STATUS_LABELS[status] ?? status;
 }
 
+export function imageSelectionModeLabel(mode: string): string {
+  if (mode === "auto") return "自动挑选";
+  if (mode === "mixed") return "手动 + 自动";
+  return "手动选择";
+}
+
+export function imageSelectionSourceLabel(source: string): string {
+  if (source === "llm") return "LLM 语义挑选";
+  if (source === "fallback") return "最近素材回退";
+  return "无";
+}
+
 export const ORCHESTRATION_STEP_LABELS: Record<string, string> = {
   collect: "读取客户资料",
   video: "生成口播视频",

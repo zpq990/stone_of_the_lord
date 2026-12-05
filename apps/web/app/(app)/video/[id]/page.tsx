@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import { ArrowLeft, Clapperboard } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import {
   Card,
   CardContent,
@@ -25,7 +26,12 @@ import { VideoStatusBadge } from "@/components/video/video-status-badge";
 import { StoryboardTimeline } from "@/components/video/storyboard-timeline";
 import { useVideoJob } from "@/lib/hooks/use-video-job";
 import { ProgressBar } from "@/components/video/progress-bar";
-import { formatBytes, formatDateTime } from "@/lib/format";
+import {
+  formatBytes,
+  formatDateTime,
+  imageSelectionModeLabel,
+  imageSelectionSourceLabel,
+} from "@/lib/format";
 
 export default function VideoDetailPage() {
   const params = useParams<{ id: string }>();
@@ -65,6 +71,11 @@ export default function VideoDetailPage() {
   const imageMaterialIds = data.imageMaterialIds ?? [];
   const images = inputs.filter((item) => item.role === "image");
   const audio = inputs.find((item) => item.role === "audio");
+  const selection = data.imageSelection;
+  const autoIds = new Set(selection?.autoMaterialIds ?? []);
+  const autoCount = selection?.autoMaterialIds?.length ?? 0;
+  const isPicking =
+    selection === null && (data.status === "queued" || data.status === "running");
 
   return (
     <div className="space-y-4">
@@ -126,10 +137,20 @@ export default function VideoDetailPage() {
           </Card>
 
           <Card>
-            <CardHeader>
+            <CardHeader className="flex-row items-center justify-between space-y-0">
               <CardTitle className="text-base">输入素材</CardTitle>
+              {selection ? (
+                <Badge variant="secondary">
+                  {imageSelectionModeLabel(selection.mode)}
+                </Badge>
+              ) : null}
             </CardHeader>
             <CardContent className="space-y-3">
+              {isPicking ? (
+                <p className="text-xs text-muted-foreground">
+                  素材挑选中，完成后会自动从素材库补齐。
+                </p>
+              ) : null}
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {images.map((image, index) => (
                   <figure key={image.id} className="space-y-1">
@@ -140,6 +161,7 @@ export default function VideoDetailPage() {
                     />
                     <figcaption className="truncate text-xs text-muted-foreground">
                       {index === 0 ? "首图 · " : ""}
+                      {autoIds.has(image.id) ? "自动 · " : ""}
                       {image.filename ?? image.id}
                       {image.sizeBytes ? ` · ${formatBytes(image.sizeBytes)}` : ""}
                     </figcaption>
@@ -213,6 +235,26 @@ export default function VideoDetailPage() {
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">图片数量</dt>
                 <dd>{imageMaterialIds.length}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">素材来源</dt>
+                <dd>
+                  {selection
+                    ? imageSelectionModeLabel(selection.mode)
+                    : isPicking
+                      ? "挑选中"
+                      : "手动选择"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">自动挑选</dt>
+                <dd>
+                  {selection && autoCount > 0
+                    ? `${autoCount} 张 · ${imageSelectionSourceLabel(
+                        selection.source,
+                      )} · 候选 ${selection.candidates ?? 0}`
+                    : "无"}
+                </dd>
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">配音</dt>

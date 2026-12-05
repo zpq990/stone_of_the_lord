@@ -36,9 +36,11 @@ export function MediaSelectionFields({
     <>
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <Label>图片素材（1–{selection.maxImages} 张）</Label>
+          <Label>图片素材（0–{selection.maxImages} 张，可留空）</Label>
           <span className="text-xs text-muted-foreground">
-            已选 {selection.totalImages} / {selection.maxImages} · 首图决定成片尺寸
+            {selection.totalImages === 0
+              ? "未选图片时自动挑选，首张自动图决定成片尺寸"
+              : `已选 ${selection.totalImages} / ${selection.maxImages} · 首图决定成片尺寸`}
           </span>
         </div>
         <input
@@ -97,6 +99,9 @@ export function MediaSelectionFields({
             素材库图片按选择顺序排在本地图片之前。
           </p>
         ) : null}
+        <p className="text-xs text-muted-foreground">
+          未选满时，系统会在脚本生成后按脚本内容从素材库挑选并排序；用户选择的图片始终排在前面。
+        </p>
         {selection.libraryImages.length > 0 ? (
           <ul className="space-y-1.5">
             {selection.libraryImages.map((item, index) => (

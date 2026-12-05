@@ -172,6 +172,23 @@ async def test_dispatch_video_requires_materials(env, create_user, login):
     response = await _dispatch(env, headers, input="帮我剪个视频", intent="video")
     assert response.status_code == 400, response.text
     assert response.json()["code"] == "validation_error"
+    assert response.json()["details"]["reason"] == "no_image_materials"
+
+
+async def test_dispatch_video_without_images_accepted(env, create_user, login):
+    await create_user("dispatch_video_auto")
+    headers = await _headers(login, "dispatch_video_auto")
+    upload = await env.client.post(
+        "/api/v1/files",
+        headers=headers,
+        files={"file": ("a.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+    )
+    assert upload.status_code == 201, upload.text
+
+    response = await _dispatch(env, headers, input="帮我剪个视频", intent="video")
+
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "queued"
 
 
 async def test_dispatch_rejects_incompatible_mode(env, create_user, login):

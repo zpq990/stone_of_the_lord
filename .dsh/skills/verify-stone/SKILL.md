@@ -9,10 +9,10 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.19）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.20）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**。
 - **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
@@ -781,6 +781,50 @@ curl -s -X POST ... -d '{"brief":"分镜音频冒烟","imageMaterialIds":["'$IMG
 - 迁移：`uv run alembic upgrade head` 应执行 `0007_video_task_storyboard`。
 - 边界：时间戳为 TTS 句级（非逐字）；边界文本不匹配时整体回退字符占比；镜头数 ≤ min(句子数, 图片数, `STONE_VIDEO_STORYBOARD_MAX_SHOTS`)；不做画面生成/视觉匹配，分镜只决定图片顺序与时长。
 
+### 2.23 素材语义挑选与自动补齐（v1.20）
+
+> 前置：同 2.12；`STONE_VIDEO_AUTO_MATERIAL_ENABLED=true`；真实 LLM 或 `STONE_LLM_PROVIDER=mock`；素材库至少有 3 张图片；目标数量 `STONE_VIDEO_AUTO_MATERIAL_TARGET=5`。验证 `source=llm` 时建议给图片起语义化文件名（如 `产品发布会现场.png`、`客户签约合影.png`），否则模型可能返回空数组而走回退。
+
+```bash
+# 0. 迁移（应执行 0008）
+cd backend && uv run alembic upgrade head
+
+# 1. 空图片 + 库中有图 → 自动挑选
+# 先在 /files 上传 3 张图（记下 id），然后：
+curl -s -X POST .../api/v1/agents/video/jobs -d '{"brief":"产品发布会与客户签约回顾，穿插团队办公日常","imageMaterialIds":[]}'
+# 预期：202；完成后 detail.imageSelection.mode="auto"，source="llm"（mock LLM/非法 JSON/超时为 "fallback"），
+# requested=0，target=5，candidates>=3，selected.length=3，autoMaterialIds 与 selected 一致；
+# detail.inputMaterialIds 为按挑选顺序的 3 个 id；成片可播放。
+# 注意：真实推理模型的思考内容会占用 max_tokens；若 400/1024 仍频繁回退，调大 STONE_VIDEO_MATERIAL_MAX_TOKENS / TIMEOUT_SECONDS。
+
+# 2. 部分补齐：用户 1 张 + 库中另外 ≥2 张
+curl -s -X POST .../api/v1/agents/video/jobs -d '{"brief":"客户签约与产品发布回顾，团队日常花絮","imageMaterialIds":["'$USER_IMG'"]}'
+# 预期：202；完成后 mode="mixed"，selected[0] 为用户图，长度 3；autoMaterialIds 不含用户图；
+# 脚本 prompt/分镜使用的图片数为 3（agent_task.result.imageCount/autoImageCount），成片首帧来自用户图（决定分辨率）。
+
+# 3. LLM 失败回退
+# 服务端设 STONE_LLM_PROVIDER=mock（MockLLMClient 返回 Markdown 非 JSON）或让 LLM 返回非法 JSON
+# 预期：任务仍 completed；imageSelection.source="fallback"；autoMaterialIds 为素材库最近 N 张（created_at 倒序前 N）。
+
+# 4. 空图 + 空素材库 / 关闭开关
+curl -s -X POST .../api/v1/agents/video/jobs -d '{"brief":"x","imageMaterialIds":[]}'
+# 库无可用图 -> 400，details.reason="no_image_materials"
+# STONE_VIDEO_AUTO_MATERIAL_ENABLED=false 且空图 -> 400，details.reason="no_images"
+
+# 5. 用户隔离
+# 用用户 B 的素材库验证：用户 A 创建空图任务，不会挑到 B 的图片。
+# 预期：selected 全部属于 A；A 的库为空时返回 400 no_image_materials。
+
+# 6. 编排 / 网关
+# 编排：imageMaterialIds=[] 且库有图 -> 202；run detail 的 imageMaterialIds 为子视频最终 id，imageSelection 存在。
+# 网关：{"intent":"video","responseMode":"async","payload":{}}（库有图）-> 202；payload 可省略 imageMaterialIds。
+# 编排重试会重新挑选（可能得到不同图片），run.input 保留用户原始请求。
+```
+
+- 自动化：`uv run pytest tests/unit/test_video_materials.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py tests/integration/test_gateway_dispatch.py -q`。
+- 迁移：`uv run alembic upgrade head` 应执行 `0008_video_task_image_selection`；`alembic check` 无 diff。
+- 边界：LLM 为纯文本，语义只来自文件名（不做视觉理解）；目标数量不超过 `VIDEO_MAX_IMAGES`；自动补齐会改变用户只选少量图时的成片张数；分镜/脚本在挑选后使用最终图片数；挑选失败不失败任务。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -910,6 +954,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 字幕烧录：普通视频/编排/网关切换、无音频 3s、有音频 10s、关闭保持旧行为（第 2.20 部分）通过
 - [ ] TTS 自动配音：Edge 真实语音、TTS+字幕、音频互斥 400、关闭沿用旧行为、编排透传/重试（第 2.21 部分）通过
 - [ ] 字幕时间戳/AI 分镜：TTS 句级时间戳、镜头覆盖与图片分配、仅分镜/上传音频/LLM 降级、编排透传/重试（第 2.22 部分）通过
+- [ ] 素材语义挑选：空图自动补齐、部分补齐顺序、LLM 回退、空库 400、用户隔离、编排/网关透传（第 2.23 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

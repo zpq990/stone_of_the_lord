@@ -8,7 +8,7 @@ from app.llm.base import ChatMessage, ModelInfo
 
 
 class ScriptedLLMClient:
-    """Returns a fixed script, or a fixed storyboard payload for storyboard prompts."""
+    """Returns fixed script, storyboard or material-selection payloads."""
 
     def __init__(
         self,
@@ -16,10 +16,14 @@ class ScriptedLLMClient:
         script: str,
         storyboard: str | None = None,
         storyboard_error: Exception | None = None,
+        selection: str | None = None,
+        selection_error: Exception | None = None,
     ) -> None:
         self.script = script
         self.storyboard = storyboard
         self.storyboard_error = storyboard_error
+        self.selection = selection
+        self.selection_error = selection_error
 
     async def stream_chat(
         self,
@@ -30,7 +34,11 @@ class ScriptedLLMClient:
         max_tokens: int,
     ) -> AsyncIterator[str]:
         joined = "\n".join(message.content for message in messages)
-        if "分镜" in joined:
+        if "候选图片" in joined:
+            if self.selection_error is not None:
+                raise self.selection_error
+            text = self.selection or ""
+        elif "分镜" in joined:
             if self.storyboard_error is not None:
                 raise self.storyboard_error
             text = self.storyboard or ""

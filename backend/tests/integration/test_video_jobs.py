@@ -417,10 +417,12 @@ async def test_video_job_rejects_bad_inputs(env, create_user, login, monkeypatch
     text = await _upload(env, headers, filename="note.txt", content=b"hi", mime="text/plain")
     audio = await _upload(env, headers, filename="voice.mp3", content=MP3, mime="audio/mpeg")
 
+    monkeypatch.setattr(env.app.state.settings, "video_auto_material_enabled", False)
     no_images = await env.client.post(
         "/api/v1/agents/video/jobs", headers=headers, json={"brief": "x"}
     )
     assert no_images.status_code == 400
+    assert no_images.json()["details"]["reason"] == "no_images"
 
     duplicated = await _create_job(env, headers, image_ids=[image, image])
     assert duplicated.status_code == 400
@@ -438,6 +440,211 @@ async def test_video_job_rejects_bad_inputs(env, create_user, login, monkeypatch
     monkeypatch.setattr(env.app.state.settings, "video_max_images", 1)
     too_many = await _create_job(env, headers, image_ids=[image, image])
     assert too_many.status_code == 400
+
+
+async def _list_images(env: Env, headers: dict[str, str]) -> list[dict]:
+    response = await env.client.get(
+        "/api/v1/files", headers=headers, params={"type": "image", "limit": 10}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+async def test_video_job_auto_selects_from_library(env, create_user, login, monkeypatch):
+    await create_user("video_auto")
+    headers = _headers(await login("video_auto"))
+    for name in ("a.png", "b.png", "c.png"):
+        await _upload(env, headers, filename=name, content=PNG, mime="image/png")
+    items = await _list_images(env, headers)
+    assert len(items) == 3
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, selection='{"images":[3,1,2]}'),
+    )
+
+    created = await _create_job(env, headers, image_ids=[])
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    assert detail["status"] == "completed"
+    expected = [items[2]["id"], items[0]["id"], items[1]["id"]]
+    assert detail["imageMaterialIds"] == expected
+    selection = detail["imageSelection"]
+    assert selection["mode"] == "auto"
+    assert selection["source"] == "llm"
+    assert selection["requested"] == 0
+    assert selection["target"] == 5
+    assert selection["candidates"] == 3
+    assert selection["selected"] == expected
+    assert selection["autoMaterialIds"] == expected
+
+    renderer = env.app.state.video_job_runner.renderer
+    assert isinstance(renderer, FakeVideoRenderer)
+    assert renderer.last_spec is not None
+    assert len(renderer.last_spec.images) == 3
+
+    task = (await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)).json()
+    assert task["input"]["imageMaterialIds"] == expected
+    assert task["input"]["imageSelection"]["mode"] == "auto"
+
+
+async def test_video_job_tops_up_partial_selection(env, create_user, login, monkeypatch):
+    await create_user("video_auto_partial")
+    headers = _headers(await login("video_auto_partial"))
+    for name in ("a.png", "b.png", "c.png"):
+        await _upload(env, headers, filename=name, content=PNG, mime="image/png")
+    items = await _list_images(env, headers)
+    user_image = items[1]["id"]
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, selection='{"images":[1,2]}'),
+    )
+
+    created = await _create_job(env, headers, image_ids=[user_image])
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    expected = [user_image, items[0]["id"], items[2]["id"]]
+    assert detail["imageMaterialIds"] == expected
+    selection = detail["imageSelection"]
+    assert selection["mode"] == "mixed"
+    assert selection["source"] == "llm"
+    assert selection["requested"] == 1
+    assert selection["candidates"] == 2
+    assert selection["autoMaterialIds"] == expected[1:]
+
+
+async def test_video_job_material_selection_falls_back_on_invalid_json(
+    env, create_user, login, monkeypatch
+):
+    await create_user("video_auto_invalid")
+    headers = _headers(await login("video_auto_invalid"))
+    for name in ("a.png", "b.png", "c.png"):
+        await _upload(env, headers, filename=name, content=PNG, mime="image/png")
+    items = await _list_images(env, headers)
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, selection="not json"),
+    )
+
+    created = await _create_job(env, headers, image_ids=[])
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    assert detail["status"] == "completed"
+    assert detail["imageSelection"]["source"] == "fallback"
+    assert detail["imageMaterialIds"] == [item["id"] for item in items]
+
+
+async def test_video_job_material_selection_survives_llm_error(
+    env, create_user, login, monkeypatch
+):
+    await create_user("video_auto_error")
+    headers = _headers(await login("video_auto_error"))
+    for name in ("a.png", "b.png"):
+        await _upload(env, headers, filename=name, content=PNG, mime="image/png")
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, selection_error=RuntimeError("boom")),
+    )
+
+    created = await _create_job(env, headers, image_ids=[])
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    assert detail["status"] == "completed"
+    assert detail["imageSelection"]["source"] == "fallback"
+    assert len(detail["imageMaterialIds"]) == 2
+
+
+async def test_video_job_rejects_empty_images_without_library(env, create_user, login):
+    await create_user("video_auto_empty")
+    headers = _headers(await login("video_auto_empty"))
+
+    created = await _create_job(env, headers, image_ids=[])
+
+    assert created.status_code == 400, created.text
+    assert created.json()["details"]["reason"] == "no_image_materials"
+
+
+async def test_video_job_manual_selection_records_state(env, create_user, login, monkeypatch):
+    await create_user("video_manual")
+    headers = _headers(await login("video_manual"))
+    ids = []
+    for index in range(5):
+        ids.append(
+            await _upload(env, headers, filename=f"{index}.png", content=PNG, mime="image/png")
+        )
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(runner, "llm_client", ScriptedLLMClient(script=SCRIPT))
+
+    created = await _create_job(env, headers, image_ids=ids)
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    ).json()
+    selection = detail["imageSelection"]
+    assert selection["mode"] == "manual"
+    assert selection["source"] == "none"
+    assert selection["requested"] == 5
+    assert selection["candidates"] == 0
+    assert selection["selected"] == ids
+
+
+async def test_video_job_auto_selection_is_user_isolated(env, create_user, login, monkeypatch):
+    await create_user("video_auto_owner")
+    await create_user("video_auto_other")
+    owner_headers = _headers(await login("video_auto_owner"))
+    other_headers = _headers(await login("video_auto_other"))
+    owner_ids = [
+        await _upload(
+            env, owner_headers, filename=f"owner-{index}.png", content=PNG, mime="image/png"
+        )
+        for index in range(2)
+    ]
+    other_id = await _upload(
+        env, other_headers, filename="other.png", content=PNG, mime="image/png"
+    )
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(runner, "llm_client", ScriptedLLMClient(script=SCRIPT))
+
+    created = await _create_job(env, other_headers, image_ids=[])
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (
+        await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=other_headers)
+    ).json()
+    assert detail["imageMaterialIds"] == [other_id]
+    assert not set(detail["imageMaterialIds"]) & set(owner_ids)
 
 
 async def test_video_jobs_are_user_isolated(env, create_user, login):

@@ -42,6 +42,15 @@ export function toSubmissionError(error: unknown): VideoSubmissionError {
       const first = error.details[0] as { message?: unknown };
       if (typeof first.message === "string") message = first.message;
     }
+    const reason =
+      error.details && typeof error.details === "object"
+        ? (error.details as { reason?: unknown }).reason
+        : undefined;
+    if (reason === "no_image_materials") {
+      message = "素材库没有可用图片，请先上传或选择图片";
+    } else if (reason === "no_images") {
+      message = "请至少选择或上传 1 张图片";
+    }
     return {
       code: error.code,
       message,

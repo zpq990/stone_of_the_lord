@@ -50,6 +50,7 @@ export type SubtitleTiming = Schemas["SubtitleTimingOut"];
 export type VideoCue = Schemas["VideoCueOut"];
 export type StoryboardPlan = Schemas["StoryboardPlanOut"];
 export type StoryboardShot = Schemas["StoryboardShotOut"];
+export type ImageSelection = Schemas["ImageSelectionOut"];
 
 export type OrchestrationRunCreate = Schemas["OrchestrationRunCreate"];
 export type OrchestrationRunCreated = Schemas["OrchestrationRunCreated"];

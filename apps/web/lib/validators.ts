@@ -192,7 +192,7 @@ export function validateMediaSelection(
   totalImages: number,
   maxImages = MAX_VIDEO_IMAGES,
 ): string | null {
-  if (totalImages < 1) return "请至少选择或上传 1 张图片";
+  if (totalImages < 0) return "图片数量无效";
   if (totalImages > maxImages) return `最多选择 ${maxImages} 张图片`;
   return null;
 }

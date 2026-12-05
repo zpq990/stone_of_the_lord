@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   formatDate,
   formatDateTime,
+  imageSelectionModeLabel,
+  imageSelectionSourceLabel,
   intentDescription,
   intentLabel,
   toIsoFromInput,
@@ -36,6 +38,15 @@ describe("format", () => {
     expect(intentDescription("sales")).toContain("客户名片");
     expect(visitStatusLabel("planned")).toBe("计划中");
     expect(visitStatusLabel("other")).toBe("other");
+  });
+
+  it("maps image selection modes and sources", () => {
+    expect(imageSelectionModeLabel("manual")).toBe("手动选择");
+    expect(imageSelectionModeLabel("auto")).toBe("自动挑选");
+    expect(imageSelectionModeLabel("mixed")).toBe("手动 + 自动");
+    expect(imageSelectionSourceLabel("llm")).toBe("LLM 语义挑选");
+    expect(imageSelectionSourceLabel("fallback")).toBe("最近素材回退");
+    expect(imageSelectionSourceLabel("none")).toBe("无");
   });
 
   it("truncates long text", () => {

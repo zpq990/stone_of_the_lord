@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { uploadMedia } from "@/lib/api/uploads";
-import { useVideoSubmission } from "@/lib/hooks/use-video-job";
+import { ApiError } from "@/lib/api/client";
+import { toSubmissionError, useVideoSubmission } from "@/lib/hooks/use-video-job";
 
 const { post } = vi.hoisted(() => ({ post: vi.fn() }));
 
@@ -92,5 +93,50 @@ describe("useVideoSubmission", () => {
       tts: true,
       storyboard: true,
     });
+  });
+
+  it("submits an empty image list so the server can auto-select", async () => {
+    vi.mocked(uploadMedia).mockResolvedValue({
+      imageMaterialIds: [],
+      audioMaterialId: undefined,
+    });
+    post.mockClear();
+    post.mockResolvedValue({ jobId: "job-3", taskId: "task-3" });
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const { result } = renderHook(() => useVideoSubmission(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      await result.current.submit({
+        brief: "自动素材",
+        images: [],
+        audio: null,
+      });
+    });
+
+    expect(post).toHaveBeenCalledWith("/api/v1/agents/video/jobs", {
+      brief: "自动素材",
+      imageMaterialIds: [],
+      audioMaterialId: undefined,
+      model: undefined,
+      subtitles: false,
+      tts: false,
+      storyboard: false,
+    });
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["materials"] });
+  });
+});
+
+describe("toSubmissionError", () => {
+  it("maps the no_image_materials reason to a Chinese message", () => {
+    const error = new ApiError(400, "validation_error", "No usable image", {
+      details: { reason: "no_image_materials" },
+    });
+
+    expect(toSubmissionError(error).message).toBe(
+      "素材库没有可用图片，请先上传或选择图片",
+    );
   });
 });

@@ -13,7 +13,7 @@ from app.common.schemas import CamelModel
 
 class VideoJobCreate(CamelModel):
     brief: str = Field(min_length=1, max_length=2000)
-    image_material_ids: list[UUID] = Field(min_length=1)
+    image_material_ids: list[UUID] = Field(default_factory=list)
     audio_material_id: UUID | None = None
     model: str | None = None
     subtitles: bool = False
@@ -76,6 +76,16 @@ class StoryboardPlanOut(CamelModel):
     shots: list[StoryboardShotOut] = Field(default_factory=list)
 
 
+class ImageSelectionOut(CamelModel):
+    mode: Literal["manual", "auto", "mixed"]
+    source: Literal["none", "llm", "fallback"]
+    requested: int = 0
+    target: int = 0
+    candidates: int = 0
+    selected: list[UUID] = Field(default_factory=list)
+    auto_material_ids: list[UUID] = Field(default_factory=list)
+
+
 class VideoJobOut(CamelModel):
     id: UUID
     task_id: UUID
@@ -98,6 +108,7 @@ class VideoJobOut(CamelModel):
 class VideoJobDetail(VideoJobOut):
     subtitle_timing: SubtitleTimingOut | None = None
     storyboard_plan: StoryboardPlanOut | None = None
+    image_selection: ImageSelectionOut | None = None
     inputs: list[VideoInputOut] = Field(default_factory=list)
 
 

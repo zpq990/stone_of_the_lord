@@ -7,8 +7,10 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from app.agents.video.materials import filter_candidates
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.schemas import (
+    ImageSelectionOut,
     StoryboardPlanOut,
     SubtitleTimingOut,
     VideoInputOut,
@@ -99,6 +101,8 @@ class VideoService:
             raise ValidationError("Duplicate image material ids")
         if request.audio_material_id is not None and request.audio_material_id in image_ids:
             raise ValidationError("Audio material cannot also be an image")
+        if not image_ids:
+            await self._ensure_images_available(principal)
 
         images: list[ResolvedMaterial] = []
         for material_id in image_ids:
@@ -122,6 +126,31 @@ class VideoService:
             audio = _resolved(row)
 
         return ResolvedInputs(images=tuple(images), audio=audio)
+
+    async def _ensure_images_available(self, principal: Principal) -> None:
+        if not self.settings.video_auto_material_enabled:
+            raise ValidationError(
+                "At least one image material is required",
+                details={"reason": "no_images"},
+            )
+        result = await self.data_layer.list(
+            "material",
+            principal.tenant_id,
+            principal.user_id,
+            PageParams(limit=self.settings.video_auto_material_candidates),
+            FilterSet(equals={"type": "image"}),
+        )
+        candidates = filter_candidates(
+            result.items,
+            excluded_ids=(),
+            max_bytes=self.settings.upload_limit_for("image"),
+            limit=1,
+        )
+        if not candidates:
+            raise ValidationError(
+                "No usable image in the material library",
+                details={"reason": "no_image_materials"},
+            )
 
     def validate_options(self, request: VideoJobCreate) -> None:
         if not request.tts:
@@ -207,10 +236,12 @@ class VideoService:
             )
         subtitle_timing = _parse_jsonb(SubtitleTimingOut, row.get("subtitle_timing"), job_id=job_id)
         storyboard_plan = _parse_jsonb(StoryboardPlanOut, row.get("storyboard_plan"), job_id=job_id)
+        image_selection = _parse_jsonb(ImageSelectionOut, row.get("image_selection"), job_id=job_id)
         return VideoJobDetail(
             **base.model_dump(),
             subtitle_timing=subtitle_timing,
             storyboard_plan=storyboard_plan,
+            image_selection=image_selection,
             inputs=inputs,
         )
 

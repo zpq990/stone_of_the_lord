@@ -36,8 +36,8 @@ describe("validateOrchestrationSelection", () => {
 });
 
 describe("validateMediaSelection", () => {
-  it("requires at least one image from uploads or the material library", () => {
-    expect(validateMediaSelection(0)).toBe("请至少选择或上传 1 张图片");
+  it("allows an empty selection so the server can auto-select", () => {
+    expect(validateMediaSelection(0)).toBeNull();
     expect(validateMediaSelection(1)).toBeNull();
   });
 

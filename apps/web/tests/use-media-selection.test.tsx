@@ -57,10 +57,16 @@ describe("useMediaSelection", () => {
     expect(result.current.error).toContain("最多还能添加 2 张图片");
   });
 
-  it("accepts library-only selection and reports an empty selection", () => {
+  it("allows an empty selection and accepts library-only selection", () => {
     const { result } = renderHook(() => useMediaSelection());
 
-    expect(result.current.validate()).toBe("请至少选择或上传 1 张图片");
+    expect(result.current.validate()).toBeNull();
+    expect(result.current.toPayload()).toEqual({
+      images: [],
+      audio: null,
+      imageMaterialIds: [],
+      audioMaterialId: undefined,
+    });
 
     act(() => result.current.onConfirmLibraryImages([material("library-1")]));
     act(() =>

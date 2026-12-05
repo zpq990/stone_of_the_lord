@@ -979,6 +979,65 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "ImageSelectionOut": {
+        "properties": {
+          "autoMaterialIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Automaterialids",
+            "type": "array"
+          },
+          "candidates": {
+            "default": 0,
+            "title": "Candidates",
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "manual",
+              "auto",
+              "mixed"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "requested": {
+            "default": 0,
+            "title": "Requested",
+            "type": "integer"
+          },
+          "selected": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Selected",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "none",
+              "llm",
+              "fallback"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "default": 0,
+            "title": "Target",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "source"
+        ],
+        "title": "ImageSelectionOut",
+        "type": "object"
+      },
       "IntrospectRequest": {
         "properties": {
           "token": {
@@ -1194,7 +1253,6 @@
               "format": "uuid",
               "type": "string"
             },
-            "minItems": 1,
             "title": "Imagematerialids",
             "type": "array"
           },
@@ -1255,8 +1313,7 @@
           }
         },
         "required": [
-          "customerCardIds",
-          "imageMaterialIds"
+          "customerCardIds"
         ],
         "title": "OrchestrationRunCreate",
         "type": "object"
@@ -1363,6 +1420,16 @@
             },
             "title": "Imagematerialids",
             "type": "array"
+          },
+          "imageSelection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageSelectionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "title": "Kind",
@@ -2799,7 +2866,6 @@
               "format": "uuid",
               "type": "string"
             },
-            "minItems": 1,
             "title": "Imagematerialids",
             "type": "array"
           },
@@ -2831,8 +2897,7 @@
           }
         },
         "required": [
-          "brief",
-          "imageMaterialIds"
+          "brief"
         ],
         "title": "VideoJobCreate",
         "type": "object"
@@ -2934,6 +2999,16 @@
             },
             "title": "Imagematerialids",
             "type": "array"
+          },
+          "imageSelection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageSelectionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "inputs": {
             "items": {

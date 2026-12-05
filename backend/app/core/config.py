@@ -135,6 +135,12 @@ class Settings(BaseSettings):
     video_script_max_tokens: int = 1200
     video_storyboard_max_shots: int = Field(default=8, ge=1, le=20)
     video_storyboard_max_tokens: int = Field(default=800, gt=0)
+    # v1.20 material auto-selection: pick library images when fewer than target are supplied.
+    video_auto_material_enabled: bool = True
+    video_auto_material_target: int = Field(default=5, ge=1, le=10)
+    video_auto_material_candidates: int = Field(default=50, ge=1, le=100)
+    video_material_max_tokens: int = Field(default=1024, gt=0)
+    video_material_timeout_seconds: float = Field(default=20.0, gt=0)
     video_subtitle_font: str = "Microsoft YaHei"
     video_tts_provider: Literal["edge", "mock", "none"] = "edge"
     video_tts_voice: str = "zh-CN-XiaoxiaoNeural"

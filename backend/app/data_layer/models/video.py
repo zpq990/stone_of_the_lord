@@ -53,6 +53,7 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
     )
     subtitle_timing: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     storyboard_plan: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    image_selection: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     script: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     output_material_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)

@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳与 AI 分镜）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.19）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.20）。
 
 ## 目录
 
@@ -208,7 +208,7 @@ curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
 
 ## 视频子 Agent（异步 ffmpeg）
 
-图片（1–10 张，PNG/JPEG/WebP，单张 ≤20MB）+ 可选配音（MP3/WAV/M4A/OGG/FLAC/AAC，≤100MB）→ LLM 口播脚本 → ffmpeg 合成 H.264 + AAC MP4。分辨率/方向跟随首图（长边上限 1920），其余图片等比缩放 + 黑边填充；有音频时时长跟随音频，无音频时每图 3 秒并混入静音 AAC。可选 `tts=true` 由脚本自动合成配音（Edge TTS，时长跟随生成语音；与上传音频互斥）；可选 `subtitles=true` 把脚本按句切分后烧录为画面字幕（ASS/libass，字体由 `STONE_VIDEO_SUBTITLE_FONT` 控制，默认微软雅黑）；TTS 开启时优先用 Edge TTS `SentenceBoundary` 把每句字幕钉在真实发音时间，边界缺失/文本不匹配时回退字符占比。可选 `storyboard=true` 追加一次 LLM 调用输出「镜头 → 连续句子区间 + 画面建议」，图片按用户顺序连续分配给镜头，画面切换与语音句子同步；分镜失败自动降级为按句均分，不失败任务。
+图片（0–10 张，PNG/JPEG/WebP，单张 ≤20MB）+ 可选配音（MP3/WAV/M4A/OGG/FLAC/AAC，≤100MB）→ LLM 口播脚本 → ffmpeg 合成 H.264 + AAC MP4。**未选满目标数量（默认 5 张）时**，脚本生成后会额外调用一次 LLM，按脚本内容从素材库（`type=image`、最近 50 张候选、文件名作为语义信号）挑选并排序补齐；LLM 失败/非法 JSON 时回退最近素材，任务不失败。用户选择的图片始终排在自动图片之前；0 张且素材库无可用图片时创建返回 400（`details.reason=no_image_materials`）。分辨率/方向跟随首图（长边上限 1920），其余图片等比缩放 + 黑边填充；有音频时时长跟随音频，无音频时每图 3 秒并混入静音 AAC。可选 `tts=true` 由脚本自动合成配音（Edge TTS，时长跟随生成语音；与上传音频互斥）；可选 `subtitles=true` 把脚本按句切分后烧录为画面字幕（ASS/libass，字体由 `STONE_VIDEO_SUBTITLE_FONT` 控制，默认微软雅黑）；TTS 开启时优先用 Edge TTS `SentenceBoundary` 把每句字幕钉在真实发音时间，边界缺失/文本不匹配时回退字符占比。可选 `storyboard=true` 追加一次 LLM 调用输出「镜头 → 连续句子区间 + 画面建议」，图片按最终顺序连续分配给镜头，画面切换与语音句子同步；分镜失败自动降级为按句均分，不失败任务。
 
 ```bash
 # 1. 上传素材（返回 material id；需 video:rw）
@@ -220,6 +220,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"brief":"用图片做一段口播","imageMaterialIds":["<id1>","<id2>"],"audioMaterialId":"<audio-id>","subtitles":true,"tts":false}'
 # 也可不传 audioMaterialId，改传 "tts":true 由脚本生成配音；两者不能同时使用
+# imageMaterialIds 可传 [] 或少于目标数量：脚本生成后由服务端从素材库挑选补齐
 # -> {jobId, taskId, status:"queued", statusUrl, streamUrl, jobUrl}
 
 # 3. 轮询详情 / 任务状态（也可走 /api/v1/stream/{taskId} 的 progress 帧）
@@ -233,7 +234,7 @@ curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/<outputMaterialId> -H "Aut
 - 单用户同时 1 个视频任务（超出 429）；未安装 ffmpeg 时提交返回 503 `video_renderer_unavailable`；TTS 不可用时返回 503 `tts_unavailable`。
 - TTS 由 `STONE_VIDEO_TTS_PROVIDER` 控制：`edge`（默认，微软在线语音，无需 Key，需联网）、`mock`（静音占位，测试用）、`none`；音色/语速用 `STONE_VIDEO_TTS_VOICE` / `STONE_VIDEO_TTS_RATE`。开启 TTS 会把口播脚本发送到微软在线语音服务；编排场景涉及客户资料时请先确认合规要求。
 - 单 worker 部署；服务启动时把遗留 `queued/running` 视频任务置为 failed（`server_restarted`），不自动重跑。
-- 配置见 `.env.example` 的 `STONE_VIDEO_*` / `STONE_FFMPEG_PATH`；字幕字体用 `STONE_VIDEO_SUBTITLE_FONT`；TTS 用 `STONE_VIDEO_TTS_*`；分镜用 `STONE_VIDEO_STORYBOARD_MAX_SHOTS` / `STONE_VIDEO_STORYBOARD_MAX_TOKENS`；上传上限按类型由 `STONE_UPLOAD_MAX_BYTES_IMAGE/AUDIO/VIDEO` 控制。
+- 配置见 `.env.example` 的 `STONE_VIDEO_*` / `STONE_FFMPEG_PATH`；字幕字体用 `STONE_VIDEO_SUBTITLE_FONT`；TTS 用 `STONE_VIDEO_TTS_*`；分镜用 `STONE_VIDEO_STORYBOARD_MAX_SHOTS` / `STONE_VIDEO_STORYBOARD_MAX_TOKENS`；素材语义挑选用 `STONE_VIDEO_AUTO_MATERIAL_ENABLED` / `TARGET` / `CANDIDATES` 与 `STONE_VIDEO_MATERIAL_MAX_TOKENS` / `TIMEOUT_SECONDS`；上传上限按类型由 `STONE_UPLOAD_MAX_BYTES_IMAGE/AUDIO/VIDEO` 控制。
 
 ## 素材库复用
 
@@ -245,7 +246,8 @@ curl -s "http://127.0.0.1:9560/api/v1/files?type=image&limit=24" -H "Authorizati
 # -> {items:[{id,type,filename,mimeType,sizeBytes,source,downloadUrl,createdAt}],nextCursor,hasMore}
 ```
 
-- 普通视频页与编排页支持从素材库多选 1–10 张图片、单选音频；也可一键自动选最近 5 张（仍受 10 张上限约束）。
+- 普通视频页与编排页支持从素材库多选 0–10 张图片、单选音频；也可一键自动选最近 5 张（仍受 10 张上限约束）。
+- 未选满时由服务端在脚本生成后按脚本语义挑选补齐（默认目标 5 张，用户图片在前）；语义只依据文件名，不做视觉理解。
 - 图片顺序即画面顺序，素材库图片排在本地新上传之前；音频二选一，后选覆盖。
 - 仅用素材库素材即可提交，无需再上传文件；上传成功后素材会进入素材库。
 - 列表 `downloadUrl` 为 `/api/v1/files/{id}`，展示时仍需携带 Bearer。
@@ -276,7 +278,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/actions/<pendingAction
 
 ## 跨 Agent 编排：数据 → 视频
 
-销售数据（客户名片 + 拜访记录）只影响**口播脚本**；画面由用户上传或从素材库选择的 1–10 张图片 + 可选音频合成。一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片；TTS、字幕与 AI 分镜可选，TTS 与上传音频互斥；生成式数据卡片为后续方案）。需要同时具备 `sales:rw` 与 `video:rw`。
+销售数据（客户名片 + 拜访记录）只影响**口播脚本**；画面由用户上传或从素材库选择的 0–10 张图片 + 可选音频合成（未选满时由子视频自动从素材库挑选补齐）。一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片；TTS、字幕与 AI 分镜可选，TTS 与上传音频互斥；生成式数据卡片为后续方案）。需要同时具备 `sales:rw` 与 `video:rw`。
 
 ```bash
 # 1. 创建编排任务（202）。visitRecordIds 省略/null = 每位客户最近 N 条；[] = 不取拜访

@@ -1068,6 +1068,38 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** ImageSelectionOut */
+        ImageSelectionOut: {
+            /** Automaterialids */
+            autoMaterialIds?: string[];
+            /**
+             * Candidates
+             * @default 0
+             */
+            candidates: number;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "manual" | "auto" | "mixed";
+            /**
+             * Requested
+             * @default 0
+             */
+            requested: number;
+            /** Selected */
+            selected?: string[];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "none" | "llm" | "fallback";
+            /**
+             * Target
+             * @default 0
+             */
+            target: number;
+        };
         /** IntrospectRequest */
         IntrospectRequest: {
             /** Token */
@@ -1135,7 +1167,7 @@ export interface components {
             /** Customercardids */
             customerCardIds: string[];
             /** Imagematerialids */
-            imageMaterialIds: string[];
+            imageMaterialIds?: string[];
             /**
              * Kind
              * @default data_video
@@ -1215,6 +1247,7 @@ export interface components {
             id: string;
             /** Imagematerialids */
             imageMaterialIds?: string[];
+            imageSelection?: components["schemas"]["ImageSelectionOut"] | null;
             /** Kind */
             kind: string;
             /** Outputmaterialid */
@@ -1747,7 +1780,7 @@ export interface components {
             /** Brief */
             brief: string;
             /** Imagematerialids */
-            imageMaterialIds: string[];
+            imageMaterialIds?: string[];
             /** Model */
             model?: string | null;
             /**
@@ -1809,6 +1842,7 @@ export interface components {
             id: string;
             /** Imagematerialids */
             imageMaterialIds?: string[];
+            imageSelection?: components["schemas"]["ImageSelectionOut"] | null;
             /** Inputs */
             inputs?: components["schemas"]["VideoInputOut"][];
             /** Outputmaterialid */

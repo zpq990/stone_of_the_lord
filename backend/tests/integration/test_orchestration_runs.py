@@ -438,6 +438,42 @@ async def test_orchestration_validation_and_isolation(env, create_user, login, m
     assert listed.json()["items"] == []
 
 
+async def test_orchestration_accepts_empty_images_from_library(
+    env, create_user, login, monkeypatch
+):
+    calls = _stub_video_service(env, monkeypatch)
+    await create_user("orch_auto")
+    headers = _headers(await login("orch_auto"))
+    card = await _create_card(env, headers, "自动素材客户")
+    await _upload(env, headers, filename="library.png", content=PNG, mime="image/png")
+
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[])
+    assert created.status_code == 202, created.text
+    await _wait(env)
+    assert calls["count"] == 1
+
+    detail = await env.client.get(created.json()["runUrl"], headers=headers)
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["status"] == "completed"
+    assert body["imageMaterialIds"] == []
+    assert body["imageSelection"] is None
+
+
+async def test_orchestration_rejects_empty_images_without_library(
+    env, create_user, login, monkeypatch
+):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_auto_empty")
+    headers = _headers(await login("orch_auto_empty"))
+    card = await _create_card(env, headers, "无素材客户")
+
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[])
+
+    assert created.status_code == 400, created.text
+    assert created.json()["details"]["reason"] == "no_image_materials"
+
+
 async def test_orchestration_requires_both_scopes(env, create_user, login):
     await create_user("orch_scope")
     headers = _headers(await login("orch_scope"))
