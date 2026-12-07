@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.28）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**。
-- **尚未实现**：aggregate 聚合流级接管、执行级恢复、回收 leader election；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.29）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**。
+- **尚未实现**：aggregate 聚合流级接管、执行级恢复；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -958,7 +958,7 @@ psql "$STONE_DATABASE_URL" -c \
 - 自动化：`uv run pytest tests/unit/test_lease.py tests/integration/test_task_leases.py -q`（12 个用例：lease_fields、实例 ID、心跳归属/not_before、三表回收、generation 回收、LeaseLost fencing）。
 - 预期错误码：行存在但 owner/status 不满足 → `409 lease_lost`；行不存在 → `404 not_found`。
 - 配置：`STONE_INSTANCE_ID`（默认 host:pid:random，**多进程必须唯一**）、`STONE_TASK_LEASE_TTL_SECONDS=90`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS=20`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS=30`、`STONE_TASK_MAINTENANCE_ENABLED=true`、`STONE_GENERATION_RECONCILE_ON_STARTUP=true`。
-- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29，有界 shutdown 见 2.31；aggregate 流级接管仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29，有界 shutdown 见 2.31，周期回收互斥见 2.32；aggregate 流级接管仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
 
 ### 2.27 编排跨 worker 取消（v1.24）
 
@@ -1150,6 +1150,33 @@ STONE_SHUTDOWN_TIMEOUT_SECONDS=1 STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=n
 - 顺序：reconcile/warmup → pipeline → orchestration → video → generation（75% 自然收尾后强制取消）→ slot heartbeat → task heartbeat → event bus → Redis → engine。
 - 边界：永久吞掉 `CancelledError` 的任务、`to_thread` 线程、ffprobe/ffmpeg 极端卡死仍可能拖到 Python 退出阶段；被放弃任务的租约在 TTL（90s）后由其他 worker 回收。
 
+### 2.32 周期回收 advisory lock 互斥（v1.29）
+
+> 前置：真实 PostgreSQL（测试库即可）；无迁移。锁为事务级，不需要 Redis。
+
+```bash
+# 1. 自动化（真实 PG 锁，fakeredis 不参与）
+cd backend && uv run pytest tests/integration/test_reconcile_lock.py -q
+# 预期：5 passed（抖动边界、锁互斥、持锁跳过、并发 cycle 串行、锁异常 fail-open）
+
+# 2. 全量门禁
+cd .. && uv run pytest -q
+uv run ruff check . && uv run ruff format --check .
+uv run mypy backend/app apps/cli/stone_cli
+PYTHONPATH="backend;apps/cli" uv run lint-imports
+cd backend && uv run alembic check
+# 预期：pytest 418 passed；ruff/format/mypy/import-linter/alembic 全绿；OpenAPI 无变化
+
+# 3. 手工（可直接用后端 venv 跑一段 asyncio 脚本）
+#    创建两个独立 engine，monkeypatch task_maintenance.reconcile_stale_tasks 为计数并 sleep 的实现，
+#    并发调用两次 run_reconcile_cycle。
+# 预期：一个返回计数、另一个返回 None；持锁期间 pg_locks 出现 locktype='advisory' 且 granted，
+#       事务结束后该锁消失；取锁抛错时回退为未加锁回收。
+```
+
+- 行为：启动回收与周期循环共用 `pg_try_advisory_xact_lock(0x53544F4E)`；锁事务内 `SET LOCAL idle_in_transaction_session_timeout = 0`；未获锁的 worker 跳过该轮；取锁异常 fail-open（reconciler 幂等）。
+- 边界：无持久 leader，每轮临时选主；慢回收会占用锁到该轮结束；滚动升级期旧 worker 不取锁；锁跳过/持锁时长只有 debug 日志，无指标；PostgreSQL 专属。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1278,6 +1305,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 网关 Pipeline：stream/async/query/sales/general、video async、scope、熔断（第 2.11 部分）通过
 - [ ] 共享熔断：Redis key/状态、双实例共享、探针租约、fail-open（第 2.30 部分）通过
 - [ ] 有界 shutdown：总预算、generation 强制取消、任务置 failed、无在途任务快速退出（第 2.31 部分）通过
+- [ ] 周期回收互斥：两路 cycle 单执行、pg_locks 持锁/释放、锁异常 fail-open（第 2.32 部分）通过
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过

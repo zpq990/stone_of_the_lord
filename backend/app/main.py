@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -53,7 +53,7 @@ from app.data_layer.routes import router as data_router
 from app.data_layer.service import DataLayerService
 from app.data_layer.storage import build_storage
 from app.data_layer.storage.minio_backend import MinioStorage
-from app.data_layer.task_maintenance import task_reconcile_loop
+from app.data_layer.task_maintenance import reconciliation_lock, task_reconcile_loop
 from app.data_layer.video_maintenance import reconcile_stale_video_jobs
 from app.db.session import create_engine, create_session_factory
 from app.db.uow import uow_factory_from_session_factory
@@ -312,21 +312,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         event_bus.subscribe("*", index_event)
 
-        if settings.video_reconcile_on_startup:
+        async def _reconcile_on_startup() -> None:
+            if settings.video_reconcile_on_startup:
+                try:
+                    await reconcile_stale_video_jobs(uow_factory)
+                except Exception:
+                    logger.warning("video job reconciliation failed", exc_info=True)
+            if settings.orchestration_reconcile_on_startup:
+                try:
+                    await reconcile_stale_orchestration_runs(uow_factory)
+                except Exception:
+                    logger.warning("orchestration reconciliation failed", exc_info=True)
+            if settings.generation_reconcile_on_startup:
+                try:
+                    await reconcile_stale_generation_tasks(uow_factory)
+                except Exception:
+                    logger.warning("generation reconciliation failed", exc_info=True)
+
+        if (
+            settings.video_reconcile_on_startup
+            or settings.orchestration_reconcile_on_startup
+            or settings.generation_reconcile_on_startup
+        ):
             try:
-                await reconcile_stale_video_jobs(uow_factory)
+                async with AsyncExitStack() as stack:
+                    try:
+                        acquired = await stack.enter_async_context(reconciliation_lock(engine))
+                    except Exception:
+                        logger.warning(
+                            "startup reconciliation lock unavailable; running unlocked",
+                            exc_info=True,
+                        )
+                        await _reconcile_on_startup()
+                    else:
+                        if acquired:
+                            await _reconcile_on_startup()
+                        else:
+                            logger.info(
+                                "startup reconciliation skipped; another worker holds the lock"
+                            )
             except Exception:
-                logger.warning("video job reconciliation failed", exc_info=True)
-        if settings.orchestration_reconcile_on_startup:
-            try:
-                await reconcile_stale_orchestration_runs(uow_factory)
-            except Exception:
-                logger.warning("orchestration reconciliation failed", exc_info=True)
-        if settings.generation_reconcile_on_startup:
-            try:
-                await reconcile_stale_generation_tasks(uow_factory)
-            except Exception:
-                logger.warning("generation reconciliation failed", exc_info=True)
+                logger.warning("startup reconciliation failed", exc_info=True)
 
         lease_heartbeat: TaskLeaseHeartbeat | None = None
         reconcile_task: asyncio.Task[None] | None = None
@@ -341,7 +367,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             await lease_heartbeat.start()
             reconcile_task = asyncio.create_task(
-                task_reconcile_loop(uow_factory, settings.task_reconcile_interval_seconds),
+                task_reconcile_loop(
+                    engine,
+                    uow_factory,
+                    settings.task_reconcile_interval_seconds,
+                ),
                 name="task-reconcile-loop",
             )
 
