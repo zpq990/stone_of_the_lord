@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.24（跨 worker 取消闭环：编排 owner 在轮询中识别其他 worker 写入的 failed/owner 变化，或收到 `LeaseLost` 时，走现有 `_cancel_run` 终止本地子视频并释放槽；无新增迁移/API/前端改动）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消已落地**；默认仍单 worker，队列/NATS 后置
+> 版本：v1.26（SSE 跨 worker 接管：research/copywriting 的 meta/token/done 帧写入 Redis Stream，producer 断连后仍持续落流；`GET /api/v1/stream/{task_id}` 支持 `after`/`Last-Event-ID` 游标回放与 tail，Web 自动重连续传；aggregate 聚合流仍靠子任务找回）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放已落地**；默认仍单 worker，共享熔断/回收选主与队列/NATS 后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -612,9 +612,11 @@ def route(user_input: str) -> Intent:
 ### 5.10 无状态与水平扩展
 
 - 网关**无状态**（状态全在 Redis/DB），可多副本 + LB 水平扩展。
-- **SSE 会话亲和性**：流式请求需粘性路由（`task_id` 哈希到同一实例），或把流式状态外置到 Redis 以支持任意实例接管。
+- **SSE 会话亲和性**：流式请求可粘性路由（`task_id` 哈希到同一实例），或把流式状态外置到 Redis 以支持任意实例接管。v1.26 已把 research/copywriting 的 SSE 帧外置到 `task:stream:v1:{task_id}` Redis Stream：producer 无客户端也写入，任意 worker 可按游标 `XREAD` 回放并 tail；不再要求 token 流粘性路由（aggregate 聚合流仍需子任务找回）。
 - **任务所有权与租约（v1.23）**：`agent_task` / `video_task` / `orchestration_run` 记录 `owner_id`、`lease_expires_at`、`heartbeat_at`。每实例以 `STONE_INSTANCE_ID` 标识，后台按 TTL（默认 90s）续租（心跳 20s）；启动/周期回收只失败租约过期或 NULL 的任务，避免第二个 worker 启动时误杀活跃任务。终态/进度写入带 `owner_id + status IN ('queued','running')` 前置条件，回收或取消后原 owner 的迟到写入抛 `LeaseLost`（对外 `409 lease_lost`），防止把 failed 覆盖回 completed。research/copywriting 也纳入回收。
-- **仍未解决**：跨 worker SSE 接管/token 回放、直连视频/生成任务的取消、Redis 并发槽租约化、共享熔断状态、无界 shutdown。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频）。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
+- **并发槽租约（v1.25）**：`gen:slots:v2:{user}` / `video:slots:v2:{user}` 为 ZSET，member 是独立槽 UUID，score 为到期时间。获取在 WATCH/MULTI 中清理过期 member、统计活跃数并原子写入；后台按 20s 续租，进程崩溃后最长 90s 自动回收。429 的 `required/active/limit` 与 aggregate all-or-nothing 语义不变。
+- **SSE token 回放（v1.26）**：`TaskStreamStore` 以 `XADD MAXLEN ~ 20000` + TTL 写入 `{event,data}`；SSE 帧携带 Redis Stream ID 作为 `id:`。客户端用 `?after=<id>` 或 `Last-Event-ID` 续传；`GET /api/v1/stream/{task_id}` 在流存在时回放/tail，在流过期、视频/编排任务或 Redis 读取失败时回退原有状态轮询。流写入失败不中止生成，只影响回放；默认保留 1h，超期后只能从 `agent_task` 取终态结果。
+- **仍未解决**：aggregate 聚合流级接管（无父任务 id）、直连视频/生成任务的取消、共享熔断状态、无界 shutdown、周期回收无 leader election。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频）。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
 - 配置（规则表、阈值）走配置中心，多实例一致热更新。
 
 ---
@@ -1401,7 +1403,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 | GET | `/agents/video/jobs/{job_id}` | 任务详情（脚本/进度/输入素材/成片下载 URL） |
 | GET | `/agents/video/jobs/{job_id}/status` | 轻量状态（轮询用） |
 | GET | `/tasks/{task_id}` | 查询任务状态/结果（`TaskOut.progress` 同步视频进度） |
-| GET | `/stream/{task_id}` | SSE 任务状态进度（meta/status/progress/ping/done/error；不重放 token） |
+| GET | `/stream/{task_id}` | SSE 任务流：research/copywriting 回放 `meta/token/ping/done/error`（支持 `after`/`Last-Event-ID`）；其它任务为状态进度 `meta/status/progress/ping/done/error` |
 | POST | `/files` | 上传文件（按类型限大小，见 §15） |
 | GET | `/files` | 素材列表（`type` 可选、`limit/cursor` 分页、按创建时间倒序、用户隔离） |
 | GET | `/files/{material_id}` | 下载文件（按 material id，避免 storage key 含 `/` 破坏路由） |
@@ -1472,7 +1474,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 > 一期不做删除接口；数据删除与保留策略见 §19 待办。
 >
-> `/stream/{task_id}`（实际前缀 `/api/v1`）为异步任务状态流：返回流前先校验任务归属；轮询 `agent_task`，状态变化推送 `status`，视频任务额外在 `(progress, stage)` 变化时推送 `progress`，完成/失败推送 `done`/`error`，每 15s `ping`，最长 15 分钟；不重放生成 token。Web 端视频详情页用 `/agents/video/jobs/{id}` 每 1.5 秒轮询。
+> `/stream/{task_id}`（实际前缀 `/api/v1`）为任务流：research/copywriting 先校验归属，存在 Redis Stream 时按 `after`/`Last-Event-ID` 回放并 tail `meta/token/done/error`，流缺失/过期/Redis 故障回退状态轮询；其他任务轮询 `agent_task`，状态变化推送 `status`，视频任务额外在 `(progress, stage)` 变化时推送 `progress`，完成/失败推送 `done`/`error`，每 15s `ping`，最长 15 分钟。Web 端视频详情页用 `/agents/video/jobs/{id}` 每 1.5 秒轮询。
 
 ### 13.3 数据域（数据底层 Agent，内部，前缀 `/internal`）
 
@@ -1665,18 +1667,22 @@ paths:
 帧格式（`event` + JSON `data`）：
 
 ```
+id: 1733550000000-0
 event: meta
 data: {"task_id":"<uuid>","model":"llm/deepseek-v4-pro"}
 
+id: 1733550000001-0
 event: token
 data: {"delta":"调研","index":0}
 
 event: ping
 data: {}
 
+id: 1733550000100-0
 event: done
 data: {"task_id":"<uuid>","result_id":"<uuid>","finish_reason":"stop","usage":{"prompt_tokens":0,"completion_tokens":0}}
 
+id: 1733550000101-0
 event: error
 data: {"code":"upstream_timeout","message":"模型响应超时","retryable":true}
 ```
@@ -1687,8 +1693,9 @@ data: {"code":"upstream_timeout","message":"模型响应超时","retryable":true
 - **流开始前失败**：返回普通 JSON 错误（§13.5），HTTP 4xx/5xx。
 - **结束前落库**：`done` 发出前，结果已同步写入数据底层并生成 `result_id`；历史列表随即可见。
 - **中途失败**：发 `event: error` 后关闭连接；`agent_task` 标记 `failed`，已生成片段不作为正式结果，客户端可重试。
-- **心跳**：无数据时每 15s 发 `event: ping`，防代理/浏览器断连。
+- **心跳**：无数据时每 15s 发 `event: ping`，防代理/浏览器断连；ping 不写入 redo 流、不带 `id`。
 - **客户端断连**：服务端继续生成并落库（受 LLM 超时约束），结果可在历史中查询。
+- **token 回放（v1.26）**：research/copywriting 的 `meta/token/done/error` 写入 Redis Stream `task:stream:v1:{task_id}`，流帧带 Stream ID `id:`。任意 worker 的 `GET /api/v1/stream/{task_id}?after=<id>`（或 `Last-Event-ID` 头）可补发该 id 之后的帧并 tail 到终态；不带游标时从头回放。流默认保留 1h、最多 20000 帧，过期/超长后回退为任务状态流（`meta/status/progress/done/error`，无 token）。aggregate 聚合流没有父任务 id，断连后通过子任务 `task_id` 找回。
 - **认证**：Web 端使用 `fetch` + `ReadableStream`（可带 `Authorization` 头），**不使用 EventSource**；CLI 使用流式 HTTP 客户端。
 - **并发限制**：每用户同时进行的 SSE 生成任务默认上限 2，超出返回 `429`。
 
@@ -1717,7 +1724,7 @@ data: {"mode":"aggregate","status":"completed|partial|failed","streams":[{"strea
 - 子流 `done` / `error` 只转成 `stream_done` / `stream_error`，**不会**作为顶层 `done` / `error` 提前结束连接；客户端（`apps/web/lib/api/client.ts`）把顶层 `error` 视为致命错误。
 - 只有全部子流结束后才发最终 `done`；`status=partial` 表示部分成功，`failed` 表示全部失败。正常聚合不会在流内发顶层 `error`。
 - 一个子流启动失败但另一个已启动时，`meta` 中该流 `status="failed"`，紧跟一条 `stream_error`，其他流继续；所有子流都启动失败才在建流前返回 JSON 错误。
-- 并发：聚合请求一次性预占 N 个 `gen:active:{user_id}` 槽位（`INCRBY`，超限回滚并 429），避免第二路启动失败后第一路变成不可见后台任务。默认上限 2，即两路聚合刚好占满；已有生成任务时会 429。
+- 并发：聚合请求一次性预占 N 个带租约的用户槽位（`gen:slots:v2:{user_id}` ZSET，WATCH/MULTI 原子判定，超限回滚并 429），避免第二路启动失败后第一路变成不可见后台任务。默认上限 2，即两路聚合刚好占满；已有生成任务时会 429。槽在进程崩溃后按 TTL 自动回收。
 - 断连：关闭聚合流会关闭各子流的消费者，但 producer 继续生成/落库；可用 `meta`/`done` 中的子 `task_id` 通过 `/api/v1/tasks/{id}` 或结果端点找回。
 - 审计：整个聚合请求只写一条 `gateway.dispatch`（`intent=aggregate`、`mode=aggregate`），不按子流重复审计。
 
@@ -1909,7 +1916,7 @@ sequenceDiagram
 
 > 完整分配与预留规则见 `docs/端口分配.md`。新增三方组件前先登记端口。
 
-> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见，需改用 Redis Streams（复用现有 Redis）或直接上 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；但 SSE 接管、跨 worker 取消、并发槽与共享熔断仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
+> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见，需改用 Redis Streams（复用现有 Redis）或直接上 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放；共享熔断、aggregate 流级接管与回收选主仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
 
 ---
 
@@ -2046,9 +2053,11 @@ stone-agent/
 2.10 **v1.22 搜索 Tool 与按用户缓存 ✅ 已完成（2026-12-07）**：`SearchTool` 协议 + `ProviderSearchTool` + `CachedSearchTool`；按 tenant/user 隔离缓存，成功/空/失败分级 TTL，Redis 故障 fail-open；SSE `done` 与任务结果增加 `search_cache_hit`，Web 展示缓存提示。
 2.11 **v1.23 多 worker 安全基础 ✅ 已完成（2026-12-07）**：三张任务表加入 owner/lease/heartbeat；启动/周期回收只失败租约过期或为 NULL 的任务（research/copywriting 同步纳入）；终态写入带 owner+status fencing（`lease_lost`）；默认仍单 worker，SSE 接管/跨 worker 取消/槽位租约/共享熔断留待后续。
 2.12 **v1.24 编排跨 worker 取消 ✅ 已完成（2026-12-07）**：owner 轮询 run 时识别其他 worker 写入的 failed 或 owner 变化，走现有 `_cancel_run` 取消本地子视频并释放槽；`LeaseLost` 同样触发该收尾；`_start_video_job` 在创建子视频后遇 `LeaseLost` 会先取消孤儿任务再抛出。无迁移/API/前端变化。
+2.13 **v1.25 Redis 并发槽租约 ✅ 已完成（2026-12-07）**：生成/视频槽改为按用户 ZSET，独立 member + 到期 score；WATCH/MULTI 原子获取并在计数前清理过期槽，后台续租，崩溃后最长一个 TTL 自动回收；保持 429 细节与 aggregate all-or-nothing 预占。无迁移/API/前端变化。
+2.14 **v1.26 SSE 跨 worker 接管 ✅ 已完成（2026-12-07）**：生成帧写入 Redis Stream（`task:stream:v1:{task_id}`），producer 断连后仍持续落流；`GET /api/v1/stream/{task_id}` 支持 `after`/`Last-Event-ID` 游标回放与 tail，Web 在 `stream_incomplete`/网络中断时自动 GET 续传；流过期/Redis 故障回退状态轮询。aggregate 聚合流级接管与执行恢复仍未做。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：在 v1.23/v1.24 基础上继续多 worker（SSE 亲和/接管、Redis 槽位租约、共享熔断、shutdown 超时、回收选主），随后队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：共享熔断、shutdown 超时、周期回收 leader election，随后队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2108,9 +2117,30 @@ stone-agent/
 
 > **v1.24 编排跨 worker 取消验收记录（2026-12-07）**：pytest 354 passed（新增 1 个集成用例：直接写 DB 模拟 worker B 将 run/父任务置 failed，owner 检测后取消子视频，且远端终态哨兵未被 fenced 写入覆盖）；ruff check/format、mypy 164 files、import-linter、alembic check、OpenAPI 全绿，无迁移/契约变化。真实双进程冒烟（worker-a:9560 + worker-b:9561，真实 Redis + ffmpeg + mock LLM，60s 音频）：子视频 running、ffmpeg=1、`video:active:<user>`=1 时从 B 调 cancel → 200（0.12s）；A 在下一轮询内将子视频置 failed、ffmpeg=0、槽释放；run failed / `stage=cancelled`。未覆盖：直连视频/生成任务取消（无入口）、子视频拆分到独立 worker 后的传播、SSE 接管/槽位租约/共享熔断。
 
+> **v1.25 Redis 并发槽租约验收记录（2026-12-07）**：pytest 362 passed（新增 8 个槽租约单测/集成断言：ZSET 获取、all-or-nothing、release 只删自身、过期清理、心跳续期、removed member 不复活、设置校验）；ruff check/format、mypy 164 files、import-linter、alembic check、OpenAPI 全绿，无迁移/契约变化。真实 Redis 验证：ZSET acquire/heartbeat/release 与 PTTL；真实双进程冒烟（短 TTL=5s/heartbeat=1s，60s 视频）：A 持槽时 zcard=1、PTTL≈10s、心跳 score 前移，B 创建视频 → 429 `{required:1,active:1,limit:1}`；kill A 后等待 >TTL，B 创建成功，旧槽被清理（zcard=1，仅新槽）。未覆盖：真实 Redis 集群/主从切换下的 WATCH 行为、SSE 接管、共享熔断、shutdown 超时/回收选主。
+
+> **v1.26 SSE 跨 worker 接管验收记录（2026-12-07）**：新增 `TaskStreamStore`（Redis Stream `task:stream:v1:{task_id}`，`XADD MAXLEN ~ 20000` + TTL 3600s）与 SSE `id:` 帧；`GenerationRunner` 在客户端断连后仍把每个 token/done/error 落流，本地队列保留原低延迟路径。`GET /api/v1/stream/{task_id}` 对 research/copywriting 回放存储帧并 tail，支持 `after` 查询与 `Last-Event-ID`（查询优先，非法查询 400、非法头忽略），流缺失/过期/Redis 失败回退原状态轮询；Web `use-generation` 在 `stream_incomplete`/网络中断时按最后 `id` 自动 GET 最多 2 次，保留已生成文本与 meta。验证：全仓 pytest 381 passed（后端 367 + CLI 14；新增流存储单测、回放/游标/外部写入者 tail/DB 终态合成/Redis 失败回退、断连后回放用例）；ruff check/format、mypy、import-linter、alembic check、OpenAPI 快照全绿；前端 121 passed、lint/typecheck/build 全绿；`gen:api` 已更新 `after` 查询参数。未覆盖：aggregate 聚合流级接管（无父任务 id）、执行级恢复（worker 崩溃仍由租约置 failed）、超 1h 或 20000 帧后的 token 回放、真实双 worker 并发 tail 的延迟压测。
+
 ---
 
 ## 22. 变更记录
+
+### v1.26（2026-12-07，SSE 跨 worker 接管与 token 回放）
+
+- **事件存储**：新增 `app/common/task_stream.py` 的 `TaskStreamStore`；key `task:stream:v1:{task_id}`，`XADD MAXLEN ~ 20000` 保存 `{event,data}`，meta/终态与每 500 个 token 刷新 TTL（默认 3600s）。SSE 帧新增 `id: <stream-id>`；`encode_sse` 的 id 为可选，无 id 时字节不变。
+- **producer**：`GenerationRunner.stream` 保留进程内 `asyncio.Queue` 快路径，同时把每个 meta/token/done/error 写入 Redis；客户端断连后仍继续落流。写流失败只 warning，不中止生成本身。
+- **回放**：`GET /api/v1/stream/{task_id}` 在流存在时合成 meta 后回放存储帧并 tail，支持 `?after=` 与 `Last-Event-ID`（查询优先；非法查询 400、非法头忽略）；Redis 读取失败回退状态轮询。流缺失/过期/视频/编排任务仍走原 `_task_events`。
+- **Web**：SSE parser 解析 `id`；`ApiClient.stream` 支持 GET/query；`use-generation` 在 `stream_incomplete`/网络中断且已有游标时自动 GET 续传（最多 2 次），保留 text/meta 且不重复 token。
+- **配置**：`STONE_TASK_STREAM_TTL_SECONDS=3600`、`STONE_TASK_STREAM_MAX_EVENTS=20000`、`STONE_TASK_STREAM_READ_BLOCK_MS=1000`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS=5`。
+- **范围**：无数据库迁移；`GET /api/v1/stream/{task_id}` 新增可选 `after` 查询参数（OpenAPI/前端类型已重生成）。不包含 aggregate 聚合流级接管与执行恢复。
+
+### v1.25（2026-12-07，Redis 并发槽租约）
+
+- **存储**：`gen:active:*`/`video:active:*` 计数器改为 `gen:slots:v2:{user}`/`video:slots:v2:{user}` ZSET；每个槽是独立 member，score 为 Redis 时间下的到期 epoch。旧键不再读写，1h 内自然过期。
+- **获取**：`WATCH/MULTI` 内先 `ZREMRANGEBYSCORE` 清理过期槽，再 `ZCARD` 判定上限并 `ZADD` N 个 member + `PEXPIRE`。保持 429 `required/active/limit` 与 aggregate all-or-nothing；WATCH 冲突退避重试，超限抛 `503 slot_contention`。
+- **续租**：`SlotLeaseHeartbeat` 每 20s 用 Redis TIME 对已注册 member `ZADD XX` 续期并延长 key TTL；进程崩溃后最长 90s 自动回收。`release` 幂等且只 `ZREM` 自身 member。
+- **配置**：`STONE_SLOT_LEASE_TTL_SECONDS=90`、`STONE_SLOT_LEASE_HEARTBEAT_SECONDS=20`、`STONE_SLOT_LEASE_MAINTENANCE_ENABLED=true`（heartbeat<ttl 校验）。`main.py` 启动共享 heartbeat 并注入 Generation/Video runner；测试关闭 maintenance。
+- **兼容**：无数据库迁移、API/OpenAPI/前端变化；滚动升级期间新旧 worker 并发上限不共享（旧键不读），默认单 worker。
 
 ### v1.24（2026-12-07，编排跨 worker 取消）
 
@@ -2337,4 +2367,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.24）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消已实现并验收，下一步为 SSE 接管、槽位租约、共享熔断与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*
+*本文档为整合版架构与详细设计稿（v1.26）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放已实现并验收，下一步为共享熔断、shutdown/回收选主与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*

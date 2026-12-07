@@ -8,6 +8,7 @@ from fastapi import Request
 from redis.asyncio import Redis
 
 from app.common.errors import ServiceUnavailable
+from app.common.task_stream import TaskStreamStore
 from app.core.clock import Clock
 from app.core.config import Settings
 from app.data_layer.storage.base import ObjectStorage
@@ -22,6 +23,13 @@ def get_redis(request: Request) -> Redis:
     if redis is None:
         raise ServiceUnavailable("Redis is not configured")
     return cast(Redis, redis)
+
+
+def get_task_stream(request: Request) -> TaskStreamStore:
+    store = getattr(request.app.state, "task_stream", None)
+    if store is None:
+        raise ServiceUnavailable("Task stream storage is not configured")
+    return cast(TaskStreamStore, store)
 
 
 def get_storage(request: Request) -> ObjectStorage:

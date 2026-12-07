@@ -69,7 +69,9 @@ export interface RequestOptions {
 }
 
 export interface StreamOptions {
+  method?: "POST" | "GET";
   body?: unknown;
+  query?: Record<string, QueryValue>;
   signal?: AbortSignal;
   headers?: HeadersInit;
 }
@@ -276,19 +278,22 @@ export function createApiClient(deps: ApiClientDeps): ApiClient {
     path: string,
     options: StreamOptions = {},
   ): AsyncGenerator<SseEvent, void, void> {
-    const url = buildUrl(baseUrl, path);
+    const url = buildUrl(baseUrl, path, options.query);
+    const method = options.method ?? "POST";
     let refreshed = false;
     let refreshedToken: string | null = null;
 
     while (true) {
       const headers = new Headers(options.headers);
-      headers.set("Content-Type", "application/json");
+      if (options.body !== undefined) {
+        headers.set("Content-Type", "application/json");
+      }
       headers.set("Accept", "text/event-stream");
       const token = refreshedToken ?? deps.getAccessToken();
       if (token) headers.set("Authorization", `Bearer ${token}`);
 
       const response = await fetch(url, {
-        method: "POST",
+        method,
         headers,
         body:
           options.body === undefined ? undefined : JSON.stringify(options.body),

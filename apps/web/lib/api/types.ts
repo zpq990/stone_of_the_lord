@@ -602,11 +602,13 @@ export interface paths {
         };
         /**
          * Stream Task
-         * @description Stream task status changes (meta/status/ping/done/error).
+         * @description Replay generation token events when available, otherwise task status.
          *
-         *     The task is checked before the stream opens so 404 / cross-user access
-         *     stays a normal JSON error. Tokens are not replayed; this is a progress
-         *     stream for asynchronous tasks.
+         *     ``research`` / ``copywriting`` tasks persist their SSE frames in a Redis
+         *     Stream. Passing ``?after=<stream-id>`` or the ``Last-Event-ID`` header
+         *     resumes strictly after that frame on any worker. Tasks without a stored
+         *     stream (video, orchestration, expired or legacy generation tasks) keep the
+         *     original status/progress polling behavior.
          */
         get: operations["stream_task_api_v1_stream__task_id__get"];
         put?: never;
@@ -3598,7 +3600,9 @@ export interface operations {
     };
     stream_task_api_v1_stream__task_id__get: {
         parameters: {
-            query?: never;
+            query?: {
+                after?: string | null;
+            };
             header?: never;
             path: {
                 task_id: string;

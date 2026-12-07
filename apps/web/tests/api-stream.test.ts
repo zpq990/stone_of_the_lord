@@ -76,6 +76,32 @@ describe("ApiClient.stream", () => {
     expect((events[3].data as { result_id: string }).result_id).toBe("r1");
   });
 
+  it("supports GET replay with query cursor and SSE ids", async () => {
+    let seenContentType: string | null = null;
+    server.use(
+      http.get(`${BASE}/stream`, ({ request }) => {
+        expect(request.url).toBe(`${BASE}/stream?after=1-0`);
+        seenContentType = request.headers.get("content-type");
+        return streamResponse([
+          'id: 2-0\nevent: token\ndata: {"delta":"续"}\n\n',
+          'id: 3-0\nevent: done\ndata: {"task_id":"t1","result_id":"r1"}\n\n',
+        ]);
+      }),
+    );
+
+    const events: SseEvent[] = [];
+    for await (const event of makeClient().stream("/stream", {
+      method: "GET",
+      query: { after: "1-0" },
+    })) {
+      events.push(event);
+    }
+
+    expect(seenContentType).toBeNull();
+    expect(events.map((event) => event.event)).toEqual(["token", "done"]);
+    expect(events.map((event) => event.id)).toEqual(["2-0", "3-0"]);
+  });
+
   it("refreshes once on a pre-stream invalid_token and retries with the new token", async () => {
     let calls = 0;
     const seen: Array<string | null> = [];

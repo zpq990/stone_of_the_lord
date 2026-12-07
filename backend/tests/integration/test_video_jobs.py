@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from app.agents.generation import video_slot_key
 from app.agents.video.cards import resolve_font_path
 from app.agents.video.renderer import VideoRenderError
 from app.agents.video.schemas import VideoJobCreate
@@ -410,7 +411,7 @@ async def test_video_job_failure_marks_task_failed_and_releases_slot(env, create
     task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
     assert task.json()["status"] == "failed"
     assert task.json()["result"]["error"] == "video_render_failed"
-    assert not await env.redis.exists(f"video:active:{user.id}")
+    assert await env.redis.zcard(video_slot_key(user.id)) == 0
 
 
 async def test_video_job_rejects_bad_inputs(env, create_user, login, monkeypatch):

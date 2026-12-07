@@ -128,6 +128,12 @@ class Settings(BaseSettings):
     generation_max_concurrent: int = 2
     sse_ping_seconds: float = 15.0
 
+    # Task SSE event log (Redis Stream; bounded replay across workers)
+    task_stream_ttl_seconds: int = Field(default=3600, gt=0)
+    task_stream_max_events: int = Field(default=20000, gt=0)
+    task_stream_read_block_ms: int = Field(default=1000, ge=50, le=30000)
+    task_stream_status_check_seconds: float = Field(default=5.0, gt=0)
+
     # Task ownership leases (multi-worker safety foundation)
     instance_id: str = Field(default_factory=_default_instance_id)
     task_lease_ttl_seconds: int = Field(default=90, gt=0)
@@ -135,6 +141,11 @@ class Settings(BaseSettings):
     task_reconcile_interval_seconds: int = Field(default=30, gt=0)
     task_maintenance_enabled: bool = True
     generation_reconcile_on_startup: bool = True
+
+    # Redis concurrency-slot leases (crash-safe per-user slots)
+    slot_lease_ttl_seconds: int = Field(default=90, gt=0)
+    slot_lease_heartbeat_seconds: int = Field(default=20, gt=0)
+    slot_lease_maintenance_enabled: bool = True
 
     # Video agent (async ffmpeg rendering)
     video_enabled: bool = True
@@ -231,6 +242,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "STONE_TASK_LEASE_HEARTBEAT_SECONDS must be smaller than "
                 "STONE_TASK_LEASE_TTL_SECONDS"
+            )
+        if self.slot_lease_heartbeat_seconds >= self.slot_lease_ttl_seconds:
+            raise ValueError(
+                "STONE_SLOT_LEASE_HEARTBEAT_SECONDS must be smaller than "
+                "STONE_SLOT_LEASE_TTL_SECONDS"
             )
         return self
 

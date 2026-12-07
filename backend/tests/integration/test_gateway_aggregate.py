@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from app.agents.generation import GenerationRunner
+from app.agents.generation import GenerationRunner, generation_slot_key
 from app.auth.models import AuditLog
 from app.common.errors import ServiceUnavailable, UpstreamError
 from app.common.principal import Principal
@@ -189,7 +189,7 @@ async def test_aggregate_streams_two_agents_and_audits_once(
     assert audits[0].meta["intent"] == "aggregate"
     assert audits[0].meta["mode"] == "aggregate"
 
-    assert int(await env.redis.get(f"gen:active:{user.id}") or 0) == 0
+    assert await env.redis.zcard(generation_slot_key(user.id)) == 0
 
 
 async def test_aggregate_splits_input_per_intent(
@@ -351,7 +351,7 @@ async def test_aggregate_start_failure_returns_503_without_side_effects(
     assert response.json()["code"] == "service_unavailable"
     assert await _tasks(env) == []
     assert await _gateway_audits(env) == []
-    assert int(await env.redis.get(f"gen:active:{user.id}") or 0) == 0
+    assert await env.redis.zcard(generation_slot_key(user.id)) == 0
 
 
 async def test_aggregate_partial_start_failure_streams_successful_child(
@@ -486,7 +486,8 @@ async def test_aggregate_breaker_open_blocks_before_start(env, create_user, logi
 async def test_aggregate_capacity_is_all_or_nothing(env, create_user, login) -> None:
     user = await create_user("agg-capacity")
     headers = await _headers(login, "agg-capacity")
-    await env.redis.set(f"gen:active:{user.id}", 2)
+    now = float((await env.redis.time())[0])
+    await env.redis.zadd(generation_slot_key(user.id), {"seed-1": now + 60, "seed-2": now + 60})
 
     response = await _aggregate(env, headers)
     assert response.status_code == 429, response.text
@@ -542,4 +543,4 @@ async def test_aggregate_disconnect_keeps_children_running(
     tasks = await _tasks(env)
     assert {task.type for task in tasks} == {"research", "copywriting"}
     assert {task.status for task in tasks} == {"completed"}
-    assert int(await env.redis.get(f"gen:active:{user.id}") or 0) == 0
+    assert await env.redis.zcard(generation_slot_key(user.id)) == 0

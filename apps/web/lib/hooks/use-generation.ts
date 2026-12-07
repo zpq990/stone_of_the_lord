@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import type { TaskOut } from "@/lib/api/aliases";
-import { StreamError, isApiError } from "@/lib/api/client";
+import { ApiError, StreamError, isApiError } from "@/lib/api/client";
+import type { SseEvent } from "@/lib/api/sse";
 import { useAuth } from "@/lib/auth/session";
 
 export type GenerationStatus =
@@ -56,6 +57,8 @@ const ENDPOINTS: Record<GenerationIntent, string> = {
   research: "/api/v1/agents/research",
   copywriting: "/api/v1/agents/copywriting",
 };
+
+const RESUME_DELAYS_MS = [300, 600];
 
 function extractAllowed(details: unknown): string[] | undefined {
   if (!details || typeof details !== "object") return undefined;
@@ -109,6 +112,7 @@ export function useGeneration(intent: GenerationIntent) {
   const pollSleepRef = useRef<(() => void) | null>(null);
   const textRef = useRef("");
   const metaRef = useRef<GenerationMeta>({});
+  const lastEventIdRef = useRef<string | undefined>(undefined);
   const busyRef = useRef(false);
   const backgroundRef = useRef(false);
 
@@ -207,18 +211,18 @@ export function useGeneration(intent: GenerationIntent) {
       const runId = ++runIdRef.current;
       textRef.current = "";
       metaRef.current = {};
+      lastEventIdRef.current = undefined;
       setState({ ...INITIAL, status: "streaming" });
 
       const controller = new AbortController();
       abortRef.current = controller;
-      let terminal = false;
 
-      try {
-        for await (const event of client.stream(ENDPOINTS[intent], {
-          body,
-          signal: controller.signal,
-        })) {
-          if (runIdRef.current !== runId) return;
+      const consume = async (
+        source: AsyncGenerator<SseEvent, void, void>,
+      ): Promise<boolean> => {
+        for await (const event of source) {
+          if (runIdRef.current !== runId) return false;
+          if (event.id) lastEventIdRef.current = event.id;
 
           if (event.event === "meta") {
             const meta = event.data as {
@@ -227,12 +231,12 @@ export function useGeneration(intent: GenerationIntent) {
               type?: string;
             } | null;
             if (meta) {
-              metaRef.current = {
-                taskId: meta.task_id,
-                model: meta.model,
-                type: meta.type,
-              };
-              setState((current) => ({ ...current, meta: metaRef.current }));
+              const next: GenerationMeta = { ...metaRef.current };
+              if (meta.task_id) next.taskId = meta.task_id;
+              if (meta.model) next.model = meta.model;
+              if (meta.type) next.type = meta.type;
+              metaRef.current = next;
+              setState((current) => ({ ...current, meta: next }));
             }
             continue;
           }
@@ -247,7 +251,6 @@ export function useGeneration(intent: GenerationIntent) {
           }
 
           if (event.event === "done") {
-            terminal = true;
             const done = event.data as {
               task_id?: string;
               result_id?: string;
@@ -270,9 +273,74 @@ export function useGeneration(intent: GenerationIntent) {
               },
             }));
             void queryClient.invalidateQueries({ queryKey: [intent] });
-            break;
+            return true;
           }
           // `ping` and unknown frames are ignored.
+        }
+        return false;
+      };
+
+      const isResumable = (error: unknown): boolean => {
+        if (runIdRef.current !== runId) return false;
+        if (controller.signal.aborted) return false;
+        if (!metaRef.current.taskId || !lastEventIdRef.current) return false;
+        if (error instanceof StreamError) {
+          return error.code === "stream_incomplete";
+        }
+        if (error instanceof ApiError) return false;
+        if (error instanceof Error) {
+          return error.name !== "AbortError";
+        }
+        return false;
+      };
+
+      const wait = (delayMs: number) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          controller.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+
+      const resume = async (): Promise<boolean> => {
+        const taskId = metaRef.current.taskId;
+        if (!taskId) return false;
+        for (const delay of RESUME_DELAYS_MS) {
+          await wait(delay);
+          if (runIdRef.current !== runId || controller.signal.aborted) return false;
+          try {
+            return await consume(
+              client.stream(`/api/v1/stream/${taskId}`, {
+                method: "GET",
+                query: { after: lastEventIdRef.current },
+                signal: controller.signal,
+              }),
+            );
+          } catch (error) {
+            if (!isResumable(error)) throw error;
+          }
+        }
+        return false;
+      };
+
+      try {
+        let terminal = false;
+        try {
+          terminal = await consume(
+            client.stream(ENDPOINTS[intent], {
+              body,
+              signal: controller.signal,
+            }),
+          );
+        } catch (error) {
+          if (!isResumable(error)) throw error;
+          terminal = await resume();
+          if (!terminal) throw error;
         }
 
         if (!terminal && runIdRef.current === runId) {
@@ -351,6 +419,7 @@ export function useGeneration(intent: GenerationIntent) {
     busyRef.current = false;
     textRef.current = "";
     metaRef.current = {};
+    lastEventIdRef.current = undefined;
     setState(INITIAL);
   }, [clearFlushTimer]);
 

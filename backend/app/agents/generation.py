@@ -7,9 +7,10 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 
 from app.common.errors import (
     AppError,
@@ -21,6 +22,7 @@ from app.common.errors import (
 from app.common.lease import lease_fields
 from app.common.principal import Principal
 from app.common.sse import encode_sse
+from app.common.task_stream import TaskStreamStore
 from app.core.clock import Clock
 from app.core.config import Settings
 from app.data_layer.service import DataLayerService
@@ -29,7 +31,15 @@ from app.llm.registry import ModelRegistry
 
 logger = logging.getLogger(__name__)
 
-QueueItem = tuple[str, dict[str, Any]] | None
+
+@dataclass(frozen=True, slots=True)
+class QueuedEvent:
+    event: str
+    data: dict[str, Any]
+    event_id: str | None = None
+
+
+QueueItem = QueuedEvent | None
 
 
 async def close_stream(stream: AsyncIterator[str]) -> None:
@@ -64,54 +74,175 @@ async def prime_stream(stream: AsyncIterator[str]) -> AsyncIterator[str]:
     return replay()
 
 
+_SLOT_ACQUIRE_ATTEMPTS = 8
+
+
+def generation_slot_key(user_id: UUID) -> str:
+    return f"gen:slots:v2:{user_id}"
+
+
+def video_slot_key(user_id: UUID) -> str:
+    return f"video:slots:v2:{user_id}"
+
+
 @dataclass
 class GenerationSlot:
     redis: Redis
     key: str
+    member: str
+    heartbeat: SlotLeaseHeartbeat | None = None
     _released: bool = False
 
     async def release(self) -> None:
         if self._released:
             return
         self._released = True
+        if self.heartbeat is not None:
+            self.heartbeat.unregister(self)
         try:
-            remaining = await self.redis.decr(self.key)
-            if remaining <= 0:
-                await self.redis.delete(self.key)
+            await self.redis.zrem(self.key, self.member)
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to release generation slot", exc_info=True)
 
 
-async def acquire_generation_slots(
-    redis: Redis, *, key: str, limit: int, count: int
-) -> list[GenerationSlot]:
-    """Reserve ``count`` slots atomically and return independent leases.
+class SlotLeaseHeartbeat:
+    """Renew Redis concurrency-slot leases owned by this process."""
 
-    A single ``INCRBY`` makes aggregate starts all-or-nothing: either every
-    child gets a slot or none of them starts. Each returned slot releases one
-    unit, so a fast child cannot free the whole reservation early.
+    def __init__(
+        self,
+        redis: Redis,
+        *,
+        ttl_seconds: int,
+        interval_seconds: int,
+    ) -> None:
+        self.redis = redis
+        self.ttl_seconds = ttl_seconds
+        self.interval_seconds = interval_seconds
+        self._slots: dict[str, GenerationSlot] = {}
+        self._task: asyncio.Task[None] | None = None
+
+    def register(self, slot: GenerationSlot) -> None:
+        self._slots[slot.member] = slot
+
+    def unregister(self, slot: GenerationSlot) -> None:
+        self._slots.pop(slot.member, None)
+
+    async def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._loop(), name="slot-lease-heartbeat")
+
+    async def close(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                await self.beat()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("slot lease heartbeat failed", exc_info=True)
+            await asyncio.sleep(self.interval_seconds)
+
+    async def beat(self) -> int:
+        slots = list(self._slots.values())
+        if not slots:
+            return 0
+        seconds, micros = await self.redis.time()
+        expires_at = float(seconds) + float(micros) / 1_000_000 + self.ttl_seconds
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for slot in slots:
+                pipe.zadd(slot.key, {slot.member: expires_at}, xx=True)
+                pipe.pexpire(slot.key, self.ttl_seconds * 2000)
+            await pipe.execute()
+        return len(slots)
+
+
+async def acquire_generation_slots(
+    redis: Redis,
+    *,
+    key: str,
+    limit: int,
+    count: int,
+    ttl_seconds: int = 90,
+    heartbeat: SlotLeaseHeartbeat | None = None,
+) -> list[GenerationSlot]:
+    """Reserve ``count`` leased slots atomically.
+
+    Slots are members of a per-user ZSET scored by expiry time. Expired members
+    are purged before counting, so crashed workers are reclaimed after one TTL.
     """
     if count < 1:
         return []
-    total = await redis.incrby(key, count)
-    await redis.expire(key, 3600)
-    if total > limit:
-        await redis.decrby(key, count)
-        raise RateLimited(
-            "Too many concurrent generations",
-            details={
-                "required": count,
-                "active": max(0, total - count),
-                "limit": limit,
-            },
-            headers={"Retry-After": "30"},
+    members = [uuid4().hex for _ in range(count)]
+    for attempt in range(_SLOT_ACQUIRE_ATTEMPTS):
+        async with redis.pipeline(transaction=True) as pipe:
+            try:
+                await pipe.watch(key)
+                seconds, micros = await pipe.time()
+                now = float(seconds) + float(micros) / 1_000_000
+                await pipe.zremrangebyscore(key, "-inf", now)
+                active = int(await pipe.zcard(key))
+                if active + count > limit:
+                    await pipe.unwatch()  # type: ignore[no-untyped-call]
+                    raise RateLimited(
+                        "Too many concurrent generations",
+                        details={
+                            "required": count,
+                            "active": active,
+                            "limit": limit,
+                        },
+                        headers={"Retry-After": "30"},
+                    )
+                pipe.multi()  # type: ignore[no-untyped-call]
+                pipe.zadd(
+                    key,
+                    {member: now + ttl_seconds for member in members},
+                )
+                pipe.pexpire(key, ttl_seconds * 2000)
+                result = await pipe.execute()
+                if result is not None:
+                    break
+            except WatchError:
+                await asyncio.sleep(0.01 * (attempt + 1))
+                continue
+    else:
+        raise ServiceUnavailable(
+            "Concurrency slot is busy; retry",
+            details={"reason": "slot_contention"},
         )
-    return [GenerationSlot(redis=redis, key=key) for _ in range(count)]
+
+    slots = [
+        GenerationSlot(redis=redis, key=key, member=member, heartbeat=heartbeat)
+        for member in members
+    ]
+    if heartbeat is not None:
+        for slot in slots:
+            heartbeat.register(slot)
+    return slots
 
 
-async def acquire_generation_slot(redis: Redis, *, key: str, limit: int) -> GenerationSlot:
-    """Increment a Redis counter and return a release-once slot."""
-    slots = await acquire_generation_slots(redis, key=key, limit=limit, count=1)
+async def acquire_generation_slot(
+    redis: Redis,
+    *,
+    key: str,
+    limit: int,
+    ttl_seconds: int = 90,
+    heartbeat: SlotLeaseHeartbeat | None = None,
+) -> GenerationSlot:
+    """Reserve one leased slot and return a release-once handle."""
+    slots = await acquire_generation_slots(
+        redis,
+        key=key,
+        limit=limit,
+        count=1,
+        ttl_seconds=ttl_seconds,
+        heartbeat=heartbeat,
+    )
     return slots[0]
 
 
@@ -133,6 +264,8 @@ class GenerationRunner:
         registry: ModelRegistry,
         llm_client: LLMClient | None,
         clock: Clock,
+        task_stream: TaskStreamStore,
+        slot_heartbeat: SlotLeaseHeartbeat | None = None,
     ) -> None:
         self.settings = settings
         self.redis = redis
@@ -140,6 +273,8 @@ class GenerationRunner:
         self.registry = registry
         self.llm_client = llm_client
         self.clock = clock
+        self.task_stream = task_stream
+        self.slot_heartbeat = slot_heartbeat
         self._tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -161,16 +296,20 @@ class GenerationRunner:
     async def acquire_slot(self, principal: Principal) -> GenerationSlot:
         return await acquire_generation_slot(
             self.redis,
-            key=f"gen:active:{principal.user_id}",
+            key=generation_slot_key(principal.user_id),
             limit=self.settings.generation_max_concurrent,
+            ttl_seconds=self.settings.slot_lease_ttl_seconds,
+            heartbeat=self.slot_heartbeat,
         )
 
     async def acquire_slots(self, principal: Principal, count: int) -> list[GenerationSlot]:
         return await acquire_generation_slots(
             self.redis,
-            key=f"gen:active:{principal.user_id}",
+            key=generation_slot_key(principal.user_id),
             limit=self.settings.generation_max_concurrent,
             count=count,
+            ttl_seconds=self.settings.slot_lease_ttl_seconds,
+            heartbeat=self.slot_heartbeat,
         )
 
     async def create_task(
@@ -213,7 +352,30 @@ class GenerationRunner:
         task_id = str(task["id"])
         task_uuid = UUID(task_id)
         queue: asyncio.Queue[QueueItem] = asyncio.Queue()
-        state = {"consumer_closed": False}
+        state = {"consumer_closed": False, "stream_warning": False}
+
+        async def publish(
+            event: str,
+            payload: dict[str, Any],
+            *,
+            refresh_ttl: bool = False,
+        ) -> str | None:
+            try:
+                return await self.task_stream.append(
+                    task_id,
+                    event,
+                    payload,
+                    refresh_ttl=refresh_ttl,
+                )
+            except Exception:
+                if not state["stream_warning"]:
+                    state["stream_warning"] = True
+                    logger.warning(
+                        "failed to persist task stream events",
+                        extra={"task_id": task_id},
+                        exc_info=True,
+                    )
+                return None
 
         async def producer() -> None:
             try:
@@ -227,8 +389,14 @@ class GenerationRunner:
                     max_tokens=self.settings.llm_max_tokens,
                 ):
                     parts.append(delta)
+                    payload = {"delta": delta, "index": index}
+                    event_id = await publish(
+                        "token",
+                        payload,
+                        refresh_ttl=index > 0 and index % 500 == 0,
+                    )
                     if not state["consumer_closed"]:
-                        await queue.put(("token", {"delta": delta, "index": index}))
+                        await queue.put(QueuedEvent("token", payload, event_id))
                     index += 1
 
                 text = "".join(parts)
@@ -246,20 +414,17 @@ class GenerationRunner:
                     },
                     trace_id=trace_id,
                 )
+                done_payload = {
+                    "task_id": task_id,
+                    "result_id": result_id,
+                    "finish_reason": "stop",
+                    "search_degraded": prepared.degraded,
+                    "retrieval_degraded": prepared.retrieval_degraded,
+                    "search_cache_hit": prepared.search_cache_hit,
+                }
+                done_id = await publish("done", done_payload, refresh_ttl=True)
                 if not state["consumer_closed"]:
-                    await queue.put(
-                        (
-                            "done",
-                            {
-                                "task_id": task_id,
-                                "result_id": result_id,
-                                "finish_reason": "stop",
-                                "search_degraded": prepared.degraded,
-                                "retrieval_degraded": prepared.retrieval_degraded,
-                                "search_cache_hit": prepared.search_cache_hit,
-                            },
-                        )
-                    )
+                    await queue.put(QueuedEvent("done", done_payload, done_id))
             except asyncio.CancelledError:
                 await self._update_task(
                     task_uuid,
@@ -268,6 +433,15 @@ class GenerationRunner:
                     status="failed",
                     result={"error": "cancelled", "message": "Generation cancelled"},
                     trace_id=trace_id,
+                )
+                await publish(
+                    "error",
+                    {
+                        "code": "cancelled",
+                        "message": "Generation cancelled",
+                        "retryable": False,
+                    },
+                    refresh_ttl=True,
                 )
                 raise
             except AppError as exc:
@@ -279,19 +453,14 @@ class GenerationRunner:
                     exc.message,
                     trace_id,
                 )
+                error_payload = {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": isinstance(exc, (UpstreamError, UpstreamTimeout, RateLimited)),
+                }
+                error_id = await publish("error", error_payload, refresh_ttl=True)
                 if not state["consumer_closed"]:
-                    await queue.put(
-                        (
-                            "error",
-                            {
-                                "code": exc.code,
-                                "message": exc.message,
-                                "retryable": isinstance(
-                                    exc, (UpstreamError, UpstreamTimeout, RateLimited)
-                                ),
-                            },
-                        )
-                    )
+                    await queue.put(QueuedEvent("error", error_payload, error_id))
             except Exception:
                 logger.exception("generation failed", extra={"task_id": task_id})
                 await self._fail(
@@ -302,27 +471,26 @@ class GenerationRunner:
                     "Generation failed",
                     trace_id,
                 )
+                error_payload = {
+                    "code": "internal_error",
+                    "message": "Generation failed",
+                    "retryable": False,
+                }
+                error_id = await publish("error", error_payload, refresh_ttl=True)
                 if not state["consumer_closed"]:
-                    await queue.put(
-                        (
-                            "error",
-                            {
-                                "code": "internal_error",
-                                "message": "Generation failed",
-                                "retryable": False,
-                            },
-                        )
-                    )
+                    await queue.put(QueuedEvent("error", error_payload, error_id))
             finally:
                 await slot.release()
                 if not state["consumer_closed"]:
                     await queue.put(None)
 
+        meta_payload = {"task_id": task_id, "model": model.alias, "type": spec.intent}
+        meta_id = await publish("meta", meta_payload, refresh_ttl=True)
         producer_task = asyncio.create_task(producer())
         self._tasks.add(producer_task)
         producer_task.add_done_callback(self._tasks.discard)
 
-        yield encode_sse("meta", {"task_id": task_id, "model": model.alias, "type": spec.intent})
+        yield encode_sse("meta", meta_payload, event_id=meta_id)
         try:
             while True:
                 try:
@@ -334,9 +502,8 @@ class GenerationRunner:
                     continue
                 if item is None:
                     break
-                event, payload = item
-                yield encode_sse(event, payload)
-                if event in {"done", "error"}:
+                yield encode_sse(item.event, item.data, event_id=item.event_id)
+                if item.event in {"done", "error"}:
                     break
         finally:
             # The producer is intentionally not cancelled: a disconnected client

@@ -15,7 +15,12 @@ from uuid import UUID
 
 from redis.asyncio import Redis
 
-from app.agents.generation import GenerationSlot, acquire_generation_slot
+from app.agents.generation import (
+    GenerationSlot,
+    SlotLeaseHeartbeat,
+    acquire_generation_slot,
+    video_slot_key,
+)
 from app.agents.video.cards import (
     CardPlan,
     build_card_plan,
@@ -93,6 +98,7 @@ class VideoJobRunner:
         clock: Clock,
         renderer: VideoRenderer,
         tts_provider: TTSProvider | None = None,
+        slot_heartbeat: SlotLeaseHeartbeat | None = None,
     ) -> None:
         self.settings = settings
         self.redis = redis
@@ -103,6 +109,7 @@ class VideoJobRunner:
         self.clock = clock
         self.renderer = renderer
         self.tts_provider = tts_provider
+        self.slot_heartbeat = slot_heartbeat
         self.settings.video_temp_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task[None]] = set()
         self._job_tasks: dict[UUID, asyncio.Task[None]] = {}
@@ -145,8 +152,10 @@ class VideoJobRunner:
         card_plan = self._build_cards(brief, card_data) if generate_cards else None
         slot = await acquire_generation_slot(
             self.redis,
-            key=f"video:active:{principal.user_id}",
+            key=video_slot_key(principal.user_id),
             limit=self.settings.video_max_concurrent,
+            ttl_seconds=self.settings.slot_lease_ttl_seconds,
+            heartbeat=self.slot_heartbeat,
         )
         task: dict[str, Any] | None = None
         target = min(self.settings.video_auto_material_target, self.settings.video_max_images)

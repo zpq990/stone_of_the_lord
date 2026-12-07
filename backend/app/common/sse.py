@@ -19,9 +19,15 @@ class SSEEvent:
     data: dict[str, Any]
 
 
-def encode_sse(event: str, data: dict[str, Any]) -> str:
+def encode_sse(
+    event: str,
+    data: dict[str, Any],
+    *,
+    event_id: str | None = None,
+) -> str:
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    return f"event: {event}\ndata: {payload}\n\n"
+    prefix = f"id: {event_id}\n" if event_id else ""
+    return f"{prefix}event: {event}\ndata: {payload}\n\n"
 
 
 def encode_event(event: SSEEvent) -> str:

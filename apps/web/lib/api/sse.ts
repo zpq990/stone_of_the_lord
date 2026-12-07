@@ -1,6 +1,7 @@
 export interface SseEvent<T = unknown> {
   event: string;
   data: T;
+  id?: string;
 }
 
 export interface SseParser {
@@ -10,6 +11,7 @@ export interface SseParser {
 
 function parseBlock(block: string): SseEvent | null {
   let event = "message";
+  let id: string | undefined;
   const data: string[] = [];
 
   for (const rawLine of block.split("\n")) {
@@ -23,6 +25,8 @@ function parseBlock(block: string): SseEvent | null {
 
     if (field === "event") {
       event = value || "message";
+    } else if (field === "id") {
+      id = value || undefined;
     } else if (field === "data") {
       data.push(value);
     }
@@ -37,7 +41,7 @@ function parseBlock(block: string): SseEvent | null {
   } catch {
     // Keep the raw string; the caller can decide how to handle it.
   }
-  return { event, data: parsed };
+  return id ? { event, data: parsed, id } : { event, data: parsed };
 }
 
 /**

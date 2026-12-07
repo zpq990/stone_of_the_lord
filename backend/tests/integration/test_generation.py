@@ -27,6 +27,27 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
     return frames
 
 
+def parse_sse_ids(text: str) -> list[tuple[str | None, str, dict]]:
+    frames: list[tuple[str | None, str, dict]] = []
+    event_id: str | None = None
+    event: str | None = None
+    data: str | None = None
+    for line in [*text.splitlines(), ""]:
+        if not line:
+            if event is not None and data is not None:
+                frames.append((event_id, event, json.loads(data)))
+            event_id = None
+            event = None
+            data = None
+        elif line.startswith("id:"):
+            event_id = line.split(":", 1)[1].strip()
+        elif line.startswith("event:"):
+            event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data = line.split(":", 1)[1].strip()
+    return frames
+
+
 class FailingLLM:
     async def stream_chat(
         self,
@@ -186,8 +207,10 @@ async def test_concurrency_limit(env, create_user):
     await slot2.release()
 
 
-async def test_disconnect_continues_generation(env, create_user):
+async def test_disconnect_continues_generation(env, create_user, login):
     user = await create_user("zoe")
+    token = (await login("zoe"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
     principal = Principal(
         user_id=user.id,
         tenant_id=user.tenant_id,
@@ -224,3 +247,26 @@ async def test_disconnect_continues_generation(env, create_user):
     async with env.session_factory() as session:
         task_row = await session.get(AgentTask, UUID(task["id"]))
     assert task_row is not None and task_row.status == "completed"
+
+    replay = await env.client.get(f"/api/v1/stream/{task['id']}", headers=headers)
+    assert replay.status_code == 200, replay.text
+    frames = parse_sse_ids(replay.text)
+    assert frames[0][1] == "meta"
+    assert frames[-1][1] == "done"
+    token_frames = [frame for frame in frames if frame[1] == "token"]
+    assert len(token_frames) >= 2
+    assert all(frame[0] for frame in frames[1:])
+
+    after_first_token = token_frames[0][0]
+    assert after_first_token is not None
+    resumed = await env.client.get(
+        f"/api/v1/stream/{task['id']}",
+        headers=headers,
+        params={"after": after_first_token},
+    )
+    resumed_frames = parse_sse_ids(resumed.text)
+    assert [frame[1] for frame in resumed_frames] == [
+        "meta",
+        *["token" for _ in token_frames[1:]],
+        "done",
+    ]

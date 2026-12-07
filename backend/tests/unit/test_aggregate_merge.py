@@ -236,13 +236,13 @@ async def test_acquire_generation_slots_rolls_back_and_releases() -> None:
         with pytest.raises(RateLimited) as info:
             await acquire_generation_slots(redis, key="gen:test", limit=2, count=3)
         assert info.value.details == {"required": 3, "active": 0, "limit": 2}
-        assert int(await redis.get("gen:test") or 0) == 0
+        assert await redis.zcard("gen:test") == 0
 
         slots = await acquire_generation_slots(redis, key="gen:test", limit=2, count=2)
-        assert await redis.get("gen:test") == "2"
+        assert await redis.zcard("gen:test") == 2
         await slots[0].release()
-        assert await redis.get("gen:test") == "1"
+        assert await redis.zcard("gen:test") == 1
         await slots[1].release()
-        assert await redis.get("gen:test") is None
+        assert await redis.zcard("gen:test") == 0
     finally:
         await redis.aclose()

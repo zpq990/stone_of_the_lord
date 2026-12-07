@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.24）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消（owner 观察 run 终态/LeaseLost 后取消本地子视频）**。
-- **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.26）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**。
+- **尚未实现**：aggregate 聚合流级接管、执行级恢复、共享熔断、shutdown 超时、回收 leader election；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -516,7 +516,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/$RUN_ID/c
   -H "Authorization: Bearer $TOKEN"
 # 预期：{"status":"failed","stage":"cancelled","error":"Orchestration cancelled by user",...}
 # 子视频 /agents/video/jobs/<videoJobId> -> failed；tasklist 中该 ffmpeg 进程消失
-# Redis：video:active:<user_id> 不存在（槽已释放）
+# Redis：video:slots:v2:<user_id> 的 ZCARD 为 0（槽已释放）
 
 # 3. 重复取消 -> 409；他人 run 取消/重试 -> 404；无 sales:rw 或 video:rw -> 403
 
@@ -618,14 +618,14 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
 # 预期：400 validation_error
 
 # 3. 权限：只有 research:rw 的 API Key -> 403（required copywriting:rw）；service token -> 403
-# 4. 容量：先占满 gen:active:<userId> 两槽，再聚合 -> 429 rate_limited（details required/active/limit）
-# 5. 断连：流式途中 Ctrl+C；随后 task 端点仍 completed，结果端点可查，gen:active 归零
+# 4. 容量：先占满 gen:slots:v2:<userId> 两槽（ZADD 两个未来 score 的 member），再聚合 -> 429 rate_limited（details required/active/limit）
+# 5. 断连：流式途中 Ctrl+C；随后 task 端点仍 completed，结果端点可查，gen:slots:v2 的 ZCARD 归零
 ```
 
 - 预期协议细节：
   - 子流失败只发 `stream_error`，绝不发顶层 `error`（前端 `client.stream` 会把顶层 error 当致命错误）；另一路继续，最终 `done.status=partial`。
   - 启动阶段失败（scope/模型/payload/熔断/容量）在建流前返回 JSON；若一个子流已启动、另一个启动失败，SSE 仍建立，失败路在 `meta` 中标 `status=failed` 并立即 `stream_error`。
-  - `gateway.dispatch` 整条聚合只审计一次，meta.intent=aggregate、meta.mode=aggregate；`gen:active:<userId>` 最终为 0/不存在。
+  - `gateway.dispatch` 整条聚合只审计一次，meta.intent=aggregate、meta.mode=aggregate；`gen:slots:v2:<userId>` 的 ZCARD 最终为 0。
 - 自动化：`uv run pytest tests/unit/test_aggregate_merge.py tests/integration/test_gateway_aggregate.py -q`（合并器、成功/部分失败/启动失败/scope/熔断/容量/断连/审计）。
 - 注意：默认 `generation_max_concurrent=2`，两路聚合会占满并发；先停掉其他生成任务再验证。
 
@@ -652,7 +652,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/gateway/route \
 # 预期：intent=sales，intents=null（拜访计划长度 4 胜出）
 ```
 
-- 用第 1 步返回的 `intents` 手动调 `POST /api/v1/gateway/dispatch`（`responseMode=aggregate`），预期与 2.17 一致：两路 completed、一条 `gateway.dispatch` 审计、`gen:active` 归零。
+- 用第 1 步返回的 `intents` 手动调 `POST /api/v1/gateway/dispatch`（`responseMode=aggregate`），预期与 2.17 一致：两路 completed、一条 `gateway.dispatch` 审计、`gen:slots:v2` 的 ZCARD 归零。
 - 自动化：`uv run pytest tests/unit/test_multi_intent.py tests/integration/test_gateway.py -q`。
 - 边界：只识别 research + copywriting；未改规则 YAML/classifier；v1.15 时两路子流共享原输入（v1.16 已按意图拆分，见 2.19）；route 不做 scope 预检（缺 scope 时 aggregate 返回 403）。
 
@@ -958,7 +958,7 @@ psql "$STONE_DATABASE_URL" -c \
 - 自动化：`uv run pytest tests/unit/test_lease.py tests/integration/test_task_leases.py -q`（12 个用例：lease_fields、实例 ID、心跳归属/not_before、三表回收、generation 回收、LeaseLost fencing）。
 - 预期错误码：行存在但 owner/status 不满足 → `409 lease_lost`；行不存在 → `404 not_found`。
 - 配置：`STONE_INSTANCE_ID`（默认 host:pid:random，**多进程必须唯一**）、`STONE_TASK_LEASE_TTL_SECONDS=90`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS=20`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS=30`、`STONE_TASK_MAINTENANCE_ENABLED=true`、`STONE_GENERATION_RECONCILE_ON_STARTUP=true`。
-- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 接管、Redis 并发槽租约、共享熔断仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29；aggregate 流级接管、共享熔断仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
 
 ### 2.27 编排跨 worker 取消（v1.24）
 
@@ -975,7 +975,7 @@ STONE_INSTANCE_ID=worker-b STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
 
 # 2. 在 A 创建带长音频的编排（60s AAC + 1 张图），轮询 run 至 videoJobId 非空、子视频 running
 #    Windows 可用 tasklist /FI "IMAGENAME eq ffmpeg.exe" 确认 ffmpeg=1
-#    Redis 确认 video:active:<user_id> 存在
+#    Redis 确认 video:slots:v2:<user_id> 的 ZCARD=1
 
 # 3. 从 B 调取消
 curl -s -X POST http://127.0.0.1:9561/api/v1/agents/orchestration/runs/<runId>/cancel \
@@ -986,7 +986,7 @@ curl -s -X POST http://127.0.0.1:9561/api/v1/agents/orchestration/runs/<runId>/c
 curl -s http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId> -H "Authorization: Bearer $TOKEN"
 curl -s http://127.0.0.1:9560/api/v1/agents/video/jobs/<videoJobId> -H "Authorization: Bearer $TOKEN"
 # 预期：≤2s 内子视频 failed（Video task cancelled）、ffmpeg 进程消失、
-#       video:active:<user_id> 不存在；run 仍 failed/stage=cancelled，远端终态未被覆盖。
+#       video:slots:v2:<user_id> 的 ZCARD=0；run 仍 failed/stage=cancelled，远端终态未被覆盖。
 
 # 5. LeaseLost 兜底（集成测试覆盖）
 # tests/integration/test_orchestration_runs.py::test_orchestration_remote_cancel_stops_child_video
@@ -995,6 +995,82 @@ curl -s http://127.0.0.1:9560/api/v1/agents/video/jobs/<videoJobId> -H "Authoriz
 
 - 自动化：`uv run pytest tests/integration/test_orchestration_runs.py -k cancel -q`（本地取消、远端模拟取消、重复取消/重试隔离）。
 - 边界：仅覆盖编排（子视频与 run 同进程创建）；直连视频/生成任务无取消入口；子视频拆分到独立 worker 后仍需传播方案。取消延迟取决于 `STONE_ORCHESTRATION_POLL_SECONDS`。
+
+### 2.28 Redis 并发槽租约（v1.25）
+
+> 前置：真实 Redis；无迁移。为便于观察崩溃回收，可用短 TTL 启动（心跳必须小于 TTL）：`STONE_SLOT_LEASE_TTL_SECONDS=5 STONE_SLOT_LEASE_HEARTBEAT_SECONDS=1`。默认生产值 90/20。
+
+```bash
+# 0. 无需迁移；确认无待生成迁移
+cd backend && uv run alembic check
+
+# 1. 启动（可两个进程验证跨 worker 上限）
+STONE_INSTANCE_ID=slot-a STONE_SLOT_LEASE_TTL_SECONDS=5 STONE_SLOT_LEASE_HEARTBEAT_SECONDS=1 \
+  uv run uvicorn app.main:app --port 9560 --workers 1
+STONE_INSTANCE_ID=slot-b STONE_SLOT_LEASE_TTL_SECONDS=5 STONE_SLOT_LEASE_HEARTBEAT_SECONDS=1 \
+  uv run uvicorn app.main:app --port 9561 --workers 1
+
+# 2. 用户发起一个长任务（research 或视频），保持运行
+#    查 ZSET：预期 ZCARD=1，member 的 score 每隔约 1s 前移，PTTL 约 2×TTL
+redis-cli ZRANGE gen:slots:v2:<user_id> 0 -1 WITHSCORES
+redis-cli PTTL gen:slots:v2:<user_id>
+redis-cli ZRANGE video:slots:v2:<user_id> 0 -1 WITHSCORES
+
+# 3. 同一用户从另一个 worker 再创建超过上限的任务
+#    预期：429 rate_limited，details.required/active/limit 正确；ZSET 没有被部分写入
+
+# 4. 崩溃回收：kill -9 持槽的 worker（不要在关闭流程中 release）
+#    等待 > TTL 后，同一用户重新创建任务
+#    预期：成功；旧 member 已被 ZREMRANGEBYSCORE 清理，ZCARD 只含新槽
+
+# 5. 正常完成/失败/取消
+#    预期：对应 gen:slots:v2 / video:slots:v2 的 ZCARD 归零；
+#         空 ZSET 可能因 key TTL 短暂保留，断言用 ZCARD 而不是 EXISTS
+```
+
+- 自动化：`uv run pytest tests/unit/test_slots.py tests/unit/test_aggregate_merge.py tests/integration/test_gateway_aggregate.py tests/integration/test_video_jobs.py -q`。
+- 配置：`STONE_SLOT_LEASE_TTL_SECONDS=90`、`STONE_SLOT_LEASE_HEARTBEAT_SECONDS=20`、`STONE_SLOT_LEASE_MAINTENANCE_ENABLED=true`。
+- 边界：续租失败/Redis 长时间不可用会让槽提前过期，可能短暂超限；WATCH 冲突重试超过上限返回 `503 slot_contention`；未在 Redis Cluster/主从切换下验证；旧 `gen:active`/`video:active` 不再读写，滚动升级期间新旧 worker 限流不共享。
+
+### 2.29 SSE 跨 worker token 回放（v1.26）
+
+> 前置：真实 Redis；无迁移。默认 TTL 3600s、MAXLEN 20000；可用 `STONE_TASK_STREAM_*` 调整。为方便观察可开两个 worker 共享 PG/Redis。
+
+```bash
+# 0. 无需迁移；确认无待生成迁移
+cd backend && uv run alembic check
+
+# 1. 启动 A/B（不同实例 ID；mock LLM 便于确定性）
+STONE_INSTANCE_ID=stream-a STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+  uv run uvicorn app.main:app --port 9560 --workers 1
+STONE_INSTANCE_ID=stream-b STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+  uv run uvicorn app.main:app --port 9561 --workers 1
+
+# 2. 在 A 发起 research，记录 task_id 与最后一帧 id（响应含 id: <stream-id>）
+curl -N -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"SSE 回放验证"}'
+# 预期：id: ... / event: meta -> 若干 token -> done；task_id 在 meta/done 中
+
+# 3. 在 B 按游标回放（已完成的流）
+curl -N "http://127.0.0.1:9561/api/v1/stream/<task_id>?after=<last_id>" \
+  -H "Authorization: Bearer $TOKEN"
+# 预期：先 meta（DB 合成），然后只补发 after 之后的帧，最后 done；不重复已接收 token
+# 等价：-H "Last-Event-ID: <last_id>"；非法 after → 400，非法头忽略
+
+# 4. Redis 检查
+redis-cli XLEN task:stream:v1:<task_id>       # >0
+redis-cli TTL task:stream:v1:<task_id>        # 0..3600
+
+# 5. 断连后接管
+#    Web 生成中模拟网络中断，或客户端 abort 后等待任务完成：
+#    预期：Web 自动 GET /api/v1/stream/<task_id>?after=<last_id>，
+#          文本继续追加且不重复，最终 done；视频/编排任务仍走状态流。
+```
+
+- 自动化：`uv run pytest tests/unit/test_task_stream.py tests/integration/test_task_stream_replay.py tests/integration/test_generation.py tests/integration/test_tasks_stream.py -q`（流 append/read/游标/TTL、回放、非法游标、外部写入者 tail、DB 终态合成、Redis 失败回退、断连后回放）。
+- 配置：`STONE_TASK_STREAM_TTL_SECONDS=3600`、`STONE_TASK_STREAM_MAX_EVENTS=20000`、`STONE_TASK_STREAM_READ_BLOCK_MS=1000`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS=5`。
+- 边界：只接管读流，不恢复执行；aggregate 聚合流无父任务 id，仍需子任务找回；流超过保留期/MAXLEN 后回退状态流（无 token）；旧 worker 不写流。
 
 ---
 
@@ -1138,6 +1214,8 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 搜索 Tool/缓存：同用户二次命中、换用户 miss、关闭搜索不写 key、Redis 故障 fail-open、Web 缓存提示（第 2.25 部分）通过
 - [ ] 任务租约：迁移 0010、owner/lease/heartbeat、第二实例回收不误杀活跃任务、过期/NULL 任务失败、LeaseLost fencing、崩溃恢复（第 2.26 部分）通过
 - [ ] 编排跨 worker 取消：B 取消后 A 终止 ffmpeg、释放 video 槽、run/子视频 failed 且 stage=cancelled（第 2.27 部分）通过
+- [ ] 并发槽租约：ZSET 获取/心跳续期/崩溃 TTL 回收、跨 worker 上限与 429 细节、完成/取消后 ZCARD=0（第 2.28 部分）通过
+- [ ] SSE token 回放：id 帧、after/Last-Event-ID 游标、跨 worker 回放、非法游标 400、断连后 Web 自动续传不重复（第 2.29 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

@@ -21,6 +21,7 @@ from app.agents.video.tts import MockTTSProvider
 from app.auth.crypto import hash_password
 from app.auth.models import User
 from app.auth.service import AuthService
+from app.common.task_stream import TaskStreamStore
 from app.core.config import Settings
 from app.core.keys import load_keys
 from app.data_layer.service import DataLayerService
@@ -61,6 +62,10 @@ def settings(tmp_path) -> Settings:
             "generation_reconcile_on_startup": False,
             "task_maintenance_enabled": False,
             "task_lease_ttl_seconds": 3600,
+            "slot_lease_maintenance_enabled": False,
+            "slot_lease_ttl_seconds": 3600,
+            "task_stream_read_block_ms": 50,
+            "task_stream_status_check_seconds": 0.05,
         }
     )
 
@@ -94,9 +99,15 @@ async def env(app) -> AsyncIterator[TestEnv]:
         fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         settings = app.state.settings
         keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
+        task_stream = TaskStreamStore(
+            fake_redis,
+            ttl_seconds=settings.task_stream_ttl_seconds,
+            max_events=settings.task_stream_max_events,
+        )
 
         app.state.uow_factory = uow_factory
         app.state.redis = fake_redis
+        app.state.task_stream = task_stream
         app.state.data_layer = DataLayerService(uow_factory, app.state.event_bus, app.state.clock)
         app.state.auth_service = AuthService(
             settings, fake_redis, uow_factory, app.state.clock, keys
@@ -124,6 +135,7 @@ async def env(app) -> AsyncIterator[TestEnv]:
             registry=app.state.model_registry,
             llm_client=app.state.llm_client,
             clock=app.state.clock,
+            task_stream=task_stream,
         )
         fake_renderer = FakeVideoRenderer()
         app.state.video_renderer = fake_renderer

@@ -1,23 +1,31 @@
-"""Task status and status-stream endpoints (agent_task read-only view)."""
+"""Task status and token/status stream endpoints (agent_task read-only view)."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 
 from app.auth.deps import get_principal
+from app.common.deps import get_settings_dep, get_task_stream
+from app.common.errors import ValidationError
 from app.common.principal import Principal
 from app.common.schemas import CamelModel
 from app.common.sse import encode_sse, sse_response
+from app.common.task_stream import TaskStreamStore
+from app.core.config import Settings
 from app.data_layer.deps import get_data_layer
 from app.data_layer.service import DataLayerService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
 stream_router = APIRouter(prefix="/api/v1/stream", tags=["tasks"])
@@ -25,6 +33,10 @@ stream_router = APIRouter(prefix="/api/v1/stream", tags=["tasks"])
 STREAM_POLL_SECONDS = 1.0
 STREAM_PING_SECONDS = 15.0
 STREAM_MAX_SECONDS = 900.0
+
+TERMINAL_EVENTS = frozenset({"done", "error"})
+_TOKEN_STREAM_TYPES = frozenset({"research", "copywriting"})
+_CURSOR_PATTERN = re.compile(r"^\d+(-\d+)?$")
 
 
 class TaskOut(CamelModel):
@@ -45,6 +57,49 @@ def _task_progress(result: Any) -> int | None:
     if isinstance(value, int):
         return max(0, min(100, value))
     return None
+
+
+def _task_model(task: dict[str, Any]) -> str | None:
+    task_input = task.get("input")
+    if isinstance(task_input, dict):
+        model = task_input.get("model")
+        if isinstance(model, str) and model:
+            return model
+    result = task.get("result")
+    if isinstance(result, dict):
+        model = result.get("model")
+        if isinstance(model, str) and model:
+            return model
+    return None
+
+
+def _stream_meta(task_id: UUID, task: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "task_id": str(task_id),
+        "type": str(task.get("type") or "general"),
+        "status": str(task.get("status") or "queued"),
+    }
+    model = _task_model(task)
+    if model is not None:
+        payload["model"] = model
+    return payload
+
+
+def _parse_cursor(after: str | None, last_event_id: str | None) -> str:
+    raw = after if after is not None else last_event_id
+    if raw is None:
+        return "0-0"
+    value = raw.strip()
+    if not value:
+        return "0-0"
+    if not _CURSOR_PATTERN.fullmatch(value):
+        if after is not None:
+            raise ValidationError(
+                "Invalid stream cursor",
+                details={"after": after},
+            )
+        return "0-0"
+    return value if "-" in value else f"{value}-0"
 
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -83,19 +138,14 @@ async def _task_events(
     request: Request,
     principal: Principal,
     data_layer: DataLayerService,
+    *,
+    emit_meta: bool = True,
 ) -> AsyncIterator[str]:
     task = initial
     status = str(task.get("status") or "queued")
-    task_type = str(task.get("type") or "general")
 
-    yield encode_sse(
-        "meta",
-        {
-            "task_id": str(task_id),
-            "type": task_type,
-            "status": status,
-        },
-    )
+    if emit_meta:
+        yield encode_sse("meta", _stream_meta(task_id, task))
     terminal = _terminal_event(task_id, status, task.get("result"))
     if terminal is not None:
         yield terminal
@@ -190,18 +240,140 @@ async def _task_events(
         last_ping = time.monotonic()
 
 
+async def _stored_events(
+    task_id: UUID,
+    task: dict[str, Any],
+    request: Request,
+    principal: Principal,
+    data_layer: DataLayerService,
+    store: TaskStreamStore,
+    settings: Settings,
+    cursor: str,
+) -> AsyncIterator[str]:
+    """Replay stored token events and tail new ones, from any worker."""
+    yield encode_sse("meta", _stream_meta(task_id, task))
+
+    started = time.monotonic()
+    last_ping = time.monotonic()
+    last_status_check = time.monotonic()
+    while True:
+        if await request.is_disconnected():
+            return
+
+        now = time.monotonic()
+        if now - started >= STREAM_MAX_SECONDS:
+            yield encode_sse(
+                "error",
+                {
+                    "code": "stream_timeout",
+                    "message": "Task is still running; check /api/v1/tasks/{id}",
+                    "retryable": False,
+                },
+            )
+            return
+
+        try:
+            events = await store.read(
+                task_id,
+                after=cursor,
+                block_ms=settings.task_stream_read_block_ms,
+            )
+        except Exception:
+            logger.warning(
+                "task stream read failed; falling back to status polling",
+                extra={"task_id": str(task_id)},
+                exc_info=True,
+            )
+            async for frame in _task_events(
+                task_id,
+                task,
+                request,
+                principal,
+                data_layer,
+                emit_meta=False,
+            ):
+                yield frame
+            return
+
+        if events:
+            for event in events:
+                cursor = event.event_id
+                # The synthesized meta is always first; skip the stored copy.
+                if event.event == "meta":
+                    continue
+                yield encode_sse(event.event, event.data, event_id=event.event_id)
+                if event.event in TERMINAL_EVENTS:
+                    return
+            last_ping = time.monotonic()
+            continue
+
+        now = time.monotonic()
+        if now - last_ping >= settings.sse_ping_seconds:
+            yield encode_sse("ping", {})
+            last_ping = now
+
+        if now - last_status_check < settings.task_stream_status_check_seconds:
+            continue
+        last_status_check = now
+
+        try:
+            current = await data_layer.get(
+                "agent_task",
+                task_id,
+                principal.tenant_id,
+                principal.user_id,
+            )
+        except Exception:
+            yield encode_sse(
+                "error",
+                {
+                    "code": "task_unavailable",
+                    "message": "Unable to read task status",
+                    "retryable": True,
+                },
+            )
+            return
+
+        # A terminal event may have landed after the blocking read returned.
+        try:
+            tail = await store.read(task_id, after=cursor, block_ms=None)
+        except Exception:
+            tail = []
+        for event in tail:
+            cursor = event.event_id
+            if event.event == "meta":
+                continue
+            yield encode_sse(event.event, event.data, event_id=event.event_id)
+            if event.event in TERMINAL_EVENTS:
+                return
+
+        terminal = _terminal_event(
+            task_id,
+            str(current.get("status") or "queued"),
+            current.get("result"),
+        )
+        if terminal is not None:
+            yield terminal
+            return
+
+
 @stream_router.get("/{task_id}")
 async def stream_task(
     task_id: UUID,
     request: Request,
     principal: Annotated[Principal, Depends(get_principal)],
     data_layer: Annotated[DataLayerService, Depends(get_data_layer)],
+    store: Annotated[TaskStreamStore, Depends(get_task_stream)],
+    settings: Annotated[Settings, Depends(get_settings_dep)],
+    after: Annotated[str | None, Query()] = None,
 ) -> StreamingResponse:
-    """Stream task status changes (meta/status/ping/done/error).
+    """Replay generation token events when available, otherwise task status.
 
-    The task is checked before the stream opens so 404 / cross-user access
-    stays a normal JSON error. Tokens are not replayed; this is a progress
-    stream for asynchronous tasks.
+    ``research`` / ``copywriting`` tasks persist their SSE frames in a Redis
+    Stream. Passing ``?after=<stream-id>`` or the ``Last-Event-ID`` header
+    resumes strictly after that frame on any worker. Tasks without a stored
+    stream (video, orchestration, expired or legacy generation tasks) keep the
+    original status/progress polling behavior.
     """
     task = await data_layer.get(
         "agent_task",
@@ -209,4 +381,30 @@ async def stream_task(
         principal.tenant_id,
         principal.user_id,
     )
+    cursor = _parse_cursor(after, request.headers.get("last-event-id"))
+
+    try:
+        has_events = await store.has_events(task_id)
+    except Exception:
+        logger.warning(
+            "task stream lookup failed; falling back to status polling",
+            extra={"task_id": str(task_id)},
+            exc_info=True,
+        )
+        has_events = False
+
+    task_type = str(task.get("type") or "general")
+    if has_events or (cursor != "0-0" and task_type in _TOKEN_STREAM_TYPES):
+        return sse_response(
+            _stored_events(
+                task_id,
+                task,
+                request,
+                principal,
+                data_layer,
+                store,
+                settings,
+                cursor,
+            )
+        )
     return sse_response(_task_events(task_id, task, request, principal, data_layer))

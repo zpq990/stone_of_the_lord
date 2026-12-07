@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agents.copywriting.routes import router as copywriting_router
-from app.agents.generation import GenerationRunner
+from app.agents.generation import GenerationRunner, SlotLeaseHeartbeat
 from app.agents.research.routes import router as research_router
 from app.agents.sales.actions.pending import PendingActionStore
 from app.agents.sales.actions.planner import SalesActionPlanner
@@ -38,6 +38,7 @@ from app.auth.routes import router as auth_router
 from app.auth.service import AuthService
 from app.common.errors import AppError, app_error_handler, error_body, get_trace_id
 from app.common.idempotency import CachedReplay
+from app.common.task_stream import TaskStreamStore
 from app.common.tracing import TraceMiddleware
 from app.core.clock import SystemClock
 from app.core.config import Settings, get_settings
@@ -144,6 +145,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from redis.asyncio import Redis
 
         redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        task_stream = TaskStreamStore(
+            redis,
+            ttl_seconds=settings.task_stream_ttl_seconds,
+            max_events=settings.task_stream_max_events,
+        )
         storage = build_storage(settings)
         if isinstance(storage, MinioStorage):
             try:
@@ -180,6 +186,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     logger.warning("embedding warmup failed", exc_info=True)
 
             warmup_task = asyncio.create_task(_warmup())
+        slot_heartbeat: SlotLeaseHeartbeat | None = None
+        if settings.slot_lease_maintenance_enabled:
+            slot_heartbeat = SlotLeaseHeartbeat(
+                redis,
+                ttl_seconds=settings.slot_lease_ttl_seconds,
+                interval_seconds=settings.slot_lease_heartbeat_seconds,
+            )
+            await slot_heartbeat.start()
         generation_runner = GenerationRunner(
             settings=settings,
             redis=redis,
@@ -187,6 +201,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             registry=model_registry,
             llm_client=llm_client,
             clock=clock,
+            slot_heartbeat=slot_heartbeat,
+            task_stream=task_stream,
         )
         video_renderer = build_video_renderer(settings)
         tts_provider = build_tts_provider(settings)
@@ -200,6 +216,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             clock=clock,
             renderer=video_renderer,
             tts_provider=tts_provider,
+            slot_heartbeat=slot_heartbeat,
         )
         if not video_renderer.available:
             logger.warning("video renderer is unavailable; video job creation will return 503")
@@ -264,6 +281,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.session_factory = session_factory
         app.state.uow_factory = uow_factory
         app.state.redis = redis
+        app.state.task_stream = task_stream
         app.state.storage = storage
         app.state.event_bus = event_bus
         app.state.clock = clock
@@ -342,6 +360,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await orchestration_runner.shutdown()
             await video_job_runner.shutdown()
             await generation_runner.wait_idle()
+            if slot_heartbeat is not None:
+                await slot_heartbeat.close()
             if lease_heartbeat is not None:
                 await lease_heartbeat.close()
             await event_bus.close()

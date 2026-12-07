@@ -6317,7 +6317,7 @@
     },
     "/api/v1/stream/{task_id}": {
       "get": {
-        "description": "Stream task status changes (meta/status/ping/done/error).\n\nThe task is checked before the stream opens so 404 / cross-user access\nstays a normal JSON error. Tokens are not replayed; this is a progress\nstream for asynchronous tasks.",
+        "description": "Replay generation token events when available, otherwise task status.\n\n``research`` / ``copywriting`` tasks persist their SSE frames in a Redis\nStream. Passing ``?after=<stream-id>`` or the ``Last-Event-ID`` header\nresumes strictly after that frame on any worker. Tasks without a stored\nstream (video, orchestration, expired or legacy generation tasks) keep the\noriginal status/progress polling behavior.",
         "operationId": "stream_task_api_v1_stream__task_id__get",
         "parameters": [
           {
@@ -6328,6 +6328,22 @@
               "format": "uuid",
               "title": "Task Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
             }
           }
         ],

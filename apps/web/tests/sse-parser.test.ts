@@ -19,6 +19,20 @@ describe("createSseParser", () => {
     ).toEqual([{ event: "meta", data: { task_id: "t1" } }]);
   });
 
+  it("parses the SSE id field", () => {
+    const parser = createSseParser();
+    expect(
+      parser.push('id: 123-0\nevent: token\ndata: {"delta":"a"}\n\n'),
+    ).toEqual([{ event: "token", data: { delta: "a" }, id: "123-0" }]);
+  });
+
+  it("keeps the last id field in a frame", () => {
+    const parser = createSseParser();
+    expect(
+      parser.push('id: 1-0\nid: 2-0\nevent: token\ndata: {"delta":"a"}\n\n'),
+    ).toEqual([{ event: "token", data: { delta: "a" }, id: "2-0" }]);
+  });
+
   it("buffers frames split across chunks", () => {
     const parser = createSseParser();
     expect(parser.push('event: token\ndata: {"delta":"a"}')).toEqual([]);
