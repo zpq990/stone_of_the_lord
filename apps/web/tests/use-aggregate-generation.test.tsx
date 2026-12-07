@@ -53,6 +53,7 @@ describe("useAggregateGeneration", () => {
         stream_id: "research",
         task_id: "task-r",
         result_id: "result-r",
+        search_cache_hit: true,
       });
       yield event("stream_done", {
         stream_id: "copywriting",
@@ -96,6 +97,7 @@ describe("useAggregateGeneration", () => {
     expect(result.current.streams.research.text).toBe("调研");
     expect(result.current.streams.copywriting.text).toBe("文案");
     expect(result.current.streams.research.resultId).toBe("result-r");
+    expect(result.current.streams.research.searchCacheHit).toBe(true);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["research"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["copywriting"] });
   });

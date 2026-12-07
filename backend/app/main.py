@@ -68,7 +68,7 @@ from app.orchestration.run_service import OrchestrationService
 from app.retrieval.index import VectorIndexService
 from app.retrieval.routes import router as retrieval_router
 from app.retrieval.service import RetrievalService
-from app.tools.search.factory import build_search_provider
+from app.tools.search.factory import build_search_provider, build_search_tool
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model_registry = build_model_registry(settings)
         llm_client = build_llm_client(settings)
         search_provider = build_search_provider(settings)
+        search_tool = build_search_tool(settings, redis, provider=search_provider)
         embedding_provider = build_embedding_provider(settings)
         vector_index = (
             VectorIndexService(session_factory, embedding_provider)
@@ -270,6 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.model_registry = model_registry
         app.state.llm_client = llm_client
         app.state.search_provider = search_provider
+        app.state.search_tool = search_tool
         app.state.generation_runner = generation_runner
         app.state.video_renderer = video_renderer
         app.state.video_job_runner = video_job_runner

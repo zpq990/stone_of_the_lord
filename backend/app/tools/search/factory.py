@@ -6,11 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+from redis.asyncio import Redis
 
 from app.core.config import Settings
 from app.tools.search.base import SearchProvider
+from app.tools.search.cache import CachedSearchTool
 from app.tools.search.mock import MockSearchProvider, NullSearchProvider
 from app.tools.search.searxng import SearxngSearchProvider
+from app.tools.search.tool import ProviderSearchTool, SearchTool
 
 
 @dataclass(frozen=True)
@@ -61,4 +64,22 @@ def build_search_provider(settings: Settings) -> SearchProvider:
         base_url=config.base_url,
         engines=config.engines,
         timeout_seconds=config.timeout_seconds,
+    )
+
+
+def build_search_tool(
+    settings: Settings,
+    redis: Redis,
+    *,
+    provider: SearchProvider | None = None,
+) -> SearchTool:
+    resolved = provider or build_search_provider(settings)
+    return CachedSearchTool(
+        ProviderSearchTool(resolved),
+        redis,
+        namespace=f"{settings.env}:{settings.search_provider}",
+        enabled=settings.search_cache_enabled,
+        ttl_seconds=settings.search_cache_ttl_seconds,
+        empty_ttl_seconds=settings.search_cache_empty_ttl_seconds,
+        error_ttl_seconds=settings.search_cache_error_ttl_seconds,
     )

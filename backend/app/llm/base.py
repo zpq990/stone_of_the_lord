@@ -33,6 +33,7 @@ class PreparedGeneration:
     sources: list[dict[str, Any]] = field(default_factory=list)
     degraded: bool = False
     retrieval_degraded: bool = False
+    search_cache_hit: bool = False
 
 
 class LLMClient(Protocol):

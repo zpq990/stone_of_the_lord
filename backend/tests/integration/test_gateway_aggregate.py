@@ -526,7 +526,7 @@ async def test_aggregate_disconnect_keeps_children_running(
         None,
         data_layer=env.app.state.data_layer,
         runner=runner,
-        search=env.app.state.search_provider,
+        search=env.app.state.search_tool,
         retrieval=getattr(env.app.state, "retrieval", None),
         on_complete=on_complete,
     )

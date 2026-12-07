@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.21（Pillow 生成式数据卡片：编排新增 `imageSource=library|generate`；generate 时按客户资料生成封面 + 每位客户一张客户卡 + 汇总卡，竖屏 1080×1920，不读取图片素材，支持 TTS/字幕、忽略 AI 分镜）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片已落地**；LangChain/搜索缓存、队列/NATS 后置
+> 版本：v1.22（搜索 Tool 抽象 + 按用户 Redis 缓存：新增 `SearchTool` 协议与 `ProviderSearchTool`/`CachedSearchTool`，按 tenant/user、query、limit、engines 缓存搜索结果，SSE `done` 与任务结果增加 `search_cache_hit`，Web 展示缓存提示）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存已落地**；队列/NATS 后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -899,9 +899,9 @@ search_policy:
 
 - **部署**：docker-compose 增加 `searxng` 服务（仅内网），`settings.yml` 开启 JSON 输出（`search.formats: [html, json]`）。
 - **调用**：`GET http://searxng:8080/search?q=<query>&format=json&engines=google,bing,duckduckgo`；无 API key、无额度限制，由 SearXNG 聚合上游引擎。
-- **LangChain 接入**：封装为 LangChain Tool（`SearxSearchWrapper` 或自定义 `BaseTool`），在调研/文案的 LangGraph 节点中调用，返回统一 `{title, url, snippet}` 列表。
+- **Tool 封装**：`SearchTool` 协议（`name` / `description` / `args_schema` / `async ainvoke`）与 LangChain `BaseTool` 同形状，但不引入 `langchain-core`；`ProviderSearchTool` 把现有 `SearchProvider` 适配为统一 `{title, url, snippet}` 结果，M2 接 LangGraph 时加薄 `BaseTool` 适配器即可。
 - **降级**：SearXNG 不可用时该步骤降级为空结果，标注 `search_degraded`，调研/文案可基于已知数据继续生成。
-- **缓存与限流**：相同 query 结果缓存（Redis，TTL 可配）；对上游引擎保持礼貌频率，避免被封。
+- **缓存**：`CachedSearchTool` 按 `tenant/user + 规范化 query 哈希 + limit + engines` 缓存到 Redis（key 版本 `v1`，不存原 query）；成功 3600s、空结果 300s、上游失败 60s；Redis 异常 fail-open，不影响生成。缓存开关与 TTL 由 `STONE_SEARCH_CACHE_*` 配置；上游礼貌频率仍由 SearXNG 聚合层负责。
 - **扩展**：定义 `SearchProvider.search(query, top_k, engines)` 接口；后续新增 Serper/Tavily 只需实现适配器并在注册表登记，业务代码不改。
 
 **命名空间隔离 + 热更新**：
@@ -2041,9 +2041,10 @@ stone-agent/
 2.7 **v1.9 数据 → 视频跨 Agent 编排 ✅ 已完成（2026-12-03）**：多客户/多拜访记录取数 → 注入脚本 → 子视频异步渲染；独立 `orchestration_run/step`、聚合进度、失败归因、网关 intent=`orchestration`、编排 Web 页面与客户详情深链。
 2.8 **v1.10 编排可靠性 ✅ 已完成（2026-12-03）**：协作式取消（终止子 ffmpeg + 释放并发槽）、失败重试为新 run、瞬时子任务失败自动重试 1 次、Web 取消/重试入口与 `attempts` 展示。
 2.9 **v1.11 编排检索索引 ✅ 已完成（2026-12-03）**：`orchestration_run` 进入统一检索（brief + 客户/拜访摘要），网关 `query` 返回编排引用，`reindex_embeddings` 同步重建。
+2.10 **v1.22 搜索 Tool 与按用户缓存 ✅ 已完成（2026-12-07）**：`SearchTool` 协议 + `ProviderSearchTool` + `CachedSearchTool`；按 tenant/user 隔离缓存，成功/空/失败分级 TTL，Redis 故障 fail-open；SSE `done` 与任务结果增加 `search_cache_hit`，Web 展示缓存提示。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：LangChain Tool/搜索缓存、队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2059,7 +2060,7 @@ stone-agent/
 - [x] 通用约定：cursor 分页、幂等（Redis 24h）、错误信封、用户隔离
 - [x] SSE 协议：`meta/token/ping/done/error` 帧、`done` 前落库、断连语义、并发上限
 - [x] LLM：OpenCode Go 接入、模型注册表与默认模型、请求级 `model` 覆盖
-- [x] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、LangChain Tool 封装、降级与缓存（pgvector + fastembed 512 + keyword/vector/hybrid + 历史 RAG 已落地；LangChain Tool 封装、搜索缓存后置；真实 SearXNG 待有 Docker 的环境冒烟）
+- [x] 搜索：自建 SearXNG（JSON 输出、引擎聚合）、`SearchTool` 封装、降级与按用户 Redis 缓存（pgvector + fastembed 512 + keyword/vector/hybrid + 历史 RAG 已落地；Tool/缓存 v1.22 已落地；真实 SearXNG 待有 Docker 的环境冒烟）
 - [x] pgvector/统一检索：`embedding_doc` + HNSW 余弦、EventBus 异步索引、reindex 脚本、`POST /internal/retrieval/search`、调研/文案历史引用
 - [x] 鉴权契约：token 生命周期、API Key 生成/校验/作废/重生成、introspect 契约、scopes 枚举与授予规则
 - [x] 账号能力：管理员建号、登录、改密（无注册/找回）
@@ -2305,4 +2306,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.21）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选与 Pillow 数据卡片已实现并验收，下一步为 LangChain/搜索缓存与队列能力。*
+*本文档为整合版架构与详细设计稿（v1.22）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存已实现并验收，下一步为队列/NATS 与 LangGraph。*

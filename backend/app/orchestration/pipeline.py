@@ -52,7 +52,7 @@ from app.orchestration.run_schemas import OrchestrationRunCreate
 from app.orchestration.run_service import OrchestrationService
 from app.orchestration.schemas import DispatchRequest
 from app.retrieval.service import RetrievalService
-from app.tools.search.base import SearchProvider
+from app.tools.search.tool import SearchTool
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,7 @@ class GatewayPipeline:
         *,
         data_layer: DataLayerService,
         runner: GenerationRunner,
-        search: SearchProvider,
+        search: SearchTool,
         retrieval: RetrievalService | None,
         video_runner: VideoJobRunner | None = None,
         orchestration_service: OrchestrationService | None = None,
@@ -232,7 +232,7 @@ class GatewayPipeline:
         trace_id: str | None,
         data_layer: DataLayerService,
         runner: GenerationRunner,
-        search: SearchProvider,
+        search: SearchTool,
         retrieval: RetrievalService | None,
         on_complete: CompleteCallback | None,
     ) -> DispatchOutcome:
@@ -468,7 +468,7 @@ class GatewayPipeline:
         trace_id: str | None,
         data_layer: DataLayerService,
         runner: GenerationRunner,
-        search: SearchProvider,
+        search: SearchTool,
         retrieval: RetrievalService | None,
         video_runner: VideoJobRunner | None,
         orchestration_service: OrchestrationService | None,
@@ -538,7 +538,7 @@ class GatewayPipeline:
         trace_id: str | None,
         data_layer: DataLayerService,
         runner: GenerationRunner,
-        search: SearchProvider,
+        search: SearchTool,
         retrieval: RetrievalService | None,
         breaker: CircuitBreaker,
         on_complete: CompleteCallback | None,
@@ -573,7 +573,7 @@ class GatewayPipeline:
         trace_id: str | None,
         data_layer: DataLayerService,
         runner: GenerationRunner,
-        search: SearchProvider,
+        search: SearchTool,
         retrieval: RetrievalService | None,
         breaker: CircuitBreaker,
         on_complete: CompleteCallback | None,

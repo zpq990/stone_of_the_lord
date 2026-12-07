@@ -232,7 +232,11 @@ class GenerationRunner:
                     principal.tenant_id,
                     principal.user_id,
                     status="completed",
-                    result={"resultId": result_id, "model": model.alias},
+                    result={
+                        "resultId": result_id,
+                        "model": model.alias,
+                        "searchCacheHit": prepared.search_cache_hit,
+                    },
                     trace_id=trace_id,
                 )
                 if not state["consumer_closed"]:
@@ -245,6 +249,7 @@ class GenerationRunner:
                                 "finish_reason": "stop",
                                 "search_degraded": prepared.degraded,
                                 "retrieval_degraded": prepared.retrieval_degraded,
+                                "search_cache_hit": prepared.search_cache_hit,
                             },
                         )
                     )

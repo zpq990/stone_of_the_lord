@@ -19,7 +19,7 @@ from app.core.config import Settings
 from app.data_layer.service import DataLayerService
 from app.llm.base import ModelInfo, PreparedGeneration
 from app.retrieval.service import RetrievalResult, RetrievalService
-from app.tools.search.base import SearchProvider, SearchResult, SearchUnavailable
+from app.tools.search.tool import SearchArgs, SearchOutcome, SearchScope, SearchTool
 
 
 class ResearchService:
@@ -28,7 +28,7 @@ class ResearchService:
         *,
         settings: Settings,
         data_layer: DataLayerService,
-        search: SearchProvider,
+        search: SearchTool,
         runner: GenerationRunner,
         retrieval: RetrievalService | None = None,
     ) -> None:
@@ -56,18 +56,20 @@ class ResearchService:
             slot = await self.runner.acquire_slot(principal)
 
         async def prepare() -> PreparedGeneration:
-            async def search_web() -> tuple[list[SearchResult], bool]:
+            async def search_web() -> SearchOutcome:
                 if not request.use_search:
-                    return [], True
-                try:
-                    results = await self.search.search(
-                        request.topic,
+                    return SearchOutcome(results=(), degraded=True)
+                return await self.search.ainvoke(
+                    SearchArgs(
+                        query=request.topic,
                         limit=self.settings.search_limit,
                         engines=self.settings.search_engine_list,
-                    )
-                    return results, not results
-                except SearchUnavailable:
-                    return [], True
+                    ),
+                    scope=SearchScope(
+                        tenant_id=principal.tenant_id,
+                        user_id=principal.user_id,
+                    ),
+                )
 
             async def search_history() -> RetrievalResult:
                 if not self.settings.retrieval_enabled or self.retrieval is None:
@@ -87,10 +89,12 @@ class ResearchService:
                 except Exception:
                     return RetrievalResult(hits=[], degraded=True)
 
-            (results, degraded), history_result = await asyncio.gather(
+            search_outcome, history_result = await asyncio.gather(
                 search_web(),
                 search_history(),
             )
+            results = list(search_outcome.results)
+            degraded = search_outcome.degraded or not results
             history_refs = [
                 {
                     "title": hit.title,
@@ -130,6 +134,7 @@ class ResearchService:
                 sources=sources,
                 degraded=degraded,
                 retrieval_degraded=history_result.degraded,
+                search_cache_hit=search_outcome.cache_hit,
             )
 
         async def persist(text: str, prepared: PreparedGeneration) -> dict[str, Any]:

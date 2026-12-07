@@ -155,6 +155,7 @@ export function GenerationOutput({
     resultId,
     searchDegraded,
     retrievalDegraded,
+    searchCacheHit,
     error,
     background,
   } = state;
@@ -239,6 +240,12 @@ export function GenerationOutput({
         {searchDegraded ? (
           <p className="text-xs text-muted-foreground">
             本次未使用搜索或搜索无结果，内容基于模型知识生成。
+          </p>
+        ) : null}
+
+        {searchCacheHit && !searchDegraded ? (
+          <p className="text-xs text-muted-foreground">
+            本次搜索结果来自缓存，信息时效以来源页面为准。
           </p>
         ) : null}
 

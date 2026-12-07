@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.21）。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.22）。
 - 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**。
-- **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -867,6 +867,40 @@ ffprobe -v error -show_entries stream=codec_name,width,height:format=duration -o
 - 迁移：`uv run alembic upgrade head` 应执行 `0009_video_task_cards`；`alembic check` 无 diff。
 - 边界：卡片只含姓名/公司/职位/标签/拜访日期、结果与摘要，不含手机号/微信/邮箱/地址；不做图片生成以外的视觉理解；卡片模式与素材库图片互斥；最多 10 张（封面+汇总占 2 张），超出时只生成前几位客户卡；卡片模式忽略 storyboard；字体缺失会失败任务而不是输出豆腐块。
 
+### 2.25 搜索 Tool 与按用户缓存（v1.22）
+
+> 前置：Redis 可用；真实 SearXNG 可选。无 Docker/SearXNG 时用 `STONE_SEARCH_PROVIDER=mock` 验证缓存链路，真实搜索冒烟在结果中注明跳过。
+
+```bash
+# 0. 无需迁移；确认没有待生成迁移
+cd backend && uv run alembic check
+
+# 1. 同一用户同一主题连续两次调研（mock LLM/search 即可）
+curl -sN -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"v1.22 search cache smoke"}'
+# 预期：第一次 done.search_cache_hit=false；第二次同请求 done.search_cache_hit=true
+
+# 2. Redis key 与隐私
+/d/env/redis/redis-cli.exe --scan --pattern 'search:cache:v1:*'
+/d/env/redis/redis-cli.exe TTL <key>
+# 预期：key 含 tenant/user 与 SHA-256，不含原 topic；成功结果 TTL 约 3600s
+
+# 3. 用户隔离
+# 换另一个账号同 topic：done.search_cache_hit=false，key 数量 +1
+
+# 4. 关闭搜索
+# 请求加 "useSearch":false：done.search_degraded=true、done.search_cache_hit=false，key 数量不变
+
+# 5. 配置与故障
+# STONE_SEARCH_CACHE_ENABLED=false：每次都调用 provider，不写 key
+# Redis 不可用：生成继续（fail-open），日志 warning 不含 query
+```
+
+- 自动化：`uv run pytest tests/unit/test_search_tool.py tests/integration/test_search_cache.py -q`。
+- 边界：成功 3600s、空结果 300s、上游失败 60s；缓存 key 含 tenant/user；query 只以 SHA-256 进入 key；无 single-flight，并发 miss 可能重复调用一次。
+- Web：同一用户同主题第二次生成后，结果区出现“本次搜索结果来自缓存，信息时效以来源页面为准。”；关闭搜索或降级时不显示。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -974,6 +1008,9 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 72 | 卡片模式开启 TTS + 字幕 | 成片 1080×1920，三张卡片按语音时长均分切换；字幕在底部、不遮挡右上角页码/日期 |
 | 73 | 卡片模式选 10 位客户 | 清单最多 10 张（封面+8 客户卡+汇总），出现“客户较多，仅前几位生成客户卡”提示 |
 | 74 | 从子视频详情查看 | 显示“生成数据卡片”徽章、卡片清单与卡片数量；不显示图片素材区 |
+| 75 | 同一账号同一调研主题连续生成两次（开启搜索） | 第二次完成后出现“本次搜索结果来自缓存，信息时效以来源页面为准。”；第一次不出现 |
+| 76 | 勾掉“使用搜索增强”后生成 | 只出现“本次未使用搜索或搜索无结果…”；不出现缓存提示 |
+| 77 | 换另一个账号生成同一主题 | 不出现缓存提示（缓存按 tenant/user 隔离） |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -1003,6 +1040,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 字幕时间戳/AI 分镜：TTS 句级时间戳、镜头覆盖与图片分配、仅分镜/上传音频/LLM 降级、编排透传/重试（第 2.22 部分）通过
 - [ ] 素材语义挑选：空图自动补齐、部分补齐顺序、LLM 回退、空库 400、用户隔离、编排/网关透传（第 2.23 部分）通过
 - [ ] Pillow 数据卡片：generate 卡片清单/顺序/截断、1080×1920 成片、TTS+字幕不压页脚、图片互斥 400、字体缺失失败（第 2.24 部分）通过
+- [ ] 搜索 Tool/缓存：同用户二次命中、换用户 miss、关闭搜索不写 key、Redis 故障 fail-open、Web 缓存提示（第 2.25 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

@@ -111,6 +111,10 @@ class Settings(BaseSettings):
     search_engines: str = "google,bing,duckduckgo"
     search_timeout_seconds: float = 10.0
     search_limit: int = 5
+    search_cache_enabled: bool = True
+    search_cache_ttl_seconds: int = Field(default=3600, gt=0)
+    search_cache_empty_ttl_seconds: int = Field(default=300, gt=0)
+    search_cache_error_ttl_seconds: int = Field(default=60, gt=0)
     search_sources_path: Path = ROOT_DIR / "config" / "registry" / "search_sources.yaml"
 
     # Generation / SSE

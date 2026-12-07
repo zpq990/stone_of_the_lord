@@ -33,7 +33,7 @@ def get_research_service(request: Request) -> ResearchService:
     return ResearchService(
         settings=request.app.state.settings,
         data_layer=request.app.state.data_layer,
-        search=request.app.state.search_provider,
+        search=request.app.state.search_tool,
         runner=request.app.state.generation_runner,
         retrieval=getattr(request.app.state, "retrieval", None),
     )

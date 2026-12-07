@@ -82,7 +82,7 @@ async def dispatch(
         trace_id,
         data_layer=request.app.state.data_layer,
         runner=request.app.state.generation_runner,
-        search=request.app.state.search_provider,
+        search=request.app.state.search_tool,
         retrieval=getattr(request.app.state, "retrieval", None),
         video_runner=getattr(request.app.state, "video_job_runner", None),
         orchestration_service=getattr(request.app.state, "orchestration_service", None),

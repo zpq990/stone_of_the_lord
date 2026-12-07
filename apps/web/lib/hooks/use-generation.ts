@@ -38,6 +38,7 @@ export interface GenerationState {
   resultId?: string;
   searchDegraded?: boolean;
   retrievalDegraded?: boolean;
+  searchCacheHit?: boolean;
   error: GenerationError | null;
   background: boolean;
   backgroundResultId?: string;
@@ -252,6 +253,7 @@ export function useGeneration(intent: GenerationIntent) {
               result_id?: string;
               search_degraded?: boolean;
               retrieval_degraded?: boolean;
+              search_cache_hit?: boolean;
             } | null;
             clearFlushTimer();
             setState((current) => ({
@@ -261,6 +263,7 @@ export function useGeneration(intent: GenerationIntent) {
               resultId: done?.result_id,
               searchDegraded: Boolean(done?.search_degraded),
               retrievalDegraded: Boolean(done?.retrieval_degraded),
+              searchCacheHit: Boolean(done?.search_cache_hit),
               meta: {
                 ...current.meta,
                 taskId: done?.task_id ?? current.meta.taskId,

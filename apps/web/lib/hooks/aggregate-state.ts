@@ -26,6 +26,7 @@ export interface AggregateStreamState {
   error?: AggregateStreamError;
   searchDegraded?: boolean;
   retrievalDegraded?: boolean;
+  searchCacheHit?: boolean;
 }
 
 export interface AggregateState {
@@ -157,6 +158,7 @@ export function reduceAggregateEvent(
       resultId: asString(payload.result_id) ?? stream.resultId,
       searchDegraded: Boolean(payload.search_degraded),
       retrievalDegraded: Boolean(payload.retrieval_degraded),
+      searchCacheHit: Boolean(payload.search_cache_hit),
     });
   }
 

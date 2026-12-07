@@ -31,6 +31,7 @@ from app.main import create_app
 from app.orchestration.run_runner import OrchestrationRunner
 from app.orchestration.run_service import OrchestrationService
 from app.retrieval.service import RetrievalService
+from app.tools.search.factory import build_search_tool
 from app.tools.search.mock import MockSearchProvider
 from tests.fakes.video import FakeVideoRenderer
 
@@ -99,6 +100,9 @@ async def env(app) -> AsyncIterator[TestEnv]:
         )
         app.state.llm_client = MockLLMClient()
         app.state.search_provider = MockSearchProvider()
+        app.state.search_tool = build_search_tool(
+            settings, fake_redis, provider=app.state.search_provider
+        )
         app.state.sales_action_service = SalesActionService(
             planner=SalesActionPlanner(
                 llm_client=app.state.llm_client,
