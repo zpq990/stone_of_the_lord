@@ -10,7 +10,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from app.agents.video.materials import filter_candidates
-from app.agents.video.runner import VideoJobRunner
+from app.agents.video.runner import CANCELLED_MESSAGE, VideoJobRunner
 from app.agents.video.schemas import (
     CardPlanOut,
     ImageSelectionOut,
@@ -24,6 +24,7 @@ from app.agents.video.schemas import (
     VideoJobPage,
 )
 from app.agents.video.types import ResolvedInputs, ResolvedMaterial
+from app.common import metrics
 from app.common.errors import (
     Conflict,
     NotFound,
@@ -105,9 +106,18 @@ class VideoService:
             "video_task", job_id, principal.tenant_id, principal.user_id
         )
         if row.get("status") not in _ACTIVE_JOB_STATUSES:
+            metrics.TASK_CANCEL_REQUESTS.labels(type="video", result="conflict").inc()
             raise Conflict("Only active video jobs can be cancelled")
 
-        await self.runner.cancel(principal, job_id)
+        started = time.monotonic()
+        try:
+            local = await self.runner.cancel(principal, job_id)
+        except Exception:
+            metrics.TASK_CANCEL_REQUESTS.labels(type="video", result="unavailable").inc()
+            raise
+        metrics.TASK_CANCEL_REQUESTS.labels(
+            type="video", result="local" if local else "signaled"
+        ).inc()
 
         deadline = time.monotonic() + self.settings.cancellation_wait_seconds
         while row.get("status") in _ACTIVE_JOB_STATUSES:
@@ -117,6 +127,14 @@ class VideoService:
             row = await self.data_layer.get(
                 "video_task", job_id, principal.tenant_id, principal.user_id
             )
+        metrics.TASK_CANCEL_WAIT.labels(type="video").observe(time.monotonic() - started)
+        if row.get("status") in _ACTIVE_JOB_STATUSES:
+            outcome = "timeout"
+        elif row.get("error") == CANCELLED_MESSAGE:
+            outcome = "confirmed"
+        else:
+            outcome = "finished_other"
+        metrics.TASK_CANCEL_OUTCOMES.labels(type="video", outcome=outcome).inc()
         return self._to_out(row)
 
     async def resolve_inputs(self, principal: Principal, request: VideoJobCreate) -> ResolvedInputs:

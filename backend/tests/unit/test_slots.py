@@ -14,6 +14,7 @@ from app.agents.generation import (
     generation_slot_key,
     video_slot_key,
 )
+from app.common import metrics
 from app.common.errors import RateLimited
 from app.core.config import Settings
 
@@ -141,5 +142,77 @@ async def test_heartbeat_does_not_revive_removed_member() -> None:
         await redis.zrem("gen:test", slots[0].member)
         await heartbeat.beat()
         assert await redis.zcard("gen:test") == 0
+    finally:
+        await redis.aclose()
+
+
+def _sample(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+async def test_slot_metrics_track_acquire_limit_and_release() -> None:
+    redis = await _redis()
+    try:
+        acquired = _sample("stone_slot_acquire_total", resource="generation", result="acquired")
+        limited = _sample("stone_slot_acquire_total", resource="generation", result="limited")
+        active = _sample("stone_slot_leases_active", resource="generation")
+
+        slots = await acquire_generation_slots(
+            redis, key="gen:metrics", limit=1, count=1, ttl_seconds=30
+        )
+        assert _sample("stone_slot_acquire_total", resource="generation", result="acquired") == (
+            acquired + 1
+        )
+        assert _sample("stone_slot_leases_active", resource="generation") == active + 1
+
+        with pytest.raises(RateLimited):
+            await acquire_generation_slots(
+                redis, key="gen:metrics", limit=1, count=1, ttl_seconds=30
+            )
+        assert _sample("stone_slot_acquire_total", resource="generation", result="limited") == (
+            limited + 1
+        )
+
+        await slots[0].release()
+        await slots[0].release()
+        assert _sample("stone_slot_leases_active", resource="generation") == active
+    finally:
+        await redis.aclose()
+
+
+async def test_video_slot_metrics_use_video_resource_label() -> None:
+    redis = await _redis()
+    try:
+        before = _sample("stone_slot_leases_active", resource="video")
+        slots = await acquire_generation_slots(
+            redis,
+            key="video:metrics",
+            limit=1,
+            count=1,
+            ttl_seconds=30,
+            resource="video",
+        )
+        assert _sample("stone_slot_leases_active", resource="video") == before + 1
+        await slots[0].release()
+        assert _sample("stone_slot_leases_active", resource="video") == before
+    finally:
+        await redis.aclose()
+
+
+async def test_slot_acquire_counter_counts_requests_not_slots() -> None:
+    redis = await _redis()
+    try:
+        acquired = _sample("stone_slot_acquire_total", resource="generation", result="acquired")
+        active = _sample("stone_slot_leases_active", resource="generation")
+        slots = await acquire_generation_slots(
+            redis, key="gen:metrics-count", limit=5, count=2, ttl_seconds=30
+        )
+        assert _sample("stone_slot_acquire_total", resource="generation", result="acquired") == (
+            acquired + 1
+        )
+        assert _sample("stone_slot_leases_active", resource="generation") == active + 2
+        for slot in slots:
+            await slot.release()
+        assert _sample("stone_slot_leases_active", resource="generation") == active
     finally:
         await redis.aclose()

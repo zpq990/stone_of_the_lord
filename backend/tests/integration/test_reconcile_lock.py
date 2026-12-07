@@ -4,7 +4,15 @@ import asyncio
 import random
 from typing import Any
 
+from app.common import metrics
 from app.data_layer import task_maintenance
+
+
+def _sample(result: str) -> float:
+    return (
+        metrics.REGISTRY.get_sample_value("stone_task_reconcile_cycles_total", {"result": result})
+        or 0.0
+    )
 
 
 def test_next_delay_stays_within_jitter_bounds() -> None:
@@ -38,14 +46,18 @@ async def test_reconcile_cycle_skips_when_lock_held(env: Any, monkeypatch: Any) 
     monkeypatch.setattr(task_maintenance, "reconcile_stale_tasks", fake_reconcile)
     engine = env.app.state.engine
     uow_factory = env.app.state.uow_factory
+    skipped_before = _sample("skipped")
+    executed_before = _sample("executed")
 
     async with task_maintenance.reconciliation_lock(engine) as acquired:
         assert acquired is True
         assert await task_maintenance.run_reconcile_cycle(engine, uow_factory) is None
 
     assert calls == 0
+    assert _sample("skipped") == skipped_before + 1
     assert await task_maintenance.run_reconcile_cycle(engine, uow_factory) == 3
     assert calls == 1
+    assert _sample("executed") == executed_before + 1
 
 
 async def test_reconcile_cycles_run_serially(env: Any, monkeypatch: Any) -> None:
@@ -90,9 +102,11 @@ async def test_reconcile_cycle_fails_open_when_lock_errors(env: Any, monkeypatch
 
     monkeypatch.setattr(task_maintenance, "reconcile_stale_tasks", fake_reconcile)
     monkeypatch.setattr(task_maintenance, "reconciliation_lock", lambda engine: FailingLock())
+    lock_error_before = _sample("lock_error")
 
     result = await task_maintenance.run_reconcile_cycle(
         env.app.state.engine, env.app.state.uow_factory
     )
     assert result == 5
     assert calls == 1
+    assert _sample("lock_error") == lock_error_before + 1

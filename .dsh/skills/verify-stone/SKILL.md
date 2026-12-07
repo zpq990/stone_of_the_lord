@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.33）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.34）；风险与已知问题见 `docs/风险与已知问题.md`。
 - 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**。
-- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、多 worker 压测与取消/槽位指标；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/主从故障演练、剩余 P1/P2 指标（心跳延迟、熔断/NATS/深研/缓存、网关 HTTP）；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -163,8 +163,9 @@ cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
 | 步骤 | 操作 | 预期 |
 |---|---|---|
 | 1 | `GET /health` | `200 {"status":"ok","version":"0.1.0"}` |
-| 2 | `GET /ready` | `200 {"status":"ok","checks":{"db":true,"redis":true,"storage":true}}` |
-| 3 | 未知路径 | `404 {"code":"not_found","trace_id":"..."}`，响应头有 `X-Trace-Id` |
+| 2 | `GET /ready` | `200 {"status":"ok","checks":{"db":true,"redis":true,"storage":true,"event_bus":true}}` |
+| 3 | `GET /metrics` | `200 text/plain`，含 `stone_app_info`、`stone_db_pool_connections`、槽位/租约/回收/取消指标；`STONE_METRICS_ENABLED=false` 时 404 |
+| 4 | 未知路径 | `404 {"code":"not_found","trace_id":"..."}`，响应头有 `X-Trace-Id` |
 
 ### 2.3 认证链路
 
@@ -1325,6 +1326,60 @@ curl -s -X POST http://127.0.0.1:9561/api/v1/agents/video/jobs/<jobId>/cancel \
 - 生成取消：`POST /api/v1/tasks/{task_id}/cancel` 仅接受 `research`/`copywriting`；Web 在“已停止接收”后显示“取消后台生成”，failed+`result.error=cancelled` 收敛为已取消状态。
 - 边界：依赖 Redis（不可用时端点 503，任务继续运行）；协作式延迟 = poll 间隔 + owner 存活；终态仍为 `failed`；aggregate 取消 UI 未做；不可取消的同步阻塞段仍可能延迟退出。mock LLM 通常瞬间完成，真实双 worker 生成取消冒烟不做硬性要求，由集成测试覆盖。
 
+### 2.37 Prometheus 指标与多 worker 压测（v1.34）
+
+> 前置：真实 PostgreSQL/Redis；两个本机 uvicorn 进程（9560/9561）共享同一 DB/Redis，`STONE_INSTANCE_ID` 必须不同，指标保持开启。mock LLM 的 `STONE_LLM_MOCK_DELAY_SECONDS` 需明显大于取消延迟，否则取消会全部命中终态；每用户槽位上限需 ≥ 压测并发。
+
+```bash
+# 1. 单测 + 集成（指标渲染/端点/重复 create_app/DB 池、槽位/租约/回收/取消计数）
+cd backend
+uv run pytest tests/unit/test_metrics.py tests/unit/test_slots.py \
+  tests/integration/test_task_leases.py tests/integration/test_reconcile_lock.py \
+  tests/integration/test_generation_cancel.py tests/integration/test_video_cancel.py -q
+# 预期：33 passed
+
+# 2. 启动两个实例（真实 DB/Redis；mock LLM 慢 token；检索/搜索关闭）
+cd backend
+STONE_LLM_PROVIDER=mock STONE_LLM_MOCK_DELAY_SECONDS=0.1 \
+STONE_GENERATION_MAX_CONCURRENT=8 STONE_RATE_LIMIT_AUTH_PER_MIN=600 \
+STONE_SEARCH_PROVIDER=none STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+STONE_RETRIEVAL_ENABLED=false \
+STONE_TASK_LEASE_HEARTBEAT_SECONDS=5 STONE_TASK_LEASE_TTL_SECONDS=30 \
+STONE_SLOT_LEASE_HEARTBEAT_SECONDS=5 STONE_SLOT_LEASE_TTL_SECONDS=30 \
+STONE_TASK_RECONCILE_INTERVAL_SECONDS=10 STONE_INSTANCE_ID=load-a \
+  uv run uvicorn app.main:app --port 9560 --workers 1 &
+STONE_LLM_PROVIDER=mock STONE_LLM_MOCK_DELAY_SECONDS=0.1 \
+STONE_GENERATION_MAX_CONCURRENT=8 STONE_RATE_LIMIT_AUTH_PER_MIN=600 \
+STONE_SEARCH_PROVIDER=none STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+STONE_RETRIEVAL_ENABLED=false \
+STONE_TASK_LEASE_HEARTBEAT_SECONDS=5 STONE_TASK_LEASE_TTL_SECONDS=30 \
+STONE_SLOT_LEASE_HEARTBEAT_SECONDS=5 STONE_SLOT_LEASE_TTL_SECONDS=30 \
+STONE_TASK_RECONCILE_INTERVAL_SECONDS=10 STONE_INSTANCE_ID=load-b \
+  uv run uvicorn app.main:app --port 9561 --workers 1 &
+# 预期：两侧 /ready 均 200；/metrics 含 stone_app_info{instance="load-a|load-b"}
+
+# 3. 压测（24 任务、6 并发、25% 跨实例取消）
+cd backend
+uv run python -m scripts.loadtest_multiworker \
+  --base-urls http://127.0.0.1:9560,http://127.0.0.1:9561 \
+  --username <user> --password <pass> \
+  --tasks 24 --concurrency 6 --cancel-ratio 0.25 --cancel-delay-seconds 0.2
+# 预期：verdict OK；counts completed 18 / cancelled 6；cancels confirmed 6；
+#       两侧 final_slots generation=0、lease_lost 为空、cancel_observed 各 3；
+#       wall≈3.8s、p50≈1s；slot_acquire acquired 各 12；lease_renewed 有增量
+# 可选：--json 输出机器可读摘要；--scrape-interval 0.2 提高 DB 池采样密度
+
+# 4. 回收演练（压测运行中 kill 一个实例）
+#    另开终端：kill 9560 的 uvicorn，然后重新以 --allow-unreachable 跑一次；
+#    约 lease TTL(30s)+回收间隔(10s) 后，9561 的 /metrics 出现
+#    stone_task_reconcile_recovered_total{kind="generation"} > 0，
+#    对应 agent_task.status=failed、result.error=lease_expired（DB 核对）。
+```
+
+- 指标范围：租约续期/心跳失败/`LeaseLost`、回收 cycle/耗时/恢复行数、槽位活跃/获取请求结果/续租失败、取消请求/终态/跨 worker 消费/等待耗时、DB 池状态、实例标识；全部 `stone_` 前缀。
+- 端点：`GET /metrics` 与 `/health` 一样不鉴权、`include_in_schema=False`（不进 OpenAPI/前端契约）；`STONE_METRICS_ENABLED=false` 时 404。
+- 边界：指标为**进程内**，部署须一端口一 uvicorn 进程并逐实例抓取；`uvicorn --workers N` 共享端口时抓取会随机命中不同 worker，计数器抖动，不支持聚合。压测依赖同一套 JWT 密钥、共享 DB/Redis、唯一 `STONE_INSTANCE_ID`；脚本不负责启动/杀 worker。`STONE_LLM_MOCK_DELAY_SECONDS` 仅用于 mock provider 的节奏控制（默认 0）。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1445,7 +1500,8 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 ## 4. 提交前检查清单（每次 commit 前过一遍）
 
 - [ ] 前置：`.env` 指向独立库，密钥文件未入库
-- [ ] 服务启动：`/health`、`/ready` 三项正常
+- [ ] 服务启动：`/health`、`/ready`（db/redis/storage/event_bus）正常，`/metrics` 可抓取
+- [ ] Prometheus 指标与多 worker 压测：`/metrics` 指标族、双实例压测 `verdict OK`、跨实例取消 observed、kill 后回收 `lease_expired`（第 2.37 部分）通过
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧

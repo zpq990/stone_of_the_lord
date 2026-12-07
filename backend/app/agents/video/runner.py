@@ -65,6 +65,7 @@ from app.agents.video.subtitles import (
 )
 from app.agents.video.tts import TTSError, TTSProvider
 from app.agents.video.types import ResolvedInputs, ResolvedMaterial, SpeechBoundary
+from app.common import metrics
 from app.common.cancellation import CancellationStore
 from app.common.errors import AppError, LeaseLost, ServiceUnavailable
 from app.common.ids import new_uuid7
@@ -82,6 +83,8 @@ from app.llm.base import LLMClient, ModelInfo
 from app.llm.registry import ModelRegistry
 
 logger = logging.getLogger(__name__)
+
+CANCELLED_MESSAGE = "Video task cancelled"
 
 _PROGRESS_MIN_DELTA = 5
 _PROGRESS_MIN_SECONDS = 2.0
@@ -168,6 +171,7 @@ class VideoJobRunner:
             limit=self.settings.video_max_concurrent,
             ttl_seconds=self.settings.slot_lease_ttl_seconds,
             heartbeat=self.slot_heartbeat,
+            resource="video",
         )
         if self._shutting_down:
             await slot.release()
@@ -797,9 +801,7 @@ class VideoJobRunner:
                 expected=self._lease_expected(),
             )
         except asyncio.CancelledError:
-            await self._fail(
-                principal, job_id, task_id, "cancelled", "Video task cancelled", trace_id
-            )
+            await self._fail(principal, job_id, task_id, "cancelled", CANCELLED_MESSAGE, trace_id)
             raise
         except VideoRenderError as exc:
             await self._fail(principal, job_id, task_id, exc.code, exc.message, trace_id)
@@ -1193,6 +1195,7 @@ class VideoJobRunner:
                 requested = False
 
             if requested:
+                metrics.TASK_CANCEL_OBSERVED.labels(type="video").inc()
                 try:
                     await self.cancellation.clear(task_id)
                 except Exception:

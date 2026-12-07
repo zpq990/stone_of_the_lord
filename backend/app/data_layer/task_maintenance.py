@@ -12,6 +12,7 @@ from typing import Protocol
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.common import metrics
 from app.data_layer.generation_maintenance import reconcile_stale_generation_tasks
 from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
 from app.data_layer.video_maintenance import reconcile_stale_video_jobs
@@ -89,11 +90,16 @@ async def run_reconcile_cycle(
             acquired = await stack.enter_async_context(reconciliation_lock(engine))
         except Exception:
             logger.warning("reconciliation lock unavailable; running unlocked", exc_info=True)
-            return await reconcile_stale_tasks(uow_factory)
+            metrics.TASK_RECONCILE_CYCLES.labels(result="lock_error").inc()
+            with metrics.TASK_RECONCILE_DURATION.time():
+                return await reconcile_stale_tasks(uow_factory)
         if not acquired:
             logger.debug("task reconciliation skipped; another worker holds the lock")
+            metrics.TASK_RECONCILE_CYCLES.labels(result="skipped").inc()
             return None
-        return await reconcile_stale_tasks(uow_factory)
+        metrics.TASK_RECONCILE_CYCLES.labels(result="executed").inc()
+        with metrics.TASK_RECONCILE_DURATION.time():
+            return await reconcile_stale_tasks(uow_factory)
 
 
 async def task_reconcile_loop(

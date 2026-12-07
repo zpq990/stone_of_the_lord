@@ -1,0 +1,79 @@
+"""Unit tests for the Prometheus metrics surface."""
+
+from __future__ import annotations
+
+import httpx
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.common import metrics
+from app.main import create_app
+
+_STATIC_FAMILIES = (
+    "stone_task_lease_renewed_total",
+    "stone_task_lease_heartbeat_failures_total",
+    "stone_task_lease_lost_total",
+    "stone_task_reconcile_recovered_total",
+    "stone_task_reconcile_cycles_total",
+    "stone_task_reconcile_duration_seconds",
+    "stone_slot_leases_active",
+    "stone_slot_acquire_total",
+    "stone_slot_heartbeat_failures_total",
+    "stone_task_cancel_requests_total",
+    "stone_task_cancel_outcomes_total",
+    "stone_task_cancel_observed_total",
+    "stone_task_cancel_wait_seconds",
+)
+
+
+def test_render_exposes_core_metric_families() -> None:
+    text = metrics.render_metrics().decode()
+    for name in _STATIC_FAMILIES:
+        assert f"# TYPE {name} " in text, name
+    assert "stone_db_pool_connections" in text
+
+
+def test_repeated_app_creation_does_not_reregister_metrics(settings) -> None:
+    first = create_app(settings)
+    second = create_app(settings)
+    # A duplicate collector registration would have raised above.
+    assert "/metrics" not in first.openapi()["paths"]
+    assert "/metrics" not in second.openapi()["paths"]
+
+
+async def test_metrics_endpoint_serves_prometheus_text(client) -> None:
+    response = await client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "stone_db_pool_connections" in response.text
+
+
+async def test_db_pool_metric_reports_checked_out_connection(client) -> None:
+    response = await client.get("/metrics")
+    line = next(
+        line
+        for line in response.text.splitlines()
+        if line.startswith('stone_db_pool_connections{state="checked_out"}')
+    )
+    assert float(line.rsplit(" ", 1)[1]) >= 1.0
+
+
+async def test_metrics_endpoint_can_be_disabled(settings) -> None:
+    app = create_app(settings.model_copy(update={"metrics_enabled": False}))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/metrics")
+    assert response.status_code == 404
+    assert "/metrics" not in app.openapi()["paths"]
+
+
+async def test_db_pool_collector_survives_disposed_and_cleared_engine(settings) -> None:
+    engine = create_async_engine(settings.database_url)
+    await engine.dispose()
+    metrics.register_db_pool(engine)
+    try:
+        text = metrics.render_metrics().decode()
+        assert "stone_db_pool_connections" in text
+    finally:
+        metrics.register_db_pool(None)
+    cleared = metrics.render_metrics().decode()
+    assert "stone_db_pool_connections{state=" not in cleared

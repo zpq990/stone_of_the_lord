@@ -101,6 +101,9 @@ class Settings(BaseSettings):
     default_tenant_id: UUID = UUID(int=0)
     trace_header: str = "X-Trace-Id"
 
+    # Prometheus metrics (unauthenticated like /health; expose on the internal network only)
+    metrics_enabled: bool = True
+
     # LLM
     llm_provider: Literal["opencode", "litellm", "mock"] = "opencode"
     opencode_api_key: str | None = Field(
@@ -114,6 +117,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 120.0
     llm_max_tokens: int = 4096
     llm_temperature: float = 0.7
+    llm_mock_delay_seconds: float = Field(default=0.0, ge=0)
     llm_providers_path: Path = ROOT_DIR / "config" / "registry" / "llm_providers.yaml"
 
     # Search

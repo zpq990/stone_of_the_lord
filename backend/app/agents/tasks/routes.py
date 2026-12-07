@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 
 from app.auth.deps import get_principal
+from app.common import metrics
 from app.common.aggregate_stream import AggregateStreamRegistry
 from app.common.cancellation import CancellationStore
 from app.common.deps import get_redis, get_settings_dep, get_task_stream
@@ -155,11 +156,13 @@ async def cancel_task(
     task = await data_layer.get("agent_task", task_id, principal.tenant_id, principal.user_id)
     task_type = str(task.get("type") or "general")
     if task_type not in _CANCELLABLE_TASK_TYPES:
+        metrics.TASK_CANCEL_REQUESTS.labels(type=task_type, result="wrong_type").inc()
         raise ValidationError(
             "Only research/copywriting tasks support this cancellation endpoint",
             details={"reason": "task_not_cancellable", "type": task_type},
         )
     if str(task.get("status")) not in _ACTIVE_TASK_STATUSES:
+        metrics.TASK_CANCEL_REQUESTS.labels(type=task_type, result="conflict").inc()
         raise Conflict("Only active tasks can be cancelled")
 
     cancellation = CancellationStore(
@@ -169,15 +172,29 @@ async def cancel_task(
     try:
         await cancellation.request(task_id)
     except Exception:
+        metrics.TASK_CANCEL_REQUESTS.labels(type=task_type, result="unavailable").inc()
         logger.warning(
             "failed to request task cancellation",
             extra={"task_id": str(task_id)},
             exc_info=True,
         )
         raise ServiceUnavailable("Cancellation service is unavailable") from None
+    metrics.TASK_CANCEL_REQUESTS.labels(type=task_type, result="signaled").inc()
 
+    started = time.monotonic()
     result = await _wait_for_cancel(task_id, principal, data_layer, settings)
+    metrics.TASK_CANCEL_WAIT.labels(type=task_type).observe(time.monotonic() - started)
+    metrics.TASK_CANCEL_OUTCOMES.labels(type=task_type, outcome=_cancel_outcome(result)).inc()
     return TaskOut.model_validate({**result, "progress": _task_progress(result.get("result"))})
+
+
+def _cancel_outcome(task: dict[str, Any]) -> str:
+    status = str(task.get("status"))
+    if status in _ACTIVE_TASK_STATUSES:
+        return "timeout"
+    payload = task.get("result")
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return "confirmed" if error == "cancelled" else "finished_other"
 
 
 def _terminal_event(task_id: UUID, status: str, result: Any) -> str | None:

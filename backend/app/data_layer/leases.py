@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import update
 
+from app.common import metrics
 from app.core.clock import Clock
 from app.data_layer.models.generation import AgentTask
 from app.data_layer.models.orchestration import OrchestrationRun
@@ -17,6 +18,11 @@ from app.db.uow import UowFactory
 logger = logging.getLogger(__name__)
 
 _ACTIVE_STATUSES = ("queued", "running")
+_ENTITY_LABELS = {
+    AgentTask: "agent_task",
+    VideoTask: "video_task",
+    OrchestrationRun: "orchestration_run",
+}
 
 
 class TaskLeaseHeartbeat:
@@ -59,12 +65,13 @@ class TaskLeaseHeartbeat:
                 raise
             except Exception:
                 logger.warning("task lease heartbeat failed", exc_info=True)
+                metrics.TASK_LEASE_HEARTBEAT_FAILURES.inc()
             await asyncio.sleep(self.interval_seconds)
 
     async def beat(self) -> int:
         now = self.clock.now()
         expires_at = now + timedelta(seconds=self.ttl_seconds)
-        count = 0
+        renewed: dict[str, int] = {}
         async with self.uow_factory() as uow:
             for model in (AgentTask, VideoTask, OrchestrationRun):
                 conditions = [
@@ -78,6 +85,9 @@ class TaskLeaseHeartbeat:
                     .where(*conditions)
                     .values(lease_expires_at=expires_at, heartbeat_at=now)
                 )
-                count += int(getattr(result, "rowcount", 0) or 0)
+                renewed[_ENTITY_LABELS[model]] = int(getattr(result, "rowcount", 0) or 0)
             await uow.commit()
-        return count
+        for entity, count in renewed.items():
+            if count:
+                metrics.TASK_LEASE_RENEWED.labels(entity=entity).inc(count)
+        return sum(renewed.values())

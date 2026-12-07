@@ -24,7 +24,7 @@ def build_model_registry(settings: Settings) -> ModelRegistry:
 
 def build_llm_client(settings: Settings) -> LLMClient | None:
     if settings.llm_provider == "mock":
-        return MockLLMClient()
+        return MockLLMClient(delay_seconds=settings.llm_mock_delay_seconds)
     if settings.llm_provider == "litellm":
         return LiteLLMClient(settings)
     if not settings.opencode_api_key:

@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -38,6 +38,12 @@ from app.auth.routes import router as auth_router
 from app.auth.service import AuthService
 from app.common.errors import AppError, app_error_handler, error_body, get_trace_id
 from app.common.idempotency import CachedReplay
+from app.common.metrics import (
+    metrics_content_type,
+    register_db_pool,
+    render_metrics,
+    set_instance_info,
+)
 from app.common.shutdown import ShutdownBudget, wait_bounded
 from app.common.task_stream import TaskStreamStore
 from app.common.tracing import TraceMiddleware
@@ -142,6 +148,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine: AsyncEngine = create_engine(settings)
+        register_db_pool(engine if settings.metrics_enabled else None)
+        if settings.metrics_enabled:
+            set_instance_info(settings.instance_id)
         session_factory = create_session_factory(engine)
         from redis.asyncio import Redis
 
@@ -421,6 +430,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await wait_bounded("event bus", event_bus.close(), min(1.0, budget.remaining()))
             await wait_bounded("redis", redis.aclose(), min(1.0, budget.remaining()))
             await wait_bounded("database engine", engine.dispose(), min(1.0, budget.remaining()))
+            register_db_pool(None)
 
     app = FastAPI(
         title="Stone Agent",
@@ -470,6 +480,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health", tags=["ops"])
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": settings.app_version}
+
+    if settings.metrics_enabled:
+
+        @app.get("/metrics", include_in_schema=False)
+        async def metrics() -> Response:
+            return Response(content=render_metrics(), media_type=metrics_content_type())
 
     @app.get("/ready", tags=["ops"])
     async def ready(request: Request) -> JSONResponse:

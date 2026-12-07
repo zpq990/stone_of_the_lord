@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 
+from app.common import metrics
 from app.common.errors import LeaseLost
 from app.data_layer.generation_maintenance import reconcile_stale_generation_tasks
 from app.data_layer.leases import TaskLeaseHeartbeat
@@ -27,6 +28,10 @@ def _now() -> datetime:
 
 def _lease(*, expired: bool) -> datetime:
     return _now() - timedelta(minutes=5) if expired else _now() + timedelta(minutes=5)
+
+
+def _sample(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
 
 
 async def _add_agent_task(
@@ -156,7 +161,20 @@ async def test_heartbeat_renews_only_owned_active_rows(env, create_user):
     )
     # Three agent tasks (research, video parent, orchestration parent) plus
     # one video_task and one orchestration_run belong to OWNER_A.
+    renewed = {
+        entity: _sample("stone_task_lease_renewed_total", entity=entity)
+        for entity in ("agent_task", "video_task", "orchestration_run")
+    }
     assert await heartbeat.beat() == 5
+    assert _sample("stone_task_lease_renewed_total", entity="agent_task") == (
+        renewed["agent_task"] + 3
+    )
+    assert _sample("stone_task_lease_renewed_total", entity="video_task") == (
+        renewed["video_task"] + 1
+    )
+    assert _sample("stone_task_lease_renewed_total", entity="orchestration_run") == (
+        renewed["orchestration_run"] + 1
+    )
 
     now = _now()
     for model, pk in ((AgentTask, agent_a), (VideoTask, video_a), (OrchestrationRun, run_a)):
@@ -324,7 +342,11 @@ async def test_fenced_update_rejects_reconciled_task(env, create_user):
     task_id = await _add_agent_task(
         env, user, task_type="research", lease_expires_at=_lease(expired=True)
     )
+    recovered_before = _sample("stone_task_reconcile_recovered_total", kind="generation")
     await reconcile_stale_generation_tasks(env.app.state.uow_factory)
+    assert _sample("stone_task_reconcile_recovered_total", kind="generation") == (
+        recovered_before + 1
+    )
 
     with pytest.raises(LeaseLost):
         await env.app.state.data_layer.update(
@@ -357,6 +379,7 @@ async def test_fenced_update_rejects_reconciled_task(env, create_user):
 async def test_fenced_update_rejects_foreign_owner(env, create_user):
     user = await create_user("lease_foreign_owner")
     task_id = await _add_agent_task(env, user, lease_expires_at=_lease(expired=False))
+    before = _sample("stone_task_lease_lost_total", entity="agent_task")
 
     with pytest.raises(LeaseLost):
         await env.app.state.data_layer.update(
@@ -367,6 +390,7 @@ async def test_fenced_update_rejects_foreign_owner(env, create_user):
             {"status": "completed"},
             expected={"owner_id": OWNER_B, "status": ("queued", "running")},
         )
+    assert _sample("stone_task_lease_lost_total", entity="agent_task") == before + 1
 
     row = await _get(env, AgentTask, task_id)
     assert row is not None

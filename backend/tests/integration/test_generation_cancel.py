@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from uuid import uuid4
 
 from app.agents.generation import GenerationRunner, GenerationSpec
+from app.common import metrics
 from app.common.cancellation import CancellationStore
 from app.common.principal import Principal
 from app.data_layer.models.generation import AgentTask
@@ -21,6 +22,10 @@ def _parse_events(text: str) -> list[tuple[str, dict]]:
         elif line.startswith("data:") and event:
             frames.append((event, json.loads(line.split(":", 1)[1].strip())))
     return frames
+
+
+def _sample(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
 
 
 class GatedLLM:
@@ -79,12 +84,29 @@ async def test_cancel_generation_task_writes_terminal_state(
     )
     runner, stream, task = await _start_generation(env, user, principal)
     task_id = task["id"]
+    signaled_before = _sample(
+        "stone_task_cancel_requests_total", type="research", result="signaled"
+    )
+    conflict_before = _sample(
+        "stone_task_cancel_requests_total", type="research", result="conflict"
+    )
+    confirmed_before = _sample(
+        "stone_task_cancel_outcomes_total", type="research", outcome="confirmed"
+    )
+    observed_before = _sample("stone_task_cancel_observed_total", type="research")
 
     response = await env.client.post(f"/api/v1/tasks/{task_id}/cancel", headers=auth)
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "failed"
     assert body["result"]["error"] == "cancelled"
+    assert _sample("stone_task_cancel_requests_total", type="research", result="signaled") == (
+        signaled_before + 1
+    )
+    assert _sample("stone_task_cancel_outcomes_total", type="research", outcome="confirmed") == (
+        confirmed_before + 1
+    )
+    assert _sample("stone_task_cancel_observed_total", type="research") == observed_before + 1
 
     frames: list[tuple[str, dict]] = []
     async for chunk in stream:
@@ -105,6 +127,9 @@ async def test_cancel_generation_task_writes_terminal_state(
 
     again = await env.client.post(f"/api/v1/tasks/{task_id}/cancel", headers=auth)
     assert again.status_code == 409
+    assert _sample("stone_task_cancel_requests_total", type="research", result="conflict") == (
+        conflict_before + 1
+    )
 
 
 async def test_cancel_requires_owner_and_generation_type(

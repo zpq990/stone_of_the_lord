@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from redis.asyncio import Redis
 from redis.exceptions import WatchError
 
+from app.common import metrics
 from app.common.cancellation import CancellationStore
 from app.common.errors import (
     AppError,
@@ -93,12 +94,14 @@ class GenerationSlot:
     key: str
     member: str
     heartbeat: SlotLeaseHeartbeat | None = None
+    resource: str = "generation"
     _released: bool = False
 
     async def release(self) -> None:
         if self._released:
             return
         self._released = True
+        metrics.SLOT_LEASES_ACTIVE.labels(resource=self.resource).dec()
         if self.heartbeat is not None:
             self.heartbeat.unregister(self)
         try:
@@ -148,6 +151,7 @@ class SlotLeaseHeartbeat:
                 raise
             except Exception:
                 logger.warning("slot lease heartbeat failed", exc_info=True)
+                metrics.SLOT_HEARTBEAT_FAILURES.inc()
             await asyncio.sleep(self.interval_seconds)
 
     async def beat(self) -> int:
@@ -172,6 +176,7 @@ async def acquire_generation_slots(
     count: int,
     ttl_seconds: int = 90,
     heartbeat: SlotLeaseHeartbeat | None = None,
+    resource: str = "generation",
 ) -> list[GenerationSlot]:
     """Reserve ``count`` leased slots atomically.
 
@@ -191,6 +196,7 @@ async def acquire_generation_slots(
                 active = int(await pipe.zcard(key))
                 if active + count > limit:
                     await pipe.unwatch()  # type: ignore[no-untyped-call]
+                    metrics.SLOT_ACQUIRE.labels(resource=resource, result="limited").inc()
                     raise RateLimited(
                         "Too many concurrent generations",
                         details={
@@ -213,15 +219,24 @@ async def acquire_generation_slots(
                 await asyncio.sleep(0.01 * (attempt + 1))
                 continue
     else:
+        metrics.SLOT_ACQUIRE.labels(resource=resource, result="contention").inc()
         raise ServiceUnavailable(
             "Concurrency slot is busy; retry",
             details={"reason": "slot_contention"},
         )
 
     slots = [
-        GenerationSlot(redis=redis, key=key, member=member, heartbeat=heartbeat)
+        GenerationSlot(
+            redis=redis,
+            key=key,
+            member=member,
+            heartbeat=heartbeat,
+            resource=resource,
+        )
         for member in members
     ]
+    metrics.SLOT_ACQUIRE.labels(resource=resource, result="acquired").inc()
+    metrics.SLOT_LEASES_ACTIVE.labels(resource=resource).inc(count)
     if heartbeat is not None:
         for slot in slots:
             heartbeat.register(slot)
@@ -235,6 +250,7 @@ async def acquire_generation_slot(
     limit: int,
     ttl_seconds: int = 90,
     heartbeat: SlotLeaseHeartbeat | None = None,
+    resource: str = "generation",
 ) -> GenerationSlot:
     """Reserve one leased slot and return a release-once handle."""
     slots = await acquire_generation_slots(
@@ -244,6 +260,7 @@ async def acquire_generation_slot(
         count=1,
         ttl_seconds=ttl_seconds,
         heartbeat=heartbeat,
+        resource=resource,
     )
     return slots[0]
 
@@ -510,7 +527,9 @@ class GenerationRunner:
         producer_task = asyncio.create_task(producer())
         self._tasks.add(producer_task)
         producer_task.add_done_callback(self._tasks.discard)
-        watcher_task = asyncio.create_task(self._watch_cancel(task_uuid, producer_task))
+        watcher_task = asyncio.create_task(
+            self._watch_cancel(task_uuid, spec.intent, producer_task)
+        )
         self._tasks.add(watcher_task)
         watcher_task.add_done_callback(self._tasks.discard)
 
@@ -538,7 +557,12 @@ class GenerationRunner:
         """Stop accepting new producers before draining existing ones."""
         self._shutting_down = True
 
-    async def _watch_cancel(self, task_id: UUID, target: asyncio.Task[None]) -> None:
+    async def _watch_cancel(
+        self,
+        task_id: UUID,
+        task_type: str,
+        target: asyncio.Task[None],
+    ) -> None:
         """Cancel the local producer when another worker requests it."""
         wake = asyncio.Event()
         target.add_done_callback(lambda _: wake.set())
@@ -557,6 +581,7 @@ class GenerationRunner:
                 requested = False
 
             if requested:
+                metrics.TASK_CANCEL_OBSERVED.labels(type=task_type).inc()
                 try:
                     await self.cancellation.clear(task_id)
                 except Exception:

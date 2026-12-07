@@ -6,6 +6,7 @@ import logging
 
 from sqlalchemy import text
 
+from app.common import metrics
 from app.db.uow import UowFactory
 
 logger = logging.getLogger(__name__)
@@ -34,5 +35,6 @@ async def reconcile_stale_generation_tasks(uow_factory: UowFactory) -> int:
         await uow.commit()
     count = int(getattr(result, "rowcount", 0) or 0)
     if count:
+        metrics.TASK_RECONCILE_RECOVERED.labels(kind="generation").inc(count)
         logger.warning("marked %s stale generation tasks as failed", count)
     return count

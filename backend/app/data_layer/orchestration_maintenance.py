@@ -6,6 +6,7 @@ import logging
 
 from sqlalchemy import text
 
+from app.common import metrics
 from app.db.uow import UowFactory
 
 logger = logging.getLogger(__name__)
@@ -63,5 +64,6 @@ async def reconcile_stale_orchestration_runs(uow_factory: UowFactory) -> int:
         + int(getattr(task_result, "rowcount", 0) or 0)
     )
     if count:
+        metrics.TASK_RECONCILE_RECOVERED.labels(kind="orchestration").inc(count)
         logger.warning("marked %s stale orchestration rows as failed", count)
     return count

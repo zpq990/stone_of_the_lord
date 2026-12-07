@@ -4,10 +4,15 @@ import asyncio
 from typing import Any
 
 from app.agents.generation import video_slot_key
+from app.common import metrics
 from tests.conftest import TestEnv as Env
 from tests.fakes.video import FakeVideoRenderer
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
+
+
+def _sample(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
 
 
 def _headers(login_result: dict) -> dict[str, str]:
@@ -58,6 +63,11 @@ async def test_cancel_video_job_stops_local_render(env, create_user, login, seri
     assert created.status_code == 202, created.text
     body = created.json()
     await _wait_for_render(renderer)
+    local_before = _sample("stone_task_cancel_requests_total", type="video", result="local")
+    confirmed_before = _sample(
+        "stone_task_cancel_outcomes_total", type="video", outcome="confirmed"
+    )
+    conflict_before = _sample("stone_task_cancel_requests_total", type="video", result="conflict")
 
     cancelled = await env.client.post(
         f"/api/v1/agents/video/jobs/{body['jobId']}/cancel", headers=headers
@@ -66,6 +76,13 @@ async def test_cancel_video_job_stops_local_render(env, create_user, login, seri
     result = cancelled.json()
     assert result["status"] == "failed"
     assert result["error"] == "Video task cancelled"
+    assert _sample("stone_task_cancel_requests_total", type="video", result="local") == (
+        local_before + 1
+    )
+    assert (
+        _sample("stone_task_cancel_outcomes_total", type="video", outcome="confirmed")
+        == confirmed_before + 1
+    )
 
     task = await env.client.get(f"/api/v1/tasks/{body['taskId']}", headers=headers)
     assert task.status_code == 200
@@ -79,6 +96,9 @@ async def test_cancel_video_job_stops_local_render(env, create_user, login, seri
         f"/api/v1/agents/video/jobs/{body['jobId']}/cancel", headers=headers
     )
     assert again.status_code == 409
+    assert _sample("stone_task_cancel_requests_total", type="video", result="conflict") == (
+        conflict_before + 1
+    )
 
 
 async def test_cancel_video_job_propagates_to_owner(env, create_user, login, serialized_data_layer):
@@ -101,6 +121,8 @@ async def test_cancel_video_job_propagates_to_owner(env, create_user, login, ser
     job_id = UUID(body["jobId"])
     runner._job_tasks.pop(job_id, None)
     runner._job_slots.pop(job_id, None)
+    observed_before = _sample("stone_task_cancel_observed_total", type="video")
+    signaled_before = _sample("stone_task_cancel_requests_total", type="video", result="signaled")
 
     cancelled = await env.client.post(
         f"/api/v1/agents/video/jobs/{body['jobId']}/cancel", headers=headers
@@ -111,6 +133,10 @@ async def test_cancel_video_job_propagates_to_owner(env, create_user, login, ser
 
     await runner.wait_idle()
     assert await env.redis.zcard(video_slot_key(user.id)) == 0
+    assert _sample("stone_task_cancel_observed_total", type="video") == observed_before + 1
+    assert _sample("stone_task_cancel_requests_total", type="video", result="signaled") == (
+        signaled_before + 1
+    )
 
 
 async def test_cancel_video_job_requires_owner(env, create_user, login, serialized_data_layer):
