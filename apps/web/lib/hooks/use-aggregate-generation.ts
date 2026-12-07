@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { StreamError, isApiError } from "@/lib/api/client";
+import type { SseEvent } from "@/lib/api/sse";
 import { useAuth } from "@/lib/auth/session";
 import {
   INITIAL_AGGREGATE_STATE,
@@ -12,6 +13,8 @@ import {
   type AggregateState,
   type AggregateStreamError,
 } from "@/lib/hooks/aggregate-state";
+
+const RESUME_DELAYS_MS = [300, 600];
 
 function toAggregateError(error: unknown): AggregateStreamError {
   if (error instanceof StreamError) {
@@ -42,6 +45,8 @@ export function useAggregateGeneration() {
   const abortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textsRef = useRef<Record<string, string>>({});
+  const aggregateIdRef = useRef<string | undefined>(undefined);
+  const lastEventIdRef = useRef<string | undefined>(undefined);
   const busyRef = useRef(false);
 
   const clearTimer = useCallback(() => {
@@ -70,22 +75,20 @@ export function useAggregateGeneration() {
       busyRef.current = true;
       const runId = ++runIdRef.current;
       textsRef.current = {};
+      aggregateIdRef.current = undefined;
+      lastEventIdRef.current = undefined;
       setState({ ...INITIAL_AGGREGATE_STATE, status: "streaming" });
 
       const controller = new AbortController();
       abortRef.current = controller;
-      let terminal = false;
 
-      try {
-        for await (const event of client.stream("/api/v1/gateway/dispatch", {
-          body: {
-            input,
-            responseMode: "aggregate",
-            intents,
-          },
-          signal: controller.signal,
-        })) {
-          if (runIdRef.current !== runId) return;
+      const consume = async (
+        source: AsyncGenerator<SseEvent, void, void>,
+      ): Promise<boolean> => {
+        let terminal = false;
+        for await (const event of source) {
+          if (runIdRef.current !== runId) return false;
+          if (event.id) lastEventIdRef.current = event.id;
 
           if (event.event === "token") {
             const payload = event.data as {
@@ -100,8 +103,15 @@ export function useAggregateGeneration() {
             continue;
           }
 
+          if (event.event === "meta") {
+            const payload = event.data as { aggregate_id?: string } | null;
+            if (payload?.aggregate_id) {
+              aggregateIdRef.current = payload.aggregate_id;
+            }
+          }
+
           clearTimer();
-          if (event.event === "done") terminal = true;
+          if (event.event === "done" || event.event === "error") terminal = true;
           setState((current) =>
             reduceAggregateEvent(
               applyStreamTexts(current, textsRef.current),
@@ -112,6 +122,81 @@ export function useAggregateGeneration() {
             void queryClient.invalidateQueries({ queryKey: ["research"] });
             void queryClient.invalidateQueries({ queryKey: ["copywriting"] });
           }
+        }
+        return terminal;
+      };
+
+      const isResumable = (error: unknown): boolean => {
+        if (runIdRef.current !== runId) return false;
+        if (controller.signal.aborted) return false;
+        if (!aggregateIdRef.current || !lastEventIdRef.current) return false;
+        if (error instanceof StreamError) {
+          return error.code === "stream_incomplete";
+        }
+        if (isApiError(error)) return false;
+        if (error instanceof Error) {
+          return error.name !== "AbortError";
+        }
+        return false;
+      };
+
+      const wait = (delayMs: number) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          controller.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+
+      const resume = async (): Promise<boolean> => {
+        const aggregateId = aggregateIdRef.current;
+        if (!aggregateId) return false;
+        for (const delay of RESUME_DELAYS_MS) {
+          await wait(delay);
+          if (runIdRef.current !== runId || controller.signal.aborted) {
+            return false;
+          }
+          try {
+            return await consume(
+              client.stream(`/api/v1/stream/aggregate/${aggregateId}`, {
+                method: "GET",
+                query: { after: lastEventIdRef.current },
+                signal: controller.signal,
+              }),
+            );
+          } catch (error) {
+            if (!isResumable(error)) throw error;
+          }
+        }
+        return false;
+      };
+
+      try {
+        let terminal = false;
+        try {
+          terminal = await consume(
+            client.stream("/api/v1/gateway/dispatch", {
+              body: {
+                input,
+                responseMode: "aggregate",
+                intents,
+              },
+              signal: controller.signal,
+            }),
+          );
+        } catch (error) {
+          if (!isResumable(error)) throw error;
+          terminal = await resume();
+          if (!terminal) throw error;
+        }
+
+        if (!terminal && runIdRef.current === runId) {
+          terminal = await resume();
         }
 
         if (!terminal && runIdRef.current === runId) {
@@ -149,6 +234,8 @@ export function useAggregateGeneration() {
     clearTimer();
     runIdRef.current += 1;
     busyRef.current = false;
+    aggregateIdRef.current = undefined;
+    lastEventIdRef.current = undefined;
     setState((current) => {
       const withText = applyStreamTexts(current, textsRef.current);
       textsRef.current = {};
@@ -170,6 +257,8 @@ export function useAggregateGeneration() {
     abortRef.current = null;
     clearTimer();
     textsRef.current = {};
+    aggregateIdRef.current = undefined;
+    lastEventIdRef.current = undefined;
     busyRef.current = false;
     setState(INITIAL_AGGREGATE_STATE);
   }, [clearTimer]);

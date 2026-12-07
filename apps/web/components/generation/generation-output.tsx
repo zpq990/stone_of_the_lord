@@ -9,6 +9,7 @@ import {
   Loader2,
   Sparkles,
   Square,
+  XCircle,
   type LucideIcon,
 } from "lucide-react";
 
@@ -141,11 +142,15 @@ export function GenerationOutput({
   state,
   intent,
   onCancel,
+  onCancelBackground,
+  cancellingBackground = false,
   onRetry,
 }: {
   state: GenerationState;
   intent: GenerationIntent;
   onCancel: () => void;
+  onCancelBackground?: () => void;
+  cancellingBackground?: boolean;
   onRetry?: () => void;
 }) {
   const {
@@ -158,6 +163,8 @@ export function GenerationOutput({
     searchCacheHit,
     error,
     background,
+    backgroundCancelled,
+    backgroundCancelError,
   } = state;
 
   if (status === "idle") {
@@ -217,18 +224,41 @@ export function GenerationOutput({
         {status === "cancelled" ? (
           <StatusBar
             icon={background ? Loader2 : Square}
-            label={background ? "已停止接收，后台继续生成" : "已停止接收"}
+            label={
+              background
+                ? "已停止接收，后台继续生成"
+                : backgroundCancelled
+                  ? "后台生成已取消"
+                  : "已停止接收"
+            }
             busy={background}
             meta={meta}
             right={
-              state.backgroundResultId ? (
-                <Button asChild size="sm">
-                  <Link href={resultHref(intent, state.backgroundResultId)}>
-                    查看后台结果
-                    <ExternalLink className="size-3.5" />
-                  </Link>
-                </Button>
-              ) : null
+              <div className="flex flex-wrap items-center gap-2">
+                {background && onCancelBackground ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={cancellingBackground}
+                    onClick={onCancelBackground}
+                  >
+                    {cancellingBackground ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <XCircle className="size-3.5" />
+                    )}
+                    取消后台生成
+                  </Button>
+                ) : null}
+                {state.backgroundResultId ? (
+                  <Button asChild size="sm">
+                    <Link href={resultHref(intent, state.backgroundResultId)}>
+                      查看后台结果
+                      <ExternalLink className="size-3.5" />
+                    </Link>
+                  </Button>
+                ) : null}
+              </div>
             }
           />
         ) : null}
@@ -264,6 +294,18 @@ export function GenerationOutput({
         {status === "cancelled" && background ? (
           <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
             停止只影响当前页面接收；服务端会继续生成并保存。完成后这里会出现结果链接。
+          </p>
+        ) : null}
+
+        {status === "cancelled" && backgroundCancelError ? (
+          <p className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+            {backgroundCancelError}
+          </p>
+        ) : null}
+
+        {status === "cancelled" && backgroundCancelled ? (
+          <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            后台生成已取消，未保留本次结果。
           </p>
         ) : null}
 

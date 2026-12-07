@@ -43,6 +43,8 @@ export interface GenerationState {
   error: GenerationError | null;
   background: boolean;
   backgroundResultId?: string;
+  backgroundCancelled?: boolean;
+  backgroundCancelError?: string;
 }
 
 const INITIAL: GenerationState = {
@@ -104,6 +106,7 @@ export function useGeneration(intent: GenerationIntent) {
   const { client } = useAuth();
   const queryClient = useQueryClient();
   const [state, setState] = useState<GenerationState>(INITIAL);
+  const [cancellingBackground, setCancellingBackground] = useState(false);
 
   const runIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -163,6 +166,7 @@ export function useGeneration(intent: GenerationIntent) {
             setState((current) => ({
               ...current,
               background: false,
+              backgroundCancelled: false,
               backgroundResultId: result?.resultId,
             }));
             void queryClient.invalidateQueries({ queryKey: [intent] });
@@ -170,16 +174,25 @@ export function useGeneration(intent: GenerationIntent) {
           }
 
           if (task.status === "failed") {
+            const result = task.result as { error?: string } | null;
+            const cancelled = result?.error === "cancelled";
             backgroundRef.current = false;
             busyRef.current = false;
             setState((current) => ({
               ...current,
               background: false,
-              error: {
-                code: "background_failed",
-                message: "后台生成失败，请查看历史或重新生成",
-              },
+              status: cancelled ? "cancelled" : current.status,
+              backgroundCancelled: cancelled,
+              error: cancelled
+                ? null
+                : {
+                    code: "background_failed",
+                    message: "后台生成失败，请查看历史或重新生成",
+                  },
             }));
+            if (cancelled) {
+              void queryClient.invalidateQueries({ queryKey: [intent] });
+            }
             return;
           }
         } catch {
@@ -405,6 +418,46 @@ export function useGeneration(intent: GenerationIntent) {
     }));
   }, [clearFlushTimer, pollTask]);
 
+  const cancelBackground = useCallback(async () => {
+    const taskId = metaRef.current.taskId;
+    if (!taskId || cancellingBackground) return;
+    setCancellingBackground(true);
+    setState((current) => ({ ...current, backgroundCancelError: undefined }));
+    try {
+      const task = await client.post<TaskOut>(`/api/v1/tasks/${taskId}/cancel`, {});
+      if (task.status === "failed") {
+        const result = task.result as { error?: string } | null;
+        const cancelled = result?.error === "cancelled";
+        backgroundRef.current = false;
+        busyRef.current = false;
+        setState((current) => ({
+          ...current,
+          background: false,
+          status: cancelled ? "cancelled" : current.status,
+          backgroundCancelled: cancelled,
+          error: cancelled
+            ? null
+            : {
+                code: "background_failed",
+                message: "后台生成失败，请查看历史或重新生成",
+              },
+        }));
+        if (cancelled) {
+          void queryClient.invalidateQueries({ queryKey: [intent] });
+        }
+      }
+    } catch (error) {
+      if (!(isApiError(error) && error.code === "conflict")) {
+        setState((current) => ({
+          ...current,
+          backgroundCancelError: toGenerationError(error).message,
+        }));
+      }
+    } finally {
+      setCancellingBackground(false);
+    }
+  }, [cancellingBackground, client, intent, queryClient]);
+
   const reset = useCallback(() => {
     runIdRef.current += 1;
     abortRef.current?.abort();
@@ -417,6 +470,7 @@ export function useGeneration(intent: GenerationIntent) {
     pollSleepRef.current = null;
     backgroundRef.current = false;
     busyRef.current = false;
+    setCancellingBackground(false);
     textRef.current = "";
     metaRef.current = {};
     lastEventIdRef.current = undefined;
@@ -438,6 +492,8 @@ export function useGeneration(intent: GenerationIntent) {
     ...state,
     start,
     cancel,
+    cancelBackground,
+    cancellingBackground,
     reset,
     isBusy: state.status === "streaming" || state.background,
   };

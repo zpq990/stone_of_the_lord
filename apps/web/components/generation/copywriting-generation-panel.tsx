@@ -211,6 +211,10 @@ export function CopywritingGenerationPanel() {
         state={generation}
         intent="copywriting"
         onCancel={generation.cancel}
+        onCancelBackground={() => {
+          void generation.cancelBackground();
+        }}
+        cancellingBackground={generation.cancellingBackground}
         onRetry={() => {
           void handleSubmit(onSubmit)();
         }}

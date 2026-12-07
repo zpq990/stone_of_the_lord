@@ -23,6 +23,7 @@ class FakeVideoRenderer:
         self.steps = steps
         self.fail = fail
         self.gate = gate
+        self.progress_done = asyncio.Event()
         self.last_spec: RenderSpec | None = None
         self.last_subtitle_text: str | None = None
         self.last_audio_size: int | None = None
@@ -47,6 +48,7 @@ class FakeVideoRenderer:
         )
         for percent in self.steps:
             await on_progress(percent)
+        self.progress_done.set()
         if self.gate is not None:
             await self.gate.wait()
         if self.fail is not None:

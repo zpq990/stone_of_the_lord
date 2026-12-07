@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -22,7 +24,13 @@ from app.agents.video.schemas import (
     VideoJobPage,
 )
 from app.agents.video.types import ResolvedInputs, ResolvedMaterial
-from app.common.errors import NotFound, PayloadTooLarge, ServiceUnavailable, ValidationError
+from app.common.errors import (
+    Conflict,
+    NotFound,
+    PayloadTooLarge,
+    ServiceUnavailable,
+    ValidationError,
+)
 from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.core.config import Settings
@@ -32,6 +40,7 @@ from app.data_layer.service import DataLayerService
 logger = logging.getLogger(__name__)
 
 _JOB_STATUSES = frozenset({"queued", "running", "completed", "failed"})
+_ACTIVE_JOB_STATUSES = frozenset({"queued", "running"})
 
 
 class VideoService:
@@ -91,9 +100,24 @@ class VideoService:
             job_url=f"/api/v1/agents/video/jobs/{job_id}",
         )
 
-    async def cancel(self, principal: Principal, job_id: UUID) -> bool:
-        await self.data_layer.get("video_task", job_id, principal.tenant_id, principal.user_id)
-        return await self.runner.cancel(principal, job_id)
+    async def cancel(self, principal: Principal, job_id: UUID) -> VideoJobOut:
+        row = await self.data_layer.get(
+            "video_task", job_id, principal.tenant_id, principal.user_id
+        )
+        if row.get("status") not in _ACTIVE_JOB_STATUSES:
+            raise Conflict("Only active video jobs can be cancelled")
+
+        await self.runner.cancel(principal, job_id)
+
+        deadline = time.monotonic() + self.settings.cancellation_wait_seconds
+        while row.get("status") in _ACTIVE_JOB_STATUSES:
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.1)
+            row = await self.data_layer.get(
+                "video_task", job_id, principal.tenant_id, principal.user_id
+            )
+        return self._to_out(row)
 
     async def resolve_inputs(self, principal: Principal, request: VideoJobCreate) -> ResolvedInputs:
         image_ids = list(request.image_material_ids)

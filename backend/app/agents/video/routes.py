@@ -104,3 +104,13 @@ async def get_video_job_status(
 ) -> VideoJobOut:
     _reject_service_principal(principal)
     return await service.get_job(principal, job_id)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=VideoJobOut)
+async def cancel_video_job(
+    job_id: UUID,
+    principal: VideoPrincipal,
+    service: VideoServiceDep,
+) -> VideoJobOut:
+    _reject_service_principal(principal)
+    return await service.cancel(principal, job_id)

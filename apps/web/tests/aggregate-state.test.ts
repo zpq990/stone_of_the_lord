@@ -136,6 +136,38 @@ describe("reduceAggregateEvent", () => {
     const state = reduceAggregateEvent(INITIAL_AGGREGATE_STATE, META);
     expect(reduceAggregateEvent(state, event("status", {}))).toBe(state);
   });
+
+  it("merges a replay meta without dropping stream progress", () => {
+    let state = reduceAggregateEvent(INITIAL_AGGREGATE_STATE, META);
+    state = reduceAggregateEvent(
+      state,
+      event("token", { stream_id: "research", delta: "A" }),
+    );
+    state = reduceAggregateEvent(
+      state,
+      event("stream_done", {
+        stream_id: "research",
+        task_id: "task-r",
+        result_id: "result-r",
+      }),
+    );
+
+    const merged = reduceAggregateEvent(
+      state,
+      event("meta", {
+        mode: "aggregate",
+        aggregate_id: "agg-1",
+        streams: (META.data as { streams: unknown }).streams,
+      }),
+    );
+
+    expect(merged.aggregateId).toBe("agg-1");
+    expect(merged.status).toBe("streaming");
+    expect(merged.streams.research.text).toBe("A");
+    expect(merged.streams.research.status).toBe("done");
+    expect(merged.streams.research.resultId).toBe("result-r");
+    expect(merged.order).toEqual(["research", "copywriting"]);
+  });
 });
 
 describe("applyStreamTexts", () => {

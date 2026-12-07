@@ -9,12 +9,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.agents.generation import close_stream
+from app.common.aggregate_stream import AggregateStreamRegistry
 from app.common.errors import ValidationError
 from app.common.sse import encode_sse, parse_sse_frame
+from app.common.task_stream import TaskStreamStore
 
 logger = logging.getLogger(__name__)
 
 STREAMABLE_INTENTS = frozenset({"research", "copywriting"})
+_TERMINAL_EVENTS = frozenset({"done", "error"})
+_TTL_REFRESH_EVENTS = frozenset({"meta", "stream_done", "stream_error", "done", "error"})
 
 
 def validate_intents(intent: str | None, intents: Sequence[str] | None) -> list[str]:
@@ -140,8 +144,20 @@ async def _close_child(child: AggregateChild) -> None:
         await close_stream(stream)
 
 
+def aggregate_meta(children: list[AggregateChild], aggregate_id: str | None) -> dict[str, Any]:
+    """Build the first aggregate frame, optionally exposing the replay id."""
+    payload: dict[str, Any] = {"mode": "aggregate"}
+    if aggregate_id is not None:
+        payload["aggregate_id"] = aggregate_id
+    payload["streams"] = [_meta(child) for child in children]
+    return payload
+
+
 async def merge_streams(
-    children: list[AggregateChild], *, ping_seconds: float
+    children: list[AggregateChild],
+    *,
+    ping_seconds: float,
+    aggregate_id: str | None = None,
 ) -> AsyncIterator[str]:
     """Fan multiple SSE streams into one, tagging every child frame.
 
@@ -151,10 +167,7 @@ async def merge_streams(
     ``stream_done``/``stream_error``; only the final aggregate frame is a
     top-level ``done``.
     """
-    yield encode_sse(
-        "meta",
-        {"mode": "aggregate", "streams": [_meta(child) for child in children]},
-    )
+    yield encode_sse("meta", aggregate_meta(children, aggregate_id))
 
     for child in children:
         if child.stream is None:
@@ -279,3 +292,168 @@ async def merge_streams(
         for child in children:
             if child.stream is not None:
                 await _close_child(child)
+
+
+class AggregateStreamRelay:
+    """Decouple the merged aggregate stream from one HTTP response.
+
+    The producer keeps consuming child streams even after the HTTP client
+    disconnects, appends every non-ping frame to ``TaskStreamStore`` and records
+    the terminal frame in ``AggregateStreamRegistry``. A replay endpoint on any
+    worker can then read the stored frames and synthesize the terminal frame
+    when it is only present in the registry.
+
+    Frames are still forwarded through an in-memory queue for the live client,
+    so the common path keeps the same latency as direct merging.
+    """
+
+    def __init__(
+        self,
+        *,
+        source: AsyncIterator[str],
+        aggregate_id: str,
+        store: TaskStreamStore,
+        registry: AggregateStreamRegistry,
+        tasks: set[asyncio.Task[None]],
+        ping_seconds: float,
+    ) -> None:
+        self.source = source
+        self.aggregate_id = aggregate_id
+        self.store = store
+        self.registry = registry
+        self.tasks = tasks
+        self.ping_seconds = ping_seconds
+        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._consumer_active = False
+        self._started = False
+        self._write_warning = False
+
+    async def events(self) -> AsyncIterator[str]:
+        """Yield live frames; closing this consumer leaves the producer running."""
+        if not self._started:
+            self._started = True
+            self._consumer_active = True
+            task = asyncio.create_task(
+                self._produce(), name=f"aggregate-stream:{self.aggregate_id}"
+            )
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(self._queue.get(), timeout=self.ping_seconds)
+                except TimeoutError:
+                    yield encode_sse("ping", {})
+                    continue
+                if item is None:
+                    return
+                yield item
+        finally:
+            self._consumer_active = False
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+    def _forward(self, chunk: str) -> None:
+        if self._consumer_active:
+            self._queue.put_nowait(chunk)
+
+    async def _produce(self) -> None:
+        terminal = False
+        index = 0
+        try:
+            async for chunk in self.source:
+                parsed = parse_sse_frame(chunk)
+                if parsed is None:
+                    self._forward(chunk)
+                    continue
+                event, payload = parsed
+                if event == "ping":
+                    self._forward(chunk)
+                    continue
+
+                refresh = event in _TTL_REFRESH_EVENTS or (index > 0 and index % 500 == 0)
+                event_id = await self._store_event(event, payload, refresh=refresh)
+                if refresh:
+                    await self._touch()
+                self._forward(encode_sse(event, payload, event_id=event_id))
+                index += 1
+
+                if event in _TERMINAL_EVENTS:
+                    terminal = True
+                    await self._mark_terminal(event, payload)
+                    break
+
+            if not terminal:
+                payload = {
+                    "code": "aggregate_stream_incomplete",
+                    "message": "Aggregate stream ended unexpectedly",
+                    "retryable": False,
+                }
+                event_id = await self._store_event("error", payload, refresh=True)
+                await self._touch()
+                await self._mark_terminal("error", payload)
+                self._forward(encode_sse("error", payload, event_id=event_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "aggregate stream relay failed",
+                extra={"aggregate_id": self.aggregate_id},
+                exc_info=True,
+            )
+            payload = {
+                "code": "aggregate_stream_incomplete",
+                "message": "Aggregate stream failed",
+                "retryable": False,
+            }
+            event_id = await self._store_event("error", payload, refresh=True)
+            await self._touch()
+            await self._mark_terminal("error", payload)
+            self._forward(encode_sse("error", payload, event_id=event_id))
+        finally:
+            await close_stream(self.source)
+            if self._consumer_active:
+                self._queue.put_nowait(None)
+
+    async def _store_event(
+        self, event: str, payload: dict[str, Any], *, refresh: bool
+    ) -> str | None:
+        try:
+            return await self.store.append(
+                self.aggregate_id,
+                event,
+                payload,
+                refresh_ttl=refresh,
+            )
+        except Exception:
+            if not self._write_warning:
+                self._write_warning = True
+                logger.warning(
+                    "aggregate stream append failed; continuing without replay",
+                    extra={"aggregate_id": self.aggregate_id},
+                    exc_info=True,
+                )
+            return None
+
+    async def _touch(self) -> None:
+        try:
+            await self.registry.touch(self.aggregate_id)
+        except Exception:
+            logger.warning(
+                "aggregate stream registry refresh failed",
+                extra={"aggregate_id": self.aggregate_id},
+                exc_info=True,
+            )
+
+    async def _mark_terminal(self, event: str, payload: dict[str, Any]) -> None:
+        try:
+            await self.registry.mark_terminal(self.aggregate_id, event, payload)
+        except Exception:
+            logger.warning(
+                "aggregate stream terminal frame could not be recorded",
+                extra={"aggregate_id": self.aggregate_id},
+                exc_info=True,
+            )

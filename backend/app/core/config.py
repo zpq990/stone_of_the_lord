@@ -146,6 +146,11 @@ class Settings(BaseSettings):
     task_stream_read_block_ms: int = Field(default=1000, ge=50, le=30000)
     task_stream_status_check_seconds: float = Field(default=5.0, gt=0)
 
+    # Cooperative cancellation signals (Redis; read by the owning worker)
+    cancellation_poll_seconds: float = Field(default=0.5, gt=0, le=5)
+    cancellation_ttl_seconds: int = Field(default=3600, gt=0)
+    cancellation_wait_seconds: float = Field(default=2.0, ge=0, le=30)
+
     # Domain event bus (in-process default; NATS JetStream for multi-worker)
     event_bus_backend: Literal["inprocess", "nats"] = "inprocess"
     nats_url: str = "nats://127.0.0.1:9565"

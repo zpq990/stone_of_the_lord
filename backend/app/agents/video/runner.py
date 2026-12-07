@@ -65,6 +65,7 @@ from app.agents.video.subtitles import (
 )
 from app.agents.video.tts import TTSError, TTSProvider
 from app.agents.video.types import ResolvedInputs, ResolvedMaterial, SpeechBoundary
+from app.common.cancellation import CancellationStore
 from app.common.errors import AppError, LeaseLost, ServiceUnavailable
 from app.common.ids import new_uuid7
 from app.common.lease import lease_fields
@@ -111,6 +112,10 @@ class VideoJobRunner:
         self.renderer = renderer
         self.tts_provider = tts_provider
         self.slot_heartbeat = slot_heartbeat
+        self.cancellation = CancellationStore(
+            redis,
+            ttl_seconds=settings.cancellation_ttl_seconds,
+        )
         self.settings.video_temp_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task[None]] = set()
         self._job_tasks: dict[UUID, asyncio.Task[None]] = {}
@@ -289,10 +294,20 @@ class VideoJobRunner:
         self._job_slots[job_id] = slot
         background.add_done_callback(self._tasks.discard)
         background.add_done_callback(lambda _: self._job_tasks.pop(job_id, None))
+        watcher_task = asyncio.create_task(self._watch_cancel(task_id, background))
+        self._tasks.add(watcher_task)
+        watcher_task.add_done_callback(self._tasks.discard)
         return task, job
 
     async def cancel(self, principal: Principal, job_id: UUID) -> bool:
-        """Cancel a running video job and release its concurrency slot."""
+        """Stop a local video job or signal its owning worker to stop it."""
+        try:
+            row = await self.data_layer.get(
+                "video_task", job_id, principal.tenant_id, principal.user_id
+            )
+        except Exception:
+            row = None
+
         task = self._job_tasks.pop(job_id, None)
         slot = self._job_slots.pop(job_id, None)
         active = task is not None and not task.done()
@@ -300,25 +315,13 @@ class VideoJobRunner:
             task.cancel()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
-        try:
-            row = await self.data_layer.get(
-                "video_task", job_id, principal.tenant_id, principal.user_id
-            )
-        except Exception:
-            row = None
-        if row is not None and row.get("status") in {"queued", "running"}:
-            task_id = row.get("agent_task_id")
-            if task_id is not None:
-                await self._fail(
-                    principal,
-                    job_id,
-                    UUID(str(task_id)),
-                    "cancelled",
-                    "Video task cancelled",
-                    None,
-                )
         if slot is not None:
             await slot.release()
+
+        if not active and row is not None and row.get("status") in {"queued", "running"}:
+            task_id = row.get("agent_task_id")
+            if task_id is not None:
+                await self.cancellation.request(UUID(str(task_id)))
         return active
 
     async def _run(
@@ -1170,6 +1173,45 @@ class VideoJobRunner:
             )
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to mark video agent_task failed", exc_info=True)
+
+    async def _watch_cancel(self, task_id: UUID, target: asyncio.Task[None]) -> None:
+        """Cancel the local render when another worker requests it."""
+        wake = asyncio.Event()
+        target.add_done_callback(lambda _: wake.set())
+        warned = False
+        while not target.done():
+            try:
+                requested = await self.cancellation.requested(task_id)
+            except Exception:
+                if not warned:
+                    warned = True
+                    logger.warning(
+                        "failed to read video cancellation signal",
+                        extra={"task_id": str(task_id)},
+                        exc_info=True,
+                    )
+                requested = False
+
+            if requested:
+                try:
+                    await self.cancellation.clear(task_id)
+                except Exception:
+                    logger.warning(
+                        "failed to clear video cancellation signal",
+                        extra={"task_id": str(task_id)},
+                        exc_info=True,
+                    )
+                if not target.done():
+                    target.cancel()
+                return
+
+            try:
+                await asyncio.wait_for(
+                    wake.wait(),
+                    timeout=self.settings.cancellation_poll_seconds,
+                )
+            except TimeoutError:
+                pass
 
     async def wait_idle(self) -> None:
         while self._tasks:

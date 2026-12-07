@@ -5634,6 +5634,49 @@
         ]
       }
     },
+    "/api/v1/agents/video/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "cancel_video_job_api_v1_agents_video_jobs__job_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoJobOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Video Job",
+        "tags": [
+          "video"
+        ]
+      }
+    },
     "/api/v1/agents/video/jobs/{job_id}/status": {
       "get": {
         "operationId": "get_video_job_status_api_v1_agents_video_jobs__job_id__status_get",
@@ -6324,6 +6367,64 @@
         ]
       }
     },
+    "/api/v1/stream/aggregate/{aggregate_id}": {
+      "get": {
+        "description": "Replay a gateway aggregate stream on any worker.\n\nThe aggregate dispatch registers owner + initial meta in Redis. Replay\nrequires the same tenant/user; missing or mismatched ownership is reported\nas 404 so stream existence is not leaked. ``?after=<stream-id>`` (or\n``Last-Event-ID``) resumes strictly after that frame; without a cursor the\nfull stored stream is replayed from the beginning.",
+        "operationId": "stream_aggregate_api_v1_stream_aggregate__aggregate_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "aggregate_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Aggregate Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stream Aggregate",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
     "/api/v1/stream/{task_id}": {
       "get": {
         "description": "Replay generation token events when available, otherwise task status.\n\n``research`` / ``copywriting`` tasks persist their SSE frames in a Redis\nStream. Passing ``?after=<stream-id>`` or the ``Last-Event-ID`` header\nresumes strictly after that frame on any worker. Tasks without a stored\nstream (video, orchestration, expired or legacy generation tasks) keep the\noriginal status/progress polling behavior.",
@@ -6420,6 +6521,50 @@
           }
         },
         "summary": "Get Task",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/v1/tasks/{task_id}/cancel": {
+      "post": {
+        "description": "Request cooperative cancellation of a running generation task.\n\nThe worker that owns the producer polls the Redis signal and cancels its\nlocal LLM stream; this route only records the request and waits briefly for\nthe owner to write the terminal state. Video jobs use their job endpoint.",
+        "operationId": "cancel_task_api_v1_tasks__task_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Task",
         "tags": [
           "tasks"
         ]

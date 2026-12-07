@@ -10,7 +10,12 @@ import pytest
 from app.agents.generation import acquire_generation_slots
 from app.common.errors import RateLimited, ValidationError
 from app.common.sse import encode_sse, parse_sse_frame
-from app.orchestration.aggregate import AggregateChild, merge_streams, validate_intents
+from app.orchestration.aggregate import (
+    AggregateChild,
+    aggregate_meta,
+    merge_streams,
+    validate_intents,
+)
 
 
 async def _collect(
@@ -75,6 +80,18 @@ def test_validate_intents_normalizes_and_rejects() -> None:
         validate_intents(None, ["research", "research"])
     with pytest.raises(ValidationError):
         validate_intents(None, ["research", "query"])
+
+
+def test_aggregate_meta_includes_id_only_when_provided() -> None:
+    children = [_child("research", None, status="failed")]
+
+    without_id = aggregate_meta(children, None)
+    assert "aggregate_id" not in without_id
+    assert without_id["mode"] == "aggregate"
+
+    with_id = aggregate_meta(children, "agg-1")
+    assert with_id["aggregate_id"] == "agg-1"
+    assert with_id["streams"][0]["stream_id"] == "research"
 
 
 async def test_merges_two_completed_streams() -> None:

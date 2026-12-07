@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, Clapperboard, FileText } from "lucide-react";
+import { ArrowLeft, Clapperboard, FileText, XCircle } from "lucide-react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +14,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ConfirmDialog } from "@/components/common/confirm-dialog";
 import { CopyButton } from "@/components/common/copy-button";
 import { ErrorState } from "@/components/common/error-state";
 import { PageHeader } from "@/components/common/page-header";
@@ -24,8 +26,9 @@ import {
 } from "@/components/video/authenticated-media";
 import { VideoStatusBadge } from "@/components/video/video-status-badge";
 import { StoryboardTimeline } from "@/components/video/storyboard-timeline";
-import { useVideoJob } from "@/lib/hooks/use-video-job";
+import { useCancelVideoJob, useVideoJob } from "@/lib/hooks/use-video-job";
 import { ProgressBar } from "@/components/video/progress-bar";
+import { isApiError } from "@/lib/api/client";
 import {
   formatBytes,
   formatDateTime,
@@ -36,6 +39,16 @@ import {
 export default function VideoDetailPage() {
   const params = useParams<{ id: string }>();
   const job = useVideoJob(params.id);
+  const cancelJob = useCancelVideoJob();
+
+  async function onCancel() {
+    try {
+      await cancelJob.mutateAsync(params.id);
+      toast.success("视频任务已取消");
+    } catch (error) {
+      toast.error(isApiError(error) ? error.message : "取消失败，请稍后重试");
+    }
+  }
 
   if (job.isPending) {
     return (
@@ -81,6 +94,7 @@ export default function VideoDetailPage() {
     !generated &&
     selection === null &&
     (data.status === "queued" || data.status === "running");
+  const active = data.status === "queued" || data.status === "running";
 
   return (
     <div className="space-y-4">
@@ -97,6 +111,23 @@ export default function VideoDetailPage() {
         actions={
           <div className="flex items-center gap-2">
             <VideoStatusBadge status={data.status} />
+            {active ? (
+              <ConfirmDialog
+                trigger={
+                  <Button variant="outline" size="sm">
+                    <XCircle className="size-3.5" />
+                    取消任务
+                  </Button>
+                }
+                title="取消视频任务？"
+                description="将停止当前渲染并释放并发槽，已生成的部分不会保留。"
+                confirmLabel="取消任务"
+                cancelLabel="继续等待"
+                destructive
+                loading={cancelJob.isPending}
+                onConfirm={onCancel}
+              />
+            ) : null}
             {outputPath && data.status === "completed" ? (
               <AuthenticatedDownload path={outputPath} filename={`video-${data.id}.mp4`} />
             ) : null}

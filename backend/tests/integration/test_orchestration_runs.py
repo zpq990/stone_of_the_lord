@@ -727,7 +727,9 @@ async def _wait_started(calls: dict[str, Any]) -> None:
     await asyncio.sleep(0.1)
 
 
-async def test_orchestration_cancel_stops_child_video(env, create_user, login, monkeypatch):
+async def test_orchestration_cancel_stops_child_video(
+    env, create_user, login, monkeypatch, serialized_data_layer
+):
     calls = _stub_video_service(env, monkeypatch, hold=True)
     monkeypatch.setattr(
         env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0
@@ -766,7 +768,9 @@ async def test_orchestration_cancel_stops_child_video(env, create_user, login, m
     await _wait(env)
 
 
-async def test_orchestration_remote_cancel_stops_child_video(env, create_user, login, monkeypatch):
+async def test_orchestration_remote_cancel_stops_child_video(
+    env, create_user, login, monkeypatch, serialized_data_layer
+):
     calls = _stub_video_service(env, monkeypatch, hold=True)
     monkeypatch.setattr(
         env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0

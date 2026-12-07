@@ -178,6 +178,10 @@ export function ResearchGenerationPanel() {
         state={generation}
         intent="research"
         onCancel={generation.cancel}
+        onCancelBackground={() => {
+          void generation.cancelBackground();
+        }}
+        cancellingBackground={generation.cancellingBackground}
         onRetry={() => {
           void handleSubmit(onSubmit)();
         }}

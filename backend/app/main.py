@@ -264,7 +264,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             classifier=classifier,
             confidence_threshold=settings.gateway_llm_confidence_threshold,
         )
-        gateway_pipeline = GatewayPipeline(settings=settings, router=gateway_router, redis=redis)
+        gateway_pipeline = GatewayPipeline(
+            settings=settings,
+            router=gateway_router,
+            redis=redis,
+            task_stream=task_stream,
+        )
         try:
             keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
             auth_service: AuthService | None = AuthService(

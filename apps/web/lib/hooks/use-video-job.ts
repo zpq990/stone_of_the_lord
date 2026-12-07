@@ -1,9 +1,14 @@
 "use client";
 
 import { useCallback, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 
 import type {
+  VideoJob,
   VideoJobCreated,
   VideoJobDetail,
 } from "@/lib/api/aliases";
@@ -131,6 +136,22 @@ export function useVideoJob(id: string | undefined) {
     refetchInterval: (query) => {
       const status = query.state.data?.status;
       return status === "queued" || status === "running" ? 1500 : false;
+    },
+  });
+}
+
+export function useCancelVideoJob() {
+  const { client } = useAuth();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      client.post<VideoJob>(`/api/v1/agents/video/jobs/${id}/cancel`, {}),
+    onSuccess: (job) => {
+      queryClient.setQueryData<VideoJobDetail>(
+        ["video", "detail", job.id],
+        (current) => (current ? { ...current, ...job } : current),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["video"] });
     },
   });
 }

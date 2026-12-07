@@ -31,6 +31,7 @@ export interface AggregateStreamState {
 
 export interface AggregateState {
   status: AggregateOverallStatus;
+  aggregateId?: string;
   streams: Record<string, AggregateStreamState>;
   order: string[];
   error?: AggregateStreamError;
@@ -116,24 +117,41 @@ export function reduceAggregateEvent(
 
   if (event.event === "meta") {
     const items = Array.isArray(payload.streams) ? payload.streams : [];
-    const streams: Record<string, AggregateStreamState> = {};
-    const order: string[] = [];
+    const streams: Record<string, AggregateStreamState> = { ...state.streams };
+    const order = [...state.order];
     for (const item of items) {
       const record = asRecord(item);
       const streamId = asString(record?.stream_id);
       if (!record || !streamId) continue;
+      const existing = state.streams[streamId];
+      const status: AggregateStreamStatus =
+        existing && existing.status !== "running"
+          ? existing.status
+          : record.status === "failed"
+            ? "error"
+            : "running";
       streams[streamId] = {
+        ...existing,
         streamId,
-        agent: asString(record.agent) ?? streamId,
-        taskId: asString(record.task_id),
-        model: asString(record.model),
-        text: state.streams[streamId]?.text ?? "",
-        status: record.status === "failed" ? "error" : "running",
-        error: asError(record.error),
+        agent: asString(record.agent) ?? existing?.agent ?? streamId,
+        taskId: asString(record.task_id) ?? existing?.taskId,
+        model: asString(record.model) ?? existing?.model,
+        text: existing?.text ?? "",
+        status,
+        error:
+          status === "error"
+            ? (existing?.error ?? asError(record.error))
+            : existing?.error,
       };
-      order.push(streamId);
+      if (!order.includes(streamId)) order.push(streamId);
     }
-    return { status: "streaming", streams, order };
+    return {
+      ...state,
+      aggregateId: asString(payload.aggregate_id) ?? state.aggregateId,
+      status: state.status === "idle" ? "streaming" : state.status,
+      streams,
+      order,
+    };
   }
 
   if (event.event === "token") {

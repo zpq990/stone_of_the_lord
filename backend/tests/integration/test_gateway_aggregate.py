@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
-import pytest
 from sqlalchemy import select
 
 from app.agents.generation import GenerationRunner, generation_slot_key
@@ -28,6 +26,27 @@ def parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
             event = line.split(":", 1)[1].strip()
         elif line.startswith("data:") and event:
             frames.append((event, json.loads(line.split(":", 1)[1].strip())))
+    return frames
+
+
+def parse_sse_ids(text: str) -> list[tuple[str | None, str, dict[str, Any]]]:
+    frames: list[tuple[str | None, str, dict[str, Any]]] = []
+    event_id: str | None = None
+    event: str | None = None
+    data: str | None = None
+    for line in [*text.splitlines(), ""]:
+        if not line:
+            if event is not None and data is not None:
+                frames.append((event_id, event, json.loads(data)))
+            event_id = None
+            event = None
+            data = None
+        elif line.startswith("id:"):
+            event_id = line.split(":", 1)[1].strip()
+        elif line.startswith("event:"):
+            event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data = line.split(":", 1)[1].strip()
     return frames
 
 
@@ -89,50 +108,6 @@ class SecondCallFailsLLM(MockLLMClient):
             max_tokens=max_tokens,
         ):
             yield token
-
-
-class SerializedDataLayer:
-    """Serialize data-layer calls for the single-connection test harness.
-
-    The `env` fixture binds every session to one connection so each test can
-    roll back. Concurrent aggregate producers would otherwise open overlapping
-    savepoints on that connection, which SQLAlchemy rejects. Production uses a
-    pooled session per call, so this shim is test-only.
-    """
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-        self._lock = asyncio.Lock()
-
-    def __getattr__(self, name: str) -> Any:
-        attr = getattr(self._inner, name)
-        if not callable(attr):
-            return attr
-
-        async def serialized(*args: Any, **kwargs: Any) -> Any:
-            async with self._lock:
-                return await attr(*args, **kwargs)
-
-        return serialized
-
-
-@pytest.fixture
-def serialized_data_layer(env):
-    inner = env.app.state.data_layer
-    wrapped = SerializedDataLayer(inner)
-    env.app.state.data_layer = wrapped
-    env.app.state.generation_runner.data_layer = wrapped
-    # The event indexer and retrieval service also hold the single-connection
-    # session factory; disable them so only the serialized data layer touches it.
-    vector_index = getattr(env.app.state, "vector_index", None)
-    retrieval = getattr(env.app.state, "retrieval", None)
-    env.app.state.vector_index = None
-    env.app.state.retrieval = None
-    yield wrapped
-    env.app.state.data_layer = inner
-    env.app.state.generation_runner.data_layer = inner
-    env.app.state.vector_index = vector_index
-    env.app.state.retrieval = retrieval
 
 
 async def test_aggregate_streams_two_agents_and_audits_once(
@@ -519,9 +494,10 @@ async def test_aggregate_capacity_is_all_or_nothing(env, create_user, login) -> 
 
 
 async def test_aggregate_disconnect_keeps_children_running(
-    env, create_user, serialized_data_layer
+    env, create_user, login, serialized_data_layer
 ) -> None:
     user = await create_user("agg-disconnect")
+    auth = {"Authorization": f"Bearer {(await login('agg-disconnect'))['accessToken']}"}
     principal = Principal(
         user_id=user.id,
         tenant_id=user.tenant_id,
@@ -553,9 +529,13 @@ async def test_aggregate_disconnect_keeps_children_running(
     )
     assert outcome.stream is not None
     first = await anext(outcome.stream)
-    assert "meta" in first
+    first_frame = parse_sse(first)[0]
+    assert first_frame[0] == "meta"
+    aggregate_id = first_frame[1]["aggregate_id"]
+    assert aggregate_id
     await outcome.stream.aclose()
     await runner.wait_idle()
+    await pipeline.wait_background()
 
     assert len(audits) == 1
     assert audits[0].intent == "aggregate"
@@ -564,3 +544,13 @@ async def test_aggregate_disconnect_keeps_children_running(
     assert {task.type for task in tasks} == {"research", "copywriting"}
     assert {task.status for task in tasks} == {"completed"}
     assert await env.redis.zcard(generation_slot_key(user.id)) == 0
+
+    replay = await env.client.get(f"/api/v1/stream/aggregate/{aggregate_id}", headers=auth)
+    assert replay.status_code == 200, replay.text
+    frames = parse_sse_ids(replay.text)
+    assert frames[0][1] == "meta"
+    token_frames = [frame for frame in frames if frame[1] == "token"]
+    assert len(token_frames) >= 2
+    assert any(frame[1] == "stream_done" for frame in frames)
+    assert frames[-1][1] == "done"
+    assert all(frame[0] for frame in frames[1:])

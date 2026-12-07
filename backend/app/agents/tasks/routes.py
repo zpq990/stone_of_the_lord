@@ -13,10 +13,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
+from redis.asyncio import Redis
 
 from app.auth.deps import get_principal
-from app.common.deps import get_settings_dep, get_task_stream
-from app.common.errors import ValidationError
+from app.common.aggregate_stream import AggregateStreamRegistry
+from app.common.cancellation import CancellationStore
+from app.common.deps import get_redis, get_settings_dep, get_task_stream
+from app.common.errors import (
+    Conflict,
+    NotFound,
+    ServiceUnavailable,
+    ValidationError,
+)
 from app.common.principal import Principal
 from app.common.schemas import CamelModel
 from app.common.sse import encode_sse, sse_response
@@ -36,6 +44,8 @@ STREAM_MAX_SECONDS = 900.0
 
 TERMINAL_EVENTS = frozenset({"done", "error"})
 _TOKEN_STREAM_TYPES = frozenset({"research", "copywriting"})
+_CANCELLABLE_TASK_TYPES = frozenset({"research", "copywriting"})
+_ACTIVE_TASK_STATUSES = frozenset({"queued", "running"})
 _CURSOR_PATTERN = re.compile(r"^\d+(-\d+)?$")
 
 
@@ -109,6 +119,64 @@ async def get_task(
     data_layer: Annotated[DataLayerService, Depends(get_data_layer)],
 ) -> TaskOut:
     result = await data_layer.get("agent_task", task_id, principal.tenant_id, principal.user_id)
+    return TaskOut.model_validate({**result, "progress": _task_progress(result.get("result"))})
+
+
+async def _wait_for_cancel(
+    task_id: UUID,
+    principal: Principal,
+    data_layer: DataLayerService,
+    settings: Settings,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + settings.cancellation_wait_seconds
+    task = await data_layer.get("agent_task", task_id, principal.tenant_id, principal.user_id)
+    while str(task.get("status")) in _ACTIVE_TASK_STATUSES:
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.1)
+        task = await data_layer.get("agent_task", task_id, principal.tenant_id, principal.user_id)
+    return task
+
+
+@router.post("/{task_id}/cancel", response_model=TaskOut)
+async def cancel_task(
+    task_id: UUID,
+    principal: Annotated[Principal, Depends(get_principal)],
+    data_layer: Annotated[DataLayerService, Depends(get_data_layer)],
+    settings: Annotated[Settings, Depends(get_settings_dep)],
+    redis: Annotated[Redis, Depends(get_redis)],
+) -> TaskOut:
+    """Request cooperative cancellation of a running generation task.
+
+    The worker that owns the producer polls the Redis signal and cancels its
+    local LLM stream; this route only records the request and waits briefly for
+    the owner to write the terminal state. Video jobs use their job endpoint.
+    """
+    task = await data_layer.get("agent_task", task_id, principal.tenant_id, principal.user_id)
+    task_type = str(task.get("type") or "general")
+    if task_type not in _CANCELLABLE_TASK_TYPES:
+        raise ValidationError(
+            "Only research/copywriting tasks support this cancellation endpoint",
+            details={"reason": "task_not_cancellable", "type": task_type},
+        )
+    if str(task.get("status")) not in _ACTIVE_TASK_STATUSES:
+        raise Conflict("Only active tasks can be cancelled")
+
+    cancellation = CancellationStore(
+        redis,
+        ttl_seconds=settings.cancellation_ttl_seconds,
+    )
+    try:
+        await cancellation.request(task_id)
+    except Exception:
+        logger.warning(
+            "failed to request task cancellation",
+            extra={"task_id": str(task_id)},
+            exc_info=True,
+        )
+        raise ServiceUnavailable("Cancellation service is unavailable") from None
+
+    result = await _wait_for_cancel(task_id, principal, data_layer, settings)
     return TaskOut.model_validate({**result, "progress": _task_progress(result.get("result"))})
 
 
@@ -408,3 +476,160 @@ async def stream_task(
             )
         )
     return sse_response(_task_events(task_id, task, request, principal, data_layer))
+
+
+async def _aggregate_stored_events(
+    aggregate_id: UUID,
+    meta: dict[str, Any],
+    request: Request,
+    registry: AggregateStreamRegistry,
+    store: TaskStreamStore,
+    settings: Settings,
+    cursor: str,
+) -> AsyncIterator[str]:
+    """Replay an aggregate stream and tail it, from any worker."""
+    yield encode_sse("meta", meta)
+
+    started = time.monotonic()
+    last_ping = time.monotonic()
+    last_status_check = time.monotonic()
+    while True:
+        if await request.is_disconnected():
+            return
+
+        now = time.monotonic()
+        if now - started >= STREAM_MAX_SECONDS:
+            yield encode_sse(
+                "error",
+                {
+                    "code": "stream_timeout",
+                    "message": "Aggregate is still running; retry with ?after=",
+                    "retryable": False,
+                },
+            )
+            return
+
+        try:
+            events = await store.read(
+                aggregate_id,
+                after=cursor,
+                block_ms=settings.task_stream_read_block_ms,
+            )
+        except Exception:
+            logger.warning(
+                "aggregate stream read failed",
+                extra={"aggregate_id": str(aggregate_id)},
+                exc_info=True,
+            )
+            yield encode_sse(
+                "error",
+                {
+                    "code": "stream_unavailable",
+                    "message": "Unable to read aggregate stream",
+                    "retryable": True,
+                },
+            )
+            return
+
+        if events:
+            for event in events:
+                cursor = event.event_id
+                # The synthesized meta is always first; skip the stored copy.
+                if event.event == "meta":
+                    continue
+                yield encode_sse(event.event, event.data, event_id=event.event_id)
+                if event.event in TERMINAL_EVENTS:
+                    return
+            last_ping = time.monotonic()
+            continue
+
+        now = time.monotonic()
+        if now - last_ping >= settings.sse_ping_seconds:
+            yield encode_sse("ping", {})
+            last_ping = now
+
+        if now - last_status_check < settings.task_stream_status_check_seconds:
+            continue
+        last_status_check = now
+
+        # A terminal frame may have landed after the blocking read returned.
+        try:
+            tail = await store.read(aggregate_id, after=cursor, block_ms=None)
+        except Exception:
+            tail = []
+        for event in tail:
+            cursor = event.event_id
+            if event.event == "meta":
+                continue
+            yield encode_sse(event.event, event.data, event_id=event.event_id)
+            if event.event in TERMINAL_EVENTS:
+                return
+
+        try:
+            terminal = await registry.terminal(aggregate_id)
+        except Exception:
+            logger.warning(
+                "aggregate registry read failed",
+                extra={"aggregate_id": str(aggregate_id)},
+                exc_info=True,
+            )
+            yield encode_sse(
+                "error",
+                {
+                    "code": "stream_unavailable",
+                    "message": "Unable to read aggregate stream",
+                    "retryable": True,
+                },
+            )
+            return
+        if terminal is not None:
+            terminal_event, terminal_data = terminal
+            yield encode_sse(terminal_event, terminal_data)
+            return
+
+
+@stream_router.get("/aggregate/{aggregate_id}")
+async def stream_aggregate(
+    aggregate_id: UUID,
+    request: Request,
+    principal: Annotated[Principal, Depends(get_principal)],
+    store: Annotated[TaskStreamStore, Depends(get_task_stream)],
+    settings: Annotated[Settings, Depends(get_settings_dep)],
+    after: Annotated[str | None, Query()] = None,
+) -> StreamingResponse:
+    """Replay a gateway aggregate stream on any worker.
+
+    The aggregate dispatch registers owner + initial meta in Redis. Replay
+    requires the same tenant/user; missing or mismatched ownership is reported
+    as 404 so stream existence is not leaked. ``?after=<stream-id>`` (or
+    ``Last-Event-ID``) resumes strictly after that frame; without a cursor the
+    full stored stream is replayed from the beginning.
+    """
+    cursor = _parse_cursor(after, request.headers.get("last-event-id"))
+    registry = AggregateStreamRegistry(store.redis, ttl_seconds=store.ttl_seconds)
+    try:
+        meta = await registry.authorize(
+            aggregate_id,
+            tenant_id=principal.tenant_id,
+            user_id=principal.user_id,
+        )
+    except Exception:
+        logger.warning(
+            "aggregate registry lookup failed",
+            extra={"aggregate_id": str(aggregate_id)},
+            exc_info=True,
+        )
+        raise ServiceUnavailable("Aggregate stream storage is unavailable") from None
+    if meta is None:
+        raise NotFound("Aggregate stream not found")
+    return sse_response(
+        _aggregate_stored_events(
+            aggregate_id,
+            meta,
+            request,
+            registry,
+            store,
+            settings,
+            cursor,
+        )
+    )

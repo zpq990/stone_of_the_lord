@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -94,7 +95,7 @@ async def test_cancel_tasks_waits_and_cancels() -> None:
 
 def _runner() -> GenerationRunner:
     return GenerationRunner(
-        settings=object(),  # type: ignore[arg-type]
+        settings=SimpleNamespace(cancellation_ttl_seconds=3600),  # type: ignore[arg-type]
         redis=object(),  # type: ignore[arg-type]
         data_layer=object(),  # type: ignore[arg-type]
         registry=object(),  # type: ignore[arg-type]

@@ -1,6 +1,6 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；跨 worker 编排取消；Redis 并发槽租约；SSE 跨 worker token 回放；Redis 共享熔断；有界 shutdown；周期回收 advisory lock 互斥；NATS JetStream 事件总线（可选））**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，编排 owner 能识别其他 worker 写入的取消终态并回收本地子视频（默认仍单 worker）；生成 token 已写入 Redis Stream，任意 worker 可按 `after`/`Last-Event-ID` 回放并接管 SSE 连接；周期回收已用 PostgreSQL 事务级 advisory lock 保证每轮单 worker 执行；事件总线可选 NATS JetStream（多 worker 共享 durable consumer）；research 已落地首个 LangGraph 深度调研图（查询规划 → 并行搜索 → 反思补查），跨 Agent LangGraph 编排仍后置。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；编排与独立视频/生成任务跨 worker 取消；Redis 并发槽租约；SSE 跨 worker token/聚合流回放；Redis 共享熔断；有界 shutdown；周期回收 advisory lock 互斥；NATS JetStream 事件总线（可选））**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，取消信号通过 Redis 跨 worker 送达真正持有 producer 的实例（默认仍单 worker）；生成 token 已写入 Redis Stream，任意 worker 可按 `after`/`Last-Event-ID` 回放并接管 SSE 连接；周期回收已用 PostgreSQL 事务级 advisory lock 保证每轮单 worker 执行；事件总线可选 NATS JetStream（多 worker 共享 durable consumer）；research 已落地首个 LangGraph 深度调研图（查询规划 → 并行搜索 → 反思补查），跨 Agent LangGraph 编排仍后置。
 
 设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.31）。风险与已知问题：`docs/风险与已知问题.md`。
 
@@ -112,7 +112,7 @@ stone models list
 
 ## Web UI（Next.js，端口 3000）
 
-已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。全局 Agent 识别为销售意图后会**自动解析一句话并展示待确认预览**：可查询客户，或确认后创建名片/拜访计划/拜访记录；多个同名客户会给出候选，过期或重复确认有明确提示。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果。视频页支持多图 + 可选配音**上传或从素材库复用**、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），图片/音频可从本地上传或**直接复用素材库**（支持一键选最近 5 张），创建编排任务；详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
+已覆盖全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频与客户数据生成。全局 Agent 识别为销售意图后会**自动解析一句话并展示待确认预览**：可查询客户，或确认后创建名片/拜访计划/拜访记录；多个同名客户会给出候选，过期或重复确认有明确提示。调研/文案支持 SSE 逐字流式生成、模型选择、搜索降级提示、历史与详情；停止接收后后台继续生成并可轮询出结果，也可再点“取消后台生成”真正终止服务端任务。视频页支持多图 + 可选配音**上传或从素材库复用**、异步渲染进度、脚本展示与成片播放/下载（成片经带 Bearer 的 Blob URL 播放）；running/queued 时可在详情页取消。客户数据生成页支持选择 1–10 位客户与拜访记录（或每位客户最近 N 条），图片/音频可从本地上传或**直接复用素材库**（支持一键选最近 5 张），创建编排任务；详情页展示取数来源、步骤进度与成片；客户名片详情可一键深链预选。运行中的编排可在详情页取消（确认框；同时终止 ffmpeg 并释放并发槽），失败后可重试为一条新任务。
 
 ```bash
 cd apps/web
@@ -175,10 +175,17 @@ curl -N "http://127.0.0.1:9560/api/v1/stream/<task_id>?after=<stream_id>" \
 
 curl -s http://127.0.0.1:9560/api/v1/agents/research -H "Authorization: Bearer $TOKEN"
 curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $TOKEN"
+
+# 真正取消后台 research/copywriting 任务（停止接收后仍可调用）
+curl -s -X POST http://127.0.0.1:9560/api/v1/tasks/<task_id>/cancel \
+  -H "Authorization: Bearer $TOKEN"
+# -> 200 {status:"failed", result:{error:"cancelled"}}；重复取消/终态 409，他人 404，非该类型 400
 ```
 
-- **跨 worker 回放**：research/copywriting 的 SSE 帧写入 Redis Stream（`task:stream:v1:<task_id>`），producer 在没有客户端连接时也继续写入；任意 worker 的 `GET /api/v1/stream/{task_id}` 都能按游标补发并 tail 到完成。Web 端在 `stream_incomplete`/网络中断时自动 GET 续传。
-- 回放有保留期：默认 1 小时、最多 20000 帧（`STONE_TASK_STREAM_*`）；过期或超长后回退为任务状态流（只有 `done/result_id`，无 token）。aggregate 聚合流没有父任务 id，断连后仍通过子任务 id 找回。
+- **取消传播（v1.33）**：research/copywriting 与视频任务在创建后各起一个 owner watcher，按 `STONE_CANCELLATION_POLL_SECONDS`（默认 0.5s）读取 Redis 信号 `task:cancel:v1:<agent_task_id>`；命中后取消本地 producer/ffmpeg，由 owner 写 failed + `result.error="cancelled"`、发 SSE `error code=cancelled` 并释放并发槽。取消端点写信号后最多等待 `STONE_CANCELLATION_WAIT_SECONDS`（默认 2s），超时仍返回 running，由前端继续轮询。信号 TTL 默认 3600s；Redis 不可用时端点返回 503，任务继续运行（租约回收兜底）。
+
+- **跨 worker 回放**：research/copywriting 与 gateway aggregate 的 SSE 帧写入 Redis Stream（`task:stream:v1:<id>`），producer 在没有客户端连接时也继续写入；任意 worker 的 `GET /api/v1/stream/{task_id}`（单任务）或 `GET /api/v1/stream/aggregate/{aggregate_id}`（聚合）都能按游标补发并 tail 到完成。Web 端在 `stream_incomplete`/网络中断时自动 GET 续传。
+- 回放有保留期：默认 1 小时、最多 20000 帧（`STONE_TASK_STREAM_*`）；过期或超长后回退为任务状态流（单任务只有 `done/result_id`，无 token）。aggregate 流在 registry 过期后返回 404；两者都不恢复执行，worker 崩溃只保留已写入帧。
 - **没有 LLM key** 时可用 `STONE_LLM_PROVIDER=mock` 验证完整链路。
 - `STONE_LLM_DEFAULT_MODEL` 可写别名（`llm/deepseek-v4-pro`）或真实模型名（`deepseek-v4-pro`），两种都支持。
 - **深度调研（v1.31）**：`depth=deep` 在 `prepare` 阶段运行 LangGraph（规划最多 4 个查询 → 并行搜索 → 最多 1 次反思补查），复用现有任务、租约、并发槽、SSE 与搜索缓存；默认 90s 超时，规划/反思/整图失败会回退为标准单查询。`depth` 默认 `standard`；deep 必须 `useSearch=true`，否则 400 `deep_research_requires_search`；`STONE_RESEARCH_DEEP_ENABLED=false` 时 400 `deep_research_disabled`。参数见 `STONE_RESEARCH_DEEP_MAX_QUERIES/MAX_ROUNDS/MAX_RESULTS/LLM_MAX_TOKENS/TIMEOUT_SECONDS`；无 checkpoint/断点续跑，跨 Agent LangGraph 编排仍后置。
@@ -218,7 +225,7 @@ curl -N -X POST http://127.0.0.1:9560/api/v1/gateway/dispatch \
   -d '{"input":"AI CRM 市场趋势，写一条朋友圈新品文案","responseMode":"aggregate","intents":["research","copywriting"],"payload":{"useSearch":false}}'
 ```
 
-- `aggregate`：仅支持 `research` + `copywriting` 两路，必须传 2 个及以上且不重复的可流式 `intents`；也可先调 `/gateway/route` 获取自动建议后由用户点击启动。执行前会按意图拆分混合输入（如“调研 X 并写一条朋友圈文案”），拆分不可靠时回退完整 input；显式 `payload.topic` / `payload.purpose` 优先。帧为 `meta`（含两路 `task_id`）/ `token`（带 `stream_id`）/ `stream_done` / `stream_error`，全部结束发一次 `done{status}`。子流失败不会中断另一路；每个子流仍可用 `/api/v1/tasks/{id}` 与对应结果端点查询。一次性预占两路并发槽位，所以用户已有生成任务时会 429。
+- `aggregate`：仅支持 `research` + `copywriting` 两路，必须传 2 个及以上且不重复的可流式 `intents`；也可先调 `/gateway/route` 获取自动建议后由用户点击启动。执行前会按意图拆分混合输入（如“调研 X 并写一条朋友圈文案”），拆分不可靠时回退完整 input；显式 `payload.topic` / `payload.purpose` 优先。帧为 `meta`（含 `aggregate_id` 与两路 `task_id`）/ `token`（带 `stream_id`）/ `stream_done` / `stream_error`，全部结束发一次 `done{status}`。子流失败不会中断另一路；每个子流仍可用 `/api/v1/tasks/{id}` 与对应结果端点查询。断线后可用 `GET /api/v1/stream/aggregate/{aggregate_id}?after=<frame-id>`（或 `Last-Event-ID`）在任意 worker 回放；一次性预占两路并发槽位，所以用户已有生成任务时会 429。
 - `research` / `copywriting`：`stream`（默认）或 `async`；`query` / `sales` / `general`：仅 `sync`；`video` / `orchestration`：仅 `async`（`auto`/`async` 都返回 202，`sync`/`stream` 返回 400）。
 - `query` 的 `references` 会按 scope 合并调研/文案历史与编排任务（编排需同时具备 `sales:rw + video:rw`）；`orchestration` 需要同时具备 `sales:rw` 与 `video:rw`，返回体额外包含 `runId` / `runUrl`。
 - `sales` 返回 `needs_structured_request` 与结构化端点链接，不基于自然语言直接写入。
@@ -244,6 +251,11 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs \
 
 # 3. 轮询详情 / 任务状态（也可走 /api/v1/stream/{taskId} 的 progress 帧）
 curl -s http://127.0.0.1:9560/api/v1/agents/video/jobs/<jobId> -H "Authorization: Bearer $TOKEN"
+
+# 3.1 取消 queued/running 任务（200；跨 worker 信号，owner 终止 ffmpeg 并释放槽）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/video/jobs/<jobId>/cancel \
+  -H "Authorization: Bearer $TOKEN"
+# -> 200 {status:"failed", error:"Video task cancelled"}；终态重复取消 409，他人 404
 
 # 4. 下载成片（detail 的 downloadUrl）
 curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/<outputMaterialId> -H "Authorization: Bearer $TOKEN"
@@ -343,7 +355,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 
 - 步骤：`collect`（创建请求内同步完成）→ `video`（异步子视频任务）；整体进度 `10 → 15 + 子进度 × 0.8 ≤ 95 → 100`。
 - 取消为协作式：编排 runner 在下一个轮询点停止并取消子视频（终止 ffmpeg、释放视频并发槽），run/step/父任务置 failed、`stage="cancelled"`；端点最多等待 10s。
-- 跨 worker 取消（v1.24）：取消端点即使落在其他 worker，owner 也会在下一个轮询点发现 run 已 failed（或 owner 变化），主动取消本进程的子视频；`LeaseLost` 同样触发该收尾，因此不需要粘性路由即可让 ffmpeg 停止并释放槽。仅覆盖编排（子视频与 run 同进程创建）。
+- 跨 worker 取消（v1.24 / v1.33）：编排取消即使落在其他 worker，owner 也会在下一个轮询点发现 run 已 failed（或 owner 变化），主动取消本进程的子视频；`LeaseLost` 同样触发该收尾，因此不需要粘性路由即可让 ffmpeg 停止并释放槽。独立视频与 research/copywriting 任务通过 Redis 信号 + owner watcher 获得同样的跨 worker 取消；取消是协作式的，延迟取决于 poll 间隔与 owner 存活。
 - 子视频失败且错误码为瞬时类（`video_render_failed` / `video_script_failed` / `internal_error` / `upstream_error` / `upstream_timeout`）时自动重试 **1 次**；`attempts` 随 run 返回并在 Web 展示。用户输入错误、限流、取消、超时不自动重试。
 - 手动重试只允许 `failed` 编排，会重新校验客户/拜访/素材并创建**新 run**；`queued/running` 重试返回 409。
 - 取数通过数据底层服务完成，任一所选客户/记录不存在或属于他人时返回 404；显式记录不属于所选客户时返回 400。
@@ -360,13 +372,13 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 - 启动与周期回收只失败**租约过期或为 NULL** 的任务（`lease_expired` / `server_restarted`），不会误杀其他 worker 的活跃任务；research/copywriting 也纳入了回收。
 - 任务终态/进度写入带 owner + status 前置条件；任务被回收或取消后，原 owner 的迟到写入返回 `409 lease_lost`（内部抛 `LeaseLost` 停止工作），不会把 failed 覆盖回 completed。
 - **并发槽租约（v1.25）**：生成/视频槽存于 Redis ZSET（`gen:slots:v2:{user}` / `video:slots:v2:{user}`），每个槽是带到期时间的独立 member；获取在 WATCH/MULTI 中先清理过期槽再原子判定上限，进程崩溃后最长一个 TTL（默认 90s）自动回收，不再占用 1 小时。后台每 20s 续租；release 只删自己的 member。
-- **SSE 跨 worker 接管（v1.26）**：研究/文案生成帧写入 `task:stream:v1:<task_id>` Redis Stream；`GET /api/v1/stream/{task_id}?after=<id>` 或 `Last-Event-ID` 头可在任意 worker 补发缺失 token 并 tail 到 `done`。producer 在客户端断连后继续生成并落流；连接只接管读流，不接管执行（worker 崩溃仍由租约回收置 failed）。
+- **SSE 跨 worker 接管（v1.26 / v1.32）**：研究/文案生成帧与 gateway aggregate 合并帧分别写入 `task:stream:v1:<task_id>` / `task:stream:v1:<aggregate_id>` Redis Stream；`GET /api/v1/stream/{task_id}?after=<id>`（或 `Last-Event-ID` 头）与 `GET /api/v1/stream/aggregate/{aggregate_id}?after=<id>` 可在任意 worker 补发缺失帧并 tail 到 `done`。aggregate 的 owner/初始 meta 存在 `aggregate:stream:meta:v1:<id>`，按 tenant/user 鉴权。producer 在客户端断连后继续生成并落流；连接只接管读流，不接管执行（worker 崩溃仍由租约回收置 failed，已写入帧可回放）。
 - **共享熔断（v1.27）**：每个 intent 的 `CLOSED/OPEN/HALF_OPEN`、失败计数与半开探针存 Redis Hash `gateway:breaker:v1:<intent>`，WATCH/MULTI 原子转移；半开探针带租约，超时未回报按失败处理并重新 OPEN，避免崩溃探针永久占满。Redis 故障/超时或 WATCH 冲突耗尽时 fail-open。OPEN 中的迟到成功被忽略。
 - **有界 shutdown（v1.28）**：lifespan 关闭使用总预算 `STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10s）。generation 先自然收尾（剩余预算的 75%），超时后强制取消；video/orchestration/pipeline、心跳、event bus、Redis/engine 关闭均有界。`_shutting_down` 门禁拒绝关闭期间的新任务。超时被放弃的任务会在 TTL（90s）后由其他 worker 回收。使用 Docker/systemd 时 `stop_grace_period`/`TimeoutStopSec` 需明显大于预算；长连接/SSE 还需 uvicorn `--timeout-graceful-shutdown`。
 - **回收互斥（v1.29）**：启动回收与每轮周期回收先取 PostgreSQL 事务级 advisory lock（`pg_try_advisory_xact_lock`，key `0x53544F4E`），只有一个 worker 执行三个 reconciler，其余跳过。锁随事务结束自动释放，无需 TTL/续租；循环加 ±20% 抖动。取锁本身失败时 fail-open 执行未加锁回收（reconciler 幂等）。
 - **NATS 事件总线（v1.30，可选）**：`STONE_EVENT_BUS_BACKEND=nats` 时事件按 `events.{domain}.{entity}.{action}.v1` 发布到 JetStream stream `STONE_EVENTS`；各 worker 共享 durable pull consumer，每个事件只被一个 worker 消费，`Nats-Msg-Id=event_id` 去重，失败 `nak`、达到 `max_deliver` 后 `term`。`/ready` 增加 `event_bus` 检查。默认 `inprocess`，本地开发无需 NATS。
-- 默认仍以 `--workers 1` 运行；多 worker 必须显式设置 `STONE_EVENT_BUS_BACKEND=nats` 并启动 NATS。aggregate 聚合流级接管仍待完成；编排跨 worker 取消、并发槽租约、单任务 SSE 回放、共享熔断、有界 shutdown、回收互斥与 NATS 事件总线已支持。详见 `docs/风险与已知问题.md`。
-- 配置：`STONE_INSTANCE_ID`（默认 `host:pid:random`，**多进程必须唯一**，不要在生产写死）、`STONE_TASK_LEASE_TTL_SECONDS`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS`、`STONE_TASK_MAINTENANCE_ENABLED`、`STONE_GENERATION_RECONCILE_ON_STARTUP`；槽租约 `STONE_SLOT_LEASE_TTL_SECONDS`（默认 90）、`STONE_SLOT_LEASE_HEARTBEAT_SECONDS`（默认 20）、`STONE_SLOT_LEASE_MAINTENANCE_ENABLED`；SSE 流 `STONE_TASK_STREAM_TTL_SECONDS`（默认 3600）、`STONE_TASK_STREAM_MAX_EVENTS`（默认 20000）、`STONE_TASK_STREAM_READ_BLOCK_MS`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS`；熔断 `STONE_GATEWAY_BREAKER_BACKEND`（默认 `redis`）、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS`（默认 180）、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS`（默认 3600）、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS`（默认 0.5）；关闭 `STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10，0 表示不等待）；事件总线 `STONE_EVENT_BUS_BACKEND`（`inprocess`/`nats`）、`STONE_NATS_URL`、`STONE_NATS_EVENT_STREAM`、`STONE_NATS_EVENT_SUBJECT_PREFIX`（同一 NATS 上不同环境必须使用不同 stream/prefix，避免 subject 重叠）、`STONE_NATS_EVENT_RETENTION_SECONDS`、`STONE_NATS_CONSUMER_MAX_DELIVER`、`STONE_NATS_CONSUMER_ACK_WAIT_SECONDS`、`STONE_NATS_CONSUMER_MAX_ACK_PENDING`。
+- 默认仍以 `--workers 1` 运行；多 worker 必须显式设置 `STONE_EVENT_BUS_BACKEND=nats` 并启动 NATS。aggregate 聚合流级回放、编排与独立视频/生成任务跨 worker 取消、并发槽租约、单任务 SSE 回放、共享熔断、有界 shutdown、回收互斥与 NATS 事件总线已支持；多 worker 压测、取消/槽位指标与 Redis 故障演练仍待完成。详见 `docs/风险与已知问题.md`。
+- 配置：`STONE_INSTANCE_ID`（默认 `host:pid:random`，**多进程必须唯一**，不要在生产写死）、`STONE_TASK_LEASE_TTL_SECONDS`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS`、`STONE_TASK_MAINTENANCE_ENABLED`、`STONE_GENERATION_RECONCILE_ON_STARTUP`；取消 `STONE_CANCELLATION_POLL_SECONDS`（默认 0.5）、`STONE_CANCELLATION_TTL_SECONDS`（默认 3600）、`STONE_CANCELLATION_WAIT_SECONDS`（默认 2）；槽租约 `STONE_SLOT_LEASE_TTL_SECONDS`（默认 90）、`STONE_SLOT_LEASE_HEARTBEAT_SECONDS`（默认 20）、`STONE_SLOT_LEASE_MAINTENANCE_ENABLED`；SSE 流 `STONE_TASK_STREAM_TTL_SECONDS`（默认 3600）、`STONE_TASK_STREAM_MAX_EVENTS`（默认 20000）、`STONE_TASK_STREAM_READ_BLOCK_MS`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS`；熔断 `STONE_GATEWAY_BREAKER_BACKEND`（默认 `redis`）、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS`（默认 180）、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS`（默认 3600）、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS`（默认 0.5）；关闭 `STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10，0 表示不等待）；事件总线 `STONE_EVENT_BUS_BACKEND`（`inprocess`/`nats`）、`STONE_NATS_URL`、`STONE_NATS_EVENT_STREAM`、`STONE_NATS_EVENT_SUBJECT_PREFIX`（同一 NATS 上不同环境必须使用不同 stream/prefix，避免 subject 重叠）、`STONE_NATS_EVENT_RETENTION_SECONDS`、`STONE_NATS_CONSUMER_MAX_DELIVER`、`STONE_NATS_CONSUMER_ACK_WAIT_SECONDS`、`STONE_NATS_CONSUMER_MAX_ACK_PENDING`。
 
 ## 测试与质量门
 

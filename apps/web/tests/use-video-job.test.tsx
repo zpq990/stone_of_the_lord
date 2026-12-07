@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { uploadMedia } from "@/lib/api/uploads";
 import { ApiError } from "@/lib/api/client";
-import { toSubmissionError, useVideoSubmission } from "@/lib/hooks/use-video-job";
+import { toSubmissionError, useCancelVideoJob, useVideoSubmission } from "@/lib/hooks/use-video-job";
 
 const { post } = vi.hoisted(() => ({ post: vi.fn() }));
 
@@ -126,6 +126,29 @@ describe("useVideoSubmission", () => {
       storyboard: false,
     });
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["materials"] });
+  });
+});
+
+describe("useCancelVideoJob", () => {
+  it("posts the cancel endpoint and invalidates video queries", async () => {
+    post.mockClear();
+    post.mockResolvedValue({ id: "job-1", status: "failed" });
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const { result } = renderHook(() => useCancelVideoJob(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      const job = await result.current.mutateAsync("job-1");
+      expect(job.status).toBe("failed");
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      "/api/v1/agents/video/jobs/job-1/cancel",
+      {},
+    );
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["video"] });
   });
 });
 

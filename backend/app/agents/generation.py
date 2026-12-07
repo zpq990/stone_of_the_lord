@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from redis.asyncio import Redis
 from redis.exceptions import WatchError
 
+from app.common.cancellation import CancellationStore
 from app.common.errors import (
     AppError,
     RateLimited,
@@ -275,6 +276,10 @@ class GenerationRunner:
         self.llm_client = llm_client
         self.clock = clock
         self.task_stream = task_stream
+        self.cancellation = CancellationStore(
+            redis,
+            ttl_seconds=settings.cancellation_ttl_seconds,
+        )
         self.slot_heartbeat = slot_heartbeat
         self._tasks: set[asyncio.Task[None]] = set()
         self._shutting_down = False
@@ -447,15 +452,18 @@ class GenerationRunner:
                     result={"error": "cancelled", "message": "Generation cancelled"},
                     trace_id=trace_id,
                 )
-                await publish(
+                error_payload = {
+                    "code": "cancelled",
+                    "message": "Generation cancelled",
+                    "retryable": False,
+                }
+                error_id = await publish(
                     "error",
-                    {
-                        "code": "cancelled",
-                        "message": "Generation cancelled",
-                        "retryable": False,
-                    },
+                    error_payload,
                     refresh_ttl=True,
                 )
+                if not state["consumer_closed"]:
+                    await queue.put(QueuedEvent("error", error_payload, error_id))
                 raise
             except AppError as exc:
                 await self._fail(
@@ -502,6 +510,9 @@ class GenerationRunner:
         producer_task = asyncio.create_task(producer())
         self._tasks.add(producer_task)
         producer_task.add_done_callback(self._tasks.discard)
+        watcher_task = asyncio.create_task(self._watch_cancel(task_uuid, producer_task))
+        self._tasks.add(watcher_task)
+        watcher_task.add_done_callback(self._tasks.discard)
 
         yield encode_sse("meta", meta_payload, event_id=meta_id)
         try:
@@ -526,6 +537,45 @@ class GenerationRunner:
     def begin_shutdown(self) -> None:
         """Stop accepting new producers before draining existing ones."""
         self._shutting_down = True
+
+    async def _watch_cancel(self, task_id: UUID, target: asyncio.Task[None]) -> None:
+        """Cancel the local producer when another worker requests it."""
+        wake = asyncio.Event()
+        target.add_done_callback(lambda _: wake.set())
+        warned = False
+        while not target.done():
+            try:
+                requested = await self.cancellation.requested(task_id)
+            except Exception:
+                if not warned:
+                    warned = True
+                    logger.warning(
+                        "failed to read generation cancellation signal",
+                        extra={"task_id": str(task_id)},
+                        exc_info=True,
+                    )
+                requested = False
+
+            if requested:
+                try:
+                    await self.cancellation.clear(task_id)
+                except Exception:
+                    logger.warning(
+                        "failed to clear generation cancellation signal",
+                        extra={"task_id": str(task_id)},
+                        exc_info=True,
+                    )
+                if not target.done():
+                    target.cancel()
+                return
+
+            try:
+                await asyncio.wait_for(
+                    wake.wait(),
+                    timeout=self.settings.cancellation_poll_seconds,
+                )
+            except TimeoutError:
+                pass
 
     async def wait_idle(self, *, timeout_seconds: float | None = None) -> bool:
         """Wait for in-flight producer tasks.

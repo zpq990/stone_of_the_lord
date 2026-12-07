@@ -67,6 +67,8 @@ def settings(tmp_path) -> Settings:
             "slot_lease_ttl_seconds": 3600,
             "task_stream_read_block_ms": 50,
             "task_stream_status_check_seconds": 0.05,
+            "cancellation_poll_seconds": 0.02,
+            "cancellation_wait_seconds": 2.0,
         }
     )
 
@@ -109,6 +111,7 @@ async def env(app) -> AsyncIterator[TestEnv]:
         app.state.uow_factory = uow_factory
         app.state.redis = fake_redis
         app.state.task_stream = task_stream
+        app.state.gateway_pipeline.task_stream = task_stream
         app.state.data_layer = DataLayerService(uow_factory, app.state.event_bus, app.state.clock)
         app.state.auth_service = AuthService(
             settings, fake_redis, uow_factory, app.state.clock, keys
@@ -184,6 +187,13 @@ async def env(app) -> AsyncIterator[TestEnv]:
                     redis=fake_redis,
                 )
             finally:
+                # The generation runner owns detached producers; waiting here
+                # keeps them from writing on this test's single connection
+                # after teardown.
+                try:
+                    await asyncio.wait_for(app.state.generation_runner.wait_idle(), timeout=10)
+                except TimeoutError:
+                    await app.state.generation_runner.shutdown()
                 try:
                     await asyncio.wait_for(app.state.orchestration_runner.wait_idle(), timeout=10)
                 except TimeoutError:
@@ -201,6 +211,58 @@ async def env(app) -> AsyncIterator[TestEnv]:
 @pytest.fixture
 def client(env: TestEnv) -> AsyncClient:
     return env.client
+
+
+class SerializedDataLayer:
+    """Serialize data-layer calls for the single-connection test harness.
+
+    The `env` fixture binds every session to one connection so each test can
+    roll back. Concurrent aggregate producers would otherwise open overlapping
+    savepoints on that connection, which SQLAlchemy rejects. Production uses a
+    pooled session per call, so this shim is test-only.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._lock = asyncio.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if not callable(attr):
+            return attr
+
+        async def serialized(*args: Any, **kwargs: Any) -> Any:
+            async with self._lock:
+                return await attr(*args, **kwargs)
+
+        return serialized
+
+
+@pytest.fixture
+def serialized_data_layer(env: TestEnv):
+    inner = env.app.state.data_layer
+    wrapped = SerializedDataLayer(inner)
+    env.app.state.data_layer = wrapped
+    env.app.state.generation_runner.data_layer = wrapped
+    env.app.state.video_job_runner.data_layer = wrapped
+    env.app.state.video_service.data_layer = wrapped
+    env.app.state.orchestration_runner.data_layer = wrapped
+    env.app.state.orchestration_service.data_layer = wrapped
+    # The event indexer and retrieval service also hold the single-connection
+    # session factory; disable them so only the serialized data layer touches it.
+    vector_index = getattr(env.app.state, "vector_index", None)
+    retrieval = getattr(env.app.state, "retrieval", None)
+    env.app.state.vector_index = None
+    env.app.state.retrieval = None
+    yield wrapped
+    env.app.state.data_layer = inner
+    env.app.state.generation_runner.data_layer = inner
+    env.app.state.video_job_runner.data_layer = inner
+    env.app.state.video_service.data_layer = inner
+    env.app.state.orchestration_runner.data_layer = inner
+    env.app.state.orchestration_service.data_layer = inner
+    env.app.state.vector_index = vector_index
+    env.app.state.retrieval = retrieval
 
 
 @pytest.fixture

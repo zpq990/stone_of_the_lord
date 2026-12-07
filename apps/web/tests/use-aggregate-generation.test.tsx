@@ -166,4 +166,82 @@ describe("useAggregateGeneration", () => {
     expect(result.current.error?.code).toBe("upstream_error");
     expect(result.current.error?.retryable).toBe(true);
   });
+
+  it("resumes from the aggregate replay endpoint after an interrupted stream", async () => {
+    const aggregateMeta = event("meta", {
+      mode: "aggregate",
+      aggregate_id: "agg-1",
+      streams: [
+        {
+          stream_id: "research",
+          agent: "research",
+          task_id: "task-r",
+          status: "running",
+        },
+        {
+          stream_id: "copywriting",
+          agent: "copywriting",
+          task_id: "task-c",
+          status: "running",
+        },
+      ],
+    });
+
+    async function* interrupted(): AsyncGenerator<SseEvent> {
+      yield { ...aggregateMeta, id: "1-0" };
+      yield {
+        event: "token",
+        data: { stream_id: "research", delta: "A" },
+        id: "2-0",
+      };
+      throw new StreamError("stream_incomplete", "连接中断");
+    }
+
+    async function* replayed(): AsyncGenerator<SseEvent> {
+      yield aggregateMeta;
+      yield {
+        event: "token",
+        data: { stream_id: "research", delta: "B" },
+        id: "3-0",
+      };
+      yield event("done", {
+        mode: "aggregate",
+        status: "completed",
+        streams: [
+          { stream_id: "research", status: "completed", result_id: "result-r" },
+          {
+            stream_id: "copywriting",
+            status: "completed",
+            result_id: "result-c",
+          },
+        ],
+      });
+    }
+
+    stream
+      .mockImplementationOnce(() => interrupted())
+      .mockImplementationOnce(() => replayed());
+
+    const queryClient = new QueryClient();
+    const { result } = renderHook(() => useAggregateGeneration(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      await result.current.start("AI CRM 趋势", ["research", "copywriting"]);
+    });
+
+    expect(stream).toHaveBeenLastCalledWith(
+      "/api/v1/stream/aggregate/agg-1",
+      {
+        method: "GET",
+        query: { after: "2-0" },
+        signal: expect.any(AbortSignal),
+      },
+    );
+    expect(result.current.status).toBe("done");
+    expect(result.current.aggregateId).toBe("agg-1");
+    expect(result.current.streams.research.text).toBe("AB");
+    expect(result.current.streams.research.resultId).toBe("result-r");
+  });
 });

@@ -336,6 +336,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agents/video/jobs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Video Job */
+        post: operations["cancel_video_job_api_v1_agents_video_jobs__job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents/video/jobs/{job_id}/status": {
         parameters: {
             query?: never;
@@ -593,6 +610,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/stream/aggregate/{aggregate_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream Aggregate
+         * @description Replay a gateway aggregate stream on any worker.
+         *
+         *     The aggregate dispatch registers owner + initial meta in Redis. Replay
+         *     requires the same tenant/user; missing or mismatched ownership is reported
+         *     as 404 so stream existence is not leaked. ``?after=<stream-id>`` (or
+         *     ``Last-Event-ID``) resumes strictly after that frame; without a cursor the
+         *     full stored stream is replayed from the beginning.
+         */
+        get: operations["stream_aggregate_api_v1_stream_aggregate__aggregate_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/stream/{task_id}": {
         parameters: {
             query?: never;
@@ -630,6 +673,30 @@ export interface paths {
         get: operations["get_task_api_v1_tasks__task_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{task_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Task
+         * @description Request cooperative cancellation of a running generation task.
+         *
+         *     The worker that owns the producer polls the Redis signal and cancels its
+         *     local LLM stream; this route only records the request and waits briefly for
+         *     the owner to write the terminal state. Video jobs use their job endpoint.
+         */
+        post: operations["cancel_task_api_v1_tasks__task_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3109,6 +3176,37 @@ export interface operations {
             };
         };
     };
+    cancel_video_job_api_v1_agents_video_jobs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VideoJobOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_video_job_status_api_v1_agents_video_jobs__job_id__status_get: {
         parameters: {
             query?: never;
@@ -3604,6 +3702,39 @@ export interface operations {
             };
         };
     };
+    stream_aggregate_api_v1_stream_aggregate__aggregate_id__get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path: {
+                aggregate_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     stream_task_api_v1_stream__task_id__get: {
         parameters: {
             query?: {
@@ -3638,6 +3769,37 @@ export interface operations {
         };
     };
     get_task_api_v1_tasks__task_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_task_api_v1_tasks__task_id__cancel_post: {
         parameters: {
             query?: never;
             header?: never;

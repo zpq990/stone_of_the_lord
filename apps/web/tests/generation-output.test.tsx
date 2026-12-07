@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 
 import { GenerationOutput } from "@/components/generation/generation-output";
 import type { GenerationState } from "@/lib/hooks/use-generation";
@@ -45,5 +45,44 @@ describe("GenerationOutput search cache hint", () => {
     expect(
       screen.getByText("本次未使用搜索或搜索无结果，内容基于模型知识生成。"),
     ).toBeInTheDocument();
+  });
+});
+
+describe("GenerationOutput background cancel", () => {
+  it("offers a server cancel action after stopping receipt", () => {
+    const onCancelBackground = vi.fn();
+    render(
+      <GenerationOutput
+        state={doneState({ status: "cancelled", background: true })}
+        intent="research"
+        onCancel={() => {}}
+        onCancelBackground={onCancelBackground}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /取消后台生成/ }));
+    expect(onCancelBackground).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the cancelled notice once the background task is cancelled", () => {
+    render(
+      <GenerationOutput
+        state={doneState({
+          status: "cancelled",
+          background: false,
+          backgroundCancelled: true,
+        })}
+        intent="research"
+        onCancel={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("后台生成已取消")).toBeInTheDocument();
+    expect(
+      screen.getByText("后台生成已取消，未保留本次结果。"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /取消后台生成/ }),
+    ).not.toBeInTheDocument();
   });
 });

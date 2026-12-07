@@ -8,6 +8,7 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -24,6 +25,7 @@ from app.agents.research.service import ResearchService
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.schemas import VideoJobCreate
 from app.agents.video.service import VideoService
+from app.common.aggregate_stream import AggregateStreamRegistry
 from app.common.casing import camelize
 from app.common.errors import (
     AppError,
@@ -37,6 +39,7 @@ from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.common.shutdown import cancel_tasks
 from app.common.sse import parse_sse_frame
+from app.common.task_stream import TaskStreamStore
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
@@ -45,6 +48,8 @@ from app.gateway.rules import INTENTS, GatewayRouter, RouteDecision
 from app.orchestration.aggregate import (
     STREAMABLE_INTENTS,
     AggregateChild,
+    AggregateStreamRelay,
+    aggregate_meta,
     merge_streams,
     validate_intents,
 )
@@ -134,10 +139,18 @@ class GatewayPipeline:
         settings: Settings,
         router: GatewayRouter,
         redis: Redis | None = None,
+        task_stream: TaskStreamStore | None = None,
     ) -> None:
         self.settings = settings
         self.router = router
         self.redis = redis
+        if task_stream is None and redis is not None:
+            task_stream = TaskStreamStore(
+                redis,
+                ttl_seconds=settings.task_stream_ttl_seconds,
+                max_events=settings.task_stream_max_events,
+            )
+        self.task_stream = task_stream
         self.breakers: dict[str, Breaker] = {}
         self._background: set[asyncio.Task[None]] = set()
 
@@ -403,17 +416,58 @@ class GatewayPipeline:
                 raise first_error
             raise ServiceUnavailable("No aggregate stream could be started")
 
-        merged = merge_streams(children, ping_seconds=self.settings.sse_ping_seconds)
+        aggregate_id: str | None = None
+        registry: AggregateStreamRegistry | None = None
+        if self.task_stream is not None:
+            candidate = str(uuid4())
+            try:
+                registry = AggregateStreamRegistry(
+                    self.task_stream.redis,
+                    ttl_seconds=self.task_stream.ttl_seconds,
+                )
+                await registry.register(
+                    candidate,
+                    tenant_id=principal.tenant_id,
+                    user_id=principal.user_id,
+                    intents=intents,
+                    meta=aggregate_meta(children, candidate),
+                )
+                aggregate_id = candidate
+            except Exception:
+                logger.warning(
+                    "aggregate stream registry unavailable; continuing without replay",
+                    exc_info=True,
+                )
+                registry = None
+                aggregate_id = None
+
+        merged = merge_streams(
+            children,
+            ping_seconds=self.settings.sse_ping_seconds,
+            aggregate_id=aggregate_id,
+        )
+        stream: AsyncIterator[str] = merged
+        if aggregate_id is not None and registry is not None and self.task_stream is not None:
+            relay = AggregateStreamRelay(
+                source=merged,
+                aggregate_id=aggregate_id,
+                store=self.task_stream,
+                registry=registry,
+                tasks=self._background,
+                ping_seconds=self.settings.sse_ping_seconds,
+            )
+            stream = relay.events()
+
         aggregate_outcome = DispatchOutcome(
             intent="aggregate",
             layer="aggregate",
             mode="aggregate",
             agent="aggregate",
             status="streaming",
-            stream=merged,
+            stream=stream,
         )
         if on_complete is not None:
-            aggregate_outcome.stream = self._finalize(merged, aggregate_outcome, on_complete)
+            aggregate_outcome.stream = self._finalize(stream, aggregate_outcome, on_complete)
         return aggregate_outcome
 
     @staticmethod
