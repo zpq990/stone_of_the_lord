@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import os
+import socket
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
+
+
+def _default_instance_id() -> str:
+    host = socket.gethostname().split(".")[0][:48]
+    return f"{host}:{os.getpid()}:{uuid4().hex[:8]}"
 
 
 def _find_env_file() -> Path | None:
@@ -121,6 +128,14 @@ class Settings(BaseSettings):
     generation_max_concurrent: int = 2
     sse_ping_seconds: float = 15.0
 
+    # Task ownership leases (multi-worker safety foundation)
+    instance_id: str = Field(default_factory=_default_instance_id)
+    task_lease_ttl_seconds: int = Field(default=90, gt=0)
+    task_lease_heartbeat_seconds: int = Field(default=20, gt=0)
+    task_reconcile_interval_seconds: int = Field(default=30, gt=0)
+    task_maintenance_enabled: bool = True
+    generation_reconcile_on_startup: bool = True
+
     # Video agent (async ffmpeg rendering)
     video_enabled: bool = True
     video_reconcile_on_startup: bool = True
@@ -206,6 +221,17 @@ class Settings(BaseSettings):
             value = getattr(self, name)
             if value is not None and not value.is_absolute():
                 setattr(self, name, ROOT_DIR / value)
+        return self
+
+    @model_validator(mode="after")
+    def _normalize_instance_and_lease(self) -> Settings:
+        if not self.instance_id.strip():
+            self.instance_id = _default_instance_id()
+        if self.task_lease_heartbeat_seconds >= self.task_lease_ttl_seconds:
+            raise ValueError(
+                "STONE_TASK_LEASE_HEARTBEAT_SECONDS must be smaller than "
+                "STONE_TASK_LEASE_TTL_SECONDS"
+            )
         return self
 
 

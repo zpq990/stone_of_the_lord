@@ -60,8 +60,9 @@ from app.agents.video.subtitles import (
 )
 from app.agents.video.tts import TTSError, TTSProvider
 from app.agents.video.types import ResolvedInputs, ResolvedMaterial, SpeechBoundary
-from app.common.errors import AppError, ServiceUnavailable
+from app.common.errors import AppError, LeaseLost, ServiceUnavailable
 from app.common.ids import new_uuid7
+from app.common.lease import lease_fields
 from app.common.media import MIME_TO_EXT
 from app.common.pagination import PageParams
 from app.common.principal import Principal
@@ -185,6 +186,11 @@ class VideoJobRunner:
             "storyboard": storyboard,
         }
         try:
+            lease = lease_fields(
+                owner_id=self.settings.instance_id,
+                ttl_seconds=self.settings.task_lease_ttl_seconds,
+                now=self.clock.now(),
+            )
             task = await self.data_layer.create(
                 "agent_task",
                 principal.tenant_id,
@@ -194,8 +200,10 @@ class VideoJobRunner:
                     "input": task_input,
                     "status": "queued",
                     "trace_id": trace_id,
+                    **lease,
                 },
                 trace_id=trace_id,
+                allow_system_fields=True,
             )
             task_id = UUID(str(task["id"]))
             job = await self.data_layer.create(
@@ -215,8 +223,10 @@ class VideoJobRunner:
                     "image_selection": initial_selection,
                     "card_plan": card_payload,
                     "progress": 0,
+                    **lease,
                 },
                 trace_id=trace_id,
+                allow_system_fields=True,
             )
         except Exception:
             await slot.release()
@@ -759,6 +769,7 @@ class VideoJobRunner:
                     },
                 },
                 trace_id=trace_id,
+                expected=self._lease_expected(),
             )
         except asyncio.CancelledError:
             await self._fail(
@@ -946,7 +957,10 @@ class VideoJobRunner:
                 trace_id=trace_id,
                 audit=False,
                 publish_event=False,
+                expected=self._lease_expected(),
             )
+        except LeaseLost:
+            raise
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to update agent_task input", exc_info=True)
 
@@ -1019,6 +1033,12 @@ class VideoJobRunner:
             max_shots=max_shots,
         )
 
+    def _lease_expected(self) -> dict[str, Any]:
+        return {
+            "owner_id": self.settings.instance_id,
+            "status": ("queued", "running"),
+        }
+
     async def _set_job(
         self,
         principal: Principal,
@@ -1038,7 +1058,10 @@ class VideoJobRunner:
                 trace_id=trace_id,
                 audit=final,
                 publish_event=final,
+                expected=self._lease_expected(),
             )
+        except LeaseLost:
+            raise
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to update video_task", exc_info=True)
 
@@ -1067,7 +1090,10 @@ class VideoJobRunner:
                 trace_id=trace_id,
                 audit=False,
                 publish_event=False,
+                expected=self._lease_expected(),
             )
+        except LeaseLost:
+            raise
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to update video agent_task progress", exc_info=True)
 
@@ -1088,6 +1114,7 @@ class VideoJobRunner:
                 principal.user_id,
                 {"status": "failed", "error": message},
                 trace_id=trace_id,
+                expected=self._lease_expected(),
             )
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to mark video_task failed", exc_info=True)
@@ -1117,6 +1144,7 @@ class VideoJobRunner:
                     },
                 },
                 trace_id=trace_id,
+                expected=self._lease_expected(),
             )
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to mark video agent_task failed", exc_info=True)

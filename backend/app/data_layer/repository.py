@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Select, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.common.errors import NotFound, ValidationError, VersionConflict
+from app.common.errors import LeaseLost, NotFound, ValidationError, VersionConflict
 from app.common.pagination import PageParams, decode_cursor, encode_cursor
 from app.data_layer.registry import EntitySpec, FilterSet, serialize_model
 from app.data_layer.types import PageResult
@@ -58,8 +59,19 @@ class Repository:
         user_id: UUID,
         data: dict[str, Any],
         version: int | None,
+        expected: Mapping[str, Any] | None = None,
     ) -> Any:
         model = spec.model
+        if expected and spec.versioned:
+            raise ValidationError("expected conditions are not supported for versioned entities")
+        if expected:
+            columns = set(model.__table__.columns.keys())
+            unknown = set(expected) - columns
+            if unknown:
+                raise ValidationError(
+                    "Unknown expected fields",
+                    details={"fields": sorted(unknown)},
+                )
         if spec.versioned:
             if version is None:
                 raise ValidationError(
@@ -94,18 +106,33 @@ class Repository:
                 raise NotFound(f"{spec.name} not found")
             raise VersionConflict("Resource was modified; refresh and retry")
 
-        stmt = (
-            update(model)
-            .where(
-                model.id == entity_id,
-                model.tenant_id == tenant_id,
-                model.user_id == user_id,
-            )
-            .values(**data)
-            .returning(model)
-        )
+        conditions = [
+            model.id == entity_id,
+            model.tenant_id == tenant_id,
+            model.user_id == user_id,
+        ]
+        for field, value in (expected or {}).items():
+            column = getattr(model, field)
+            if isinstance(value, (tuple, list, set, frozenset)):
+                conditions.append(column.in_(value))
+            else:
+                conditions.append(column == value)
+        stmt = update(model).where(*conditions).values(**data).returning(model)
         instance = (await self.session.execute(stmt)).scalar_one_or_none()
         if instance is None:
+            if expected:
+                existing = (
+                    await self.session.execute(
+                        select(model.id).where(
+                            model.id == entity_id,
+                            model.tenant_id == tenant_id,
+                            model.user_id == user_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing is None:
+                    raise NotFound(f"{spec.name} not found")
+                raise LeaseLost()
             raise NotFound(f"{spec.name} not found")
         return instance
 

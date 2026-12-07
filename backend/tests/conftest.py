@@ -58,6 +58,9 @@ def settings(tmp_path) -> Settings:
             "video_temp_dir": tmp_path / "video",
             "orchestration_reconcile_on_startup": False,
             "orchestration_poll_seconds": 0.05,
+            "generation_reconcile_on_startup": False,
+            "task_maintenance_enabled": False,
+            "task_lease_ttl_seconds": 3600,
         }
     )
 

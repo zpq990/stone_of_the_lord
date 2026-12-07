@@ -9,10 +9,10 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.22）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.23）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**。
 - **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
@@ -901,6 +901,65 @@ curl -sN -X POST http://127.0.0.1:9560/api/v1/agents/research \
 - 边界：成功 3600s、空结果 300s、上游失败 60s；缓存 key 含 tenant/user；query 只以 SHA-256 进入 key；无 single-flight，并发 miss 可能重复调用一次。
 - Web：同一用户同主题第二次生成后，结果区出现“本次搜索结果来自缓存，信息时效以来源页面为准。”；关闭搜索或降级时不显示。
 
+### 2.26 任务所有权与租约（v1.23，多 worker 安全基础）
+
+> 前置：PostgreSQL + Redis 可用。默认仍单 worker；本节验证租约是否生效，不代表已可开多 worker（完整限制见 `docs/风险与已知问题.md`）。
+
+```bash
+# 0. 迁移（应执行 0010）；alembic check 无 diff
+cd backend && uv run alembic upgrade head
+uv run alembic check
+
+# 1. 创建一条 research 任务（mock LLM 即可），查 owner/lease/heartbeat
+#    预期：owner_id 非空且等于实例 STONE_INSTANCE_ID；lease_expires_at ≈ now()+90s；
+#          heartbeat_at 有值。
+psql "$STONE_DATABASE_URL" -c \
+  "SELECT id,status,owner_id,lease_expires_at,heartbeat_at FROM agent_task ORDER BY created_at DESC LIMIT 1;"
+
+# 2. 等待 > 20s，再查 heartbeat_at
+#    预期：heartbeat_at 前移，lease_expires_at 重新约为 now()+90s（任务仍 running 时）。
+
+# 3. 模拟第二个 worker 的启动回收：用另一个 STONE_INSTANCE_ID 执行
+cd backend && uv run python - <<'PY'
+import asyncio
+from app.core.config import get_settings
+from app.data_layer.task_maintenance import reconcile_stale_tasks
+from app.db.session import create_engine, create_session_factory
+from app.db.uow import uow_factory_from_session_factory
+
+async def main():
+    engine = create_engine(get_settings())
+    try:
+        await reconcile_stale_tasks(uow_factory_from_session_factory(create_session_factory(engine)))
+    finally:
+        await engine.dispose()
+
+asyncio.run(main())
+PY
+# 预期：A 的活跃任务（lease 未来）保持 running；只有 lease 过期/NULL 的任务变 failed。
+
+# 4. 手工把某条任务 lease 改为过去，再跑一次上面的回收
+psql "$STONE_DATABASE_URL" -c \
+  "UPDATE agent_task SET lease_expires_at = now() - interval '1 minute' WHERE id = '<task-id>';"
+# 预期：status=failed；result.error=lease_expired（NULL 租约则为 server_restarted）。
+
+# 5. Fencing：任务被回收后，原 owner 再写终态应失败
+#    集成测试已覆盖：update(..., expected={owner_id,status}) 抛 LeaseLost（HTTP 409 lease_lost），
+#    且不会把 failed 覆盖回 completed。
+
+# 6. 崩溃恢复：创建一条 research 任务后直接杀进程（或手工把 lease 置 NULL/过去），重启后端
+#    预期：启动回收后任务 failed，不再永久 running；日志含 generation/video/orchestration reconciliation 警告。
+
+# 7. 心跳/回收开关
+# STONE_TASK_MAINTENANCE_ENABLED=false：不启动心跳与周期回收（启动回收仍按各自开关执行）。
+# STONE_TASK_LEASE_TTL_SECONDS=10 + HEARTBEAT=1：可快速观察续租；不要在开发默认值下长期使用。
+```
+
+- 自动化：`uv run pytest tests/unit/test_lease.py tests/integration/test_task_leases.py -q`（12 个用例：lease_fields、实例 ID、心跳归属/not_before、三表回收、generation 回收、LeaseLost fencing）。
+- 预期错误码：行存在但 owner/status 不满足 → `409 lease_lost`；行不存在 → `404 not_found`。
+- 配置：`STONE_INSTANCE_ID`（默认 host:pid:random，**多进程必须唯一**）、`STONE_TASK_LEASE_TTL_SECONDS=90`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS=20`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS=30`、`STONE_TASK_MAINTENANCE_ENABLED=true`、`STONE_GENERATION_RECONCILE_ON_STARTUP=true`。
+- 边界：默认 `--workers 1`；跨 worker SSE 接管、跨 worker 取消、Redis 并发槽租约、共享熔断仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1041,6 +1100,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 素材语义挑选：空图自动补齐、部分补齐顺序、LLM 回退、空库 400、用户隔离、编排/网关透传（第 2.23 部分）通过
 - [ ] Pillow 数据卡片：generate 卡片清单/顺序/截断、1080×1920 成片、TTS+字幕不压页脚、图片互斥 400、字体缺失失败（第 2.24 部分）通过
 - [ ] 搜索 Tool/缓存：同用户二次命中、换用户 miss、关闭搜索不写 key、Redis 故障 fail-open、Web 缓存提示（第 2.25 部分）通过
+- [ ] 任务租约：迁移 0010、owner/lease/heartbeat、第二实例回收不误杀活跃任务、过期/NULL 任务失败、LeaseLost fencing、崩溃恢复（第 2.26 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

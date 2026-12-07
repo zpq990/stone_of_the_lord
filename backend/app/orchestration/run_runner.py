@@ -564,6 +564,7 @@ class OrchestrationRunner:
             principal.user_id,
             {"status": "completed", "result": result},
             trace_id=trace_id,
+            expected=self._lease_expected(),
         )
         if video_step_id is not None:
             await self._set_step(
@@ -627,6 +628,7 @@ class OrchestrationRunner:
                 principal.user_id,
                 {"status": "failed", "result": result},
                 trace_id=trace_id,
+                expected=self._lease_expected(),
             )
         except Exception:
             logger.warning("failed to mark orchestration task failed", exc_info=True)
@@ -644,6 +646,12 @@ class OrchestrationRunner:
                 )
             except Exception:
                 logger.warning("failed to mark orchestration step failed", exc_info=True)
+
+    def _lease_expected(self) -> dict[str, Any]:
+        return {
+            "owner_id": self.settings.instance_id,
+            "status": ("queued", "running"),
+        }
 
     async def _set_run(
         self,
@@ -663,6 +671,7 @@ class OrchestrationRunner:
             trace_id=trace_id,
             audit=final,
             publish_event=final,
+            expected=self._lease_expected(),
         )
 
     async def _set_step(
@@ -714,6 +723,7 @@ class OrchestrationRunner:
             trace_id=trace_id,
             audit=False,
             publish_event=False,
+            expected=self._lease_expected(),
         )
 
 

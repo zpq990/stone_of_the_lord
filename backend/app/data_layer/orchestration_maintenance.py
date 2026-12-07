@@ -1,4 +1,4 @@
-"""Startup maintenance for in-process orchestration runs."""
+"""Lease-aware maintenance for in-process orchestration runs."""
 
 from __future__ import annotations
 
@@ -10,38 +10,50 @@ from app.db.uow import UowFactory
 
 logger = logging.getLogger(__name__)
 
+_STALE_LEASE = "(lease_expires_at IS NULL OR lease_expires_at < now())"
+_ERROR = "CASE WHEN lease_expires_at IS NULL THEN 'server_restarted' ELSE 'lease_expired' END"
+# Result may hold JSON null or a non-object from older rows; only merge into objects.
+_RESULT_OBJECT = "(CASE WHEN jsonb_typeof(result) = 'object' THEN result ELSE '{}'::jsonb END)"
+
 
 async def reconcile_stale_orchestration_runs(uow_factory: UowFactory) -> int:
-    """Mark queued/running orchestration runs and steps failed after a restart.
-
-    Runs execute in-process and cannot survive a restart. This runs before the
-    app serves traffic, so it deliberately bypasses tenant/user scoping.
-    """
+    """Fail orchestration runs/steps whose owner lease expired (or was never set)."""
     async with uow_factory() as uow:
         step_result = await uow.session.execute(
             text(
                 "UPDATE orchestration_step "
-                "SET status = 'failed', error = 'server_restarted', updated_at = now(), "
+                "SET status = 'failed', "
+                "error = CASE WHEN EXISTS ("
+                "SELECT 1 FROM orchestration_run AS r "
+                "WHERE r.id = orchestration_step.run_id AND r.lease_expires_at IS NULL"
+                ") THEN 'server_restarted' ELSE 'lease_expired' END, "
+                "updated_at = now(), "
                 "finished_at = COALESCE(finished_at, now()) "
-                "WHERE status IN ('queued', 'running')"
+                "WHERE status IN ('queued', 'running') AND run_id IN ("
+                "SELECT id FROM orchestration_run WHERE " + _STALE_LEASE + ")"
             )
         )
         run_result = await uow.session.execute(
             text(
                 "UPDATE orchestration_run "
-                "SET status = 'failed', error = 'server_restarted', updated_at = now(), "
-                "result = COALESCE(result, '{}'::jsonb) || "
-                '\'{"error": "server_restarted", "message": "Server restarted"}\'::jsonb '
-                "WHERE status IN ('queued', 'running')"
+                "SET status = 'failed', error = " + _ERROR + ", updated_at = now(), "
+                "result = " + _RESULT_OBJECT + " || "
+                "jsonb_build_object('error', " + _ERROR + ", "
+                "'message', CASE WHEN lease_expires_at IS NULL "
+                "THEN 'Server restarted' ELSE 'Task owner lease expired' END) "
+                "WHERE status IN ('queued', 'running') AND " + _STALE_LEASE
             )
         )
         task_result = await uow.session.execute(
             text(
                 "UPDATE agent_task "
                 "SET status = 'failed', updated_at = now(), "
-                "result = COALESCE(result, '{}'::jsonb) || "
-                '\'{"error": "server_restarted", "message": "Server restarted"}\'::jsonb '
-                "WHERE type = 'orchestration' AND status IN ('queued', 'running')"
+                "result = " + _RESULT_OBJECT + " || "
+                "jsonb_build_object('error', " + _ERROR + ", "
+                "'message', CASE WHEN lease_expires_at IS NULL "
+                "THEN 'Server restarted' ELSE 'Task owner lease expired' END) "
+                "WHERE type = 'orchestration' AND status IN ('queued', 'running') "
+                "AND " + _STALE_LEASE
             )
         )
         await uow.commit()

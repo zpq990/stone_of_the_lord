@@ -18,6 +18,7 @@ from app.common.errors import (
     UpstreamError,
     UpstreamTimeout,
 )
+from app.common.lease import lease_fields
 from app.common.principal import Principal
 from app.common.sse import encode_sse
 from app.core.clock import Clock
@@ -189,8 +190,14 @@ class GenerationRunner:
                 "input": task_input,
                 "status": "running",
                 "trace_id": trace_id,
+                **lease_fields(
+                    owner_id=self.settings.instance_id,
+                    ttl_seconds=self.settings.task_lease_ttl_seconds,
+                    now=self.clock.now(),
+                ),
             },
             trace_id=trace_id,
+            allow_system_fields=True,
         )
 
     async def stream(
@@ -360,6 +367,10 @@ class GenerationRunner:
                 {"status": status, "result": result},
                 version=None,
                 trace_id=trace_id,
+                expected={
+                    "owner_id": self.settings.instance_id,
+                    "status": ("queued", "running"),
+                },
             )
         except Exception:  # pragma: no cover - defensive
             logger.warning("failed to update agent_task", exc_info=True)

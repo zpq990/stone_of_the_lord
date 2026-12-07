@@ -78,6 +78,11 @@ class IdempotencyInProgress(Conflict):
     default_message = "A request with this Idempotency-Key is still in progress"
 
 
+class LeaseLost(Conflict):
+    code = "lease_lost"
+    default_message = "Task lease was lost or the task is no longer running"
+
+
 class RateLimited(AppError):
     code = "rate_limited"
     status_code = 429

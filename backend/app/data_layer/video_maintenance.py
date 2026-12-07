@@ -1,4 +1,4 @@
-"""Startup maintenance for in-process video jobs."""
+"""Lease-aware maintenance for in-process video jobs."""
 
 from __future__ import annotations
 
@@ -10,28 +10,34 @@ from app.db.uow import UowFactory
 
 logger = logging.getLogger(__name__)
 
+_STALE_LEASE = "(lease_expires_at IS NULL OR lease_expires_at < now())"
+_ERROR = "CASE WHEN lease_expires_at IS NULL THEN 'server_restarted' ELSE 'lease_expired' END"
+# Result may hold JSON null or a non-object from older rows; only merge into objects.
+_RESULT_OBJECT = "(CASE WHEN jsonb_typeof(result) = 'object' THEN result ELSE '{}'::jsonb END)"
+
 
 async def reconcile_stale_video_jobs(uow_factory: UowFactory) -> int:
-    """Mark queued/running video jobs failed after a restart.
+    """Fail video jobs whose owner lease expired (or was never set).
 
-    Video jobs run in-process and cannot survive a restart. This runs before
-    the app serves traffic, so it deliberately bypasses tenant/user scoping.
+    Live leases belong to other workers and must not be touched.
     """
     async with uow_factory() as uow:
         video_result = await uow.session.execute(
             text(
                 "UPDATE video_task "
-                "SET status = 'failed', error = 'server_restarted', updated_at = now() "
-                "WHERE status IN ('queued', 'running')"
+                "SET status = 'failed', error = " + _ERROR + ", updated_at = now() "
+                "WHERE status IN ('queued', 'running') AND " + _STALE_LEASE
             )
         )
         task_result = await uow.session.execute(
             text(
                 "UPDATE agent_task "
                 "SET status = 'failed', updated_at = now(), "
-                "result = COALESCE(result, '{}'::jsonb) || "
-                '\'{"error": "server_restarted", "message": "Server restarted"}\'::jsonb '
-                "WHERE type = 'video' AND status IN ('queued', 'running')"
+                "result = " + _RESULT_OBJECT + " || "
+                "jsonb_build_object('error', " + _ERROR + ", "
+                "'message', CASE WHEN lease_expires_at IS NULL "
+                "THEN 'Server restarted' ELSE 'Task owner lease expired' END) "
+                "WHERE type = 'video' AND status IN ('queued', 'running') AND " + _STALE_LEASE
             )
         )
         await uow.commit()

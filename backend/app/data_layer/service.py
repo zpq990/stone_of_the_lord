@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, cast
 from uuid import UUID
 
@@ -26,7 +27,18 @@ from app.db.uow import UowFactory
 from app.messaging.bus import EventBus
 from app.messaging.events import Event
 
-_SYSTEM_COLUMNS = {"id", "tenant_id", "user_id", "created_at", "updated_at", "version"}
+_SYSTEM_COLUMNS = {
+    "id",
+    "tenant_id",
+    "user_id",
+    "created_at",
+    "updated_at",
+    "version",
+    "owner_id",
+    "lease_expires_at",
+    "heartbeat_at",
+}
+_ALLOWED_SYSTEM_FIELDS = {"owner_id", "lease_expires_at", "heartbeat_at"}
 
 
 class DataLayerService:
@@ -40,8 +52,17 @@ class DataLayerService:
         self._event_bus = event_bus
         self._clock = clock
 
-    def _check_fields(self, spec: EntitySpec, data: dict[str, Any], *, update: bool) -> None:
-        allowed = {attr.key for attr in inspect(spec.model).mapper.column_attrs} - _SYSTEM_COLUMNS
+    def _check_fields(
+        self,
+        spec: EntitySpec,
+        data: dict[str, Any],
+        *,
+        update: bool,
+        allow_system_fields: bool = False,
+    ) -> None:
+        all_columns = {attr.key for attr in inspect(spec.model).mapper.column_attrs}
+        blocked = _SYSTEM_COLUMNS - (_ALLOWED_SYSTEM_FIELDS if allow_system_fields else set())
+        allowed = all_columns - blocked
         unknown = set(data) - allowed
         if unknown:
             raise ValidationError(
@@ -101,9 +122,15 @@ class DataLayerService:
         *,
         trace_id: str | None = None,
         actor_type: str = "user",
+        allow_system_fields: bool = False,
     ) -> dict[str, Any]:
         spec = get_spec(entity)
-        self._check_fields(spec, data, update=False)
+        self._check_fields(
+            spec,
+            data,
+            update=False,
+            allow_system_fields=allow_system_fields,
+        )
         async with self._uow_factory() as uow:
             repository = Repository(uow.session)
             instance = await repository.create(
@@ -144,9 +171,16 @@ class DataLayerService:
         actor_type: str = "user",
         audit: bool = True,
         publish_event: bool = True,
+        allow_system_fields: bool = False,
+        expected: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec = get_spec(entity)
-        self._check_fields(spec, data, update=True)
+        self._check_fields(
+            spec,
+            data,
+            update=True,
+            allow_system_fields=allow_system_fields,
+        )
         event_type = spec.update_event
         if spec.name == "visit_plan" and "status" in data:
             event_type = "visit_plan.status_changed"
@@ -156,7 +190,15 @@ class DataLayerService:
             event_type = "orchestration_run.completed"
         async with self._uow_factory() as uow:
             repository = Repository(uow.session)
-            instance = await repository.update(spec, entity_id, tenant_id, user_id, data, version)
+            instance = await repository.update(
+                spec,
+                entity_id,
+                tenant_id,
+                user_id,
+                data,
+                version,
+                expected=expected,
+            )
             event: Event | None = None
             if publish_event:
                 event = self._event(spec, instance, event_type=event_type, trace_id=trace_id)

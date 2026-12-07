@@ -35,6 +35,7 @@ class OrchestrationRun(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, Timesta
         CheckConstraint("progress >= 0 AND progress <= 100", name="progress"),
         UniqueConstraint("agent_task_id", name="uq_orchestration_run_agent_task_id"),
         Index("ix_orchestration_run_user_created", "user_id", "created_at"),
+        Index("ix_orchestration_run_status_lease", "status", "lease_expires_at"),
     )
 
     agent_task_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
@@ -57,6 +58,11 @@ class OrchestrationRun(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, Timesta
         SmallInteger, nullable=False, default=0, server_default=text("0")
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class OrchestrationStep(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin, Base):

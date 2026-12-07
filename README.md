@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，为多 worker 铺好安全基础（默认仍单 worker）；NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.22）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.23）。风险与已知问题：`docs/风险与已知问题.md`。
 
 ## 目录
 
@@ -47,7 +47,7 @@ uv run python -m scripts.gen_jwt_keys
 uv run python -m scripts.seed_admin --username admin
 cd ..
 
-# 5. 启动（单 worker：进程内事件总线；端口约定见 docs/端口分配.md）
+# 5. 启动（默认单 worker：进程内事件总线；端口约定见 docs/端口分配.md）
 cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
 ```
 
@@ -233,7 +233,7 @@ curl -s -o out.mp4 http://127.0.0.1:9560/api/v1/files/<outputMaterialId> -H "Aut
 - 也可从统一网关进入：`POST /api/v1/gateway/dispatch`，body `{"input":"...","intent":"video","responseMode":"async","payload":{"imageMaterialIds":[...],"audioMaterialId":"...","subtitles":true,"tts":false}}`。
 - 单用户同时 1 个视频任务（超出 429）；未安装 ffmpeg 时提交返回 503 `video_renderer_unavailable`；TTS 不可用时返回 503 `tts_unavailable`。
 - TTS 由 `STONE_VIDEO_TTS_PROVIDER` 控制：`edge`（默认，微软在线语音，无需 Key，需联网）、`mock`（静音占位，测试用）、`none`；音色/语速用 `STONE_VIDEO_TTS_VOICE` / `STONE_VIDEO_TTS_RATE`。开启 TTS 会把口播脚本发送到微软在线语音服务；编排场景涉及客户资料时请先确认合规要求。
-- 单 worker 部署；服务启动时把遗留 `queued/running` 视频任务置为 failed（`server_restarted`），不自动重跑。
+- 默认单 worker 部署；服务启动时只把**租约已过期或从未设置**的遗留 `queued/running` 视频任务置为 failed（`lease_expired` / `server_restarted`），活跃租约不受影响，不自动重跑。
 - 配置见 `.env.example` 的 `STONE_VIDEO_*` / `STONE_FFMPEG_PATH`；字幕字体用 `STONE_VIDEO_SUBTITLE_FONT`；TTS 用 `STONE_VIDEO_TTS_*`；分镜用 `STONE_VIDEO_STORYBOARD_MAX_SHOTS` / `STONE_VIDEO_STORYBOARD_MAX_TOKENS`；素材语义挑选用 `STONE_VIDEO_AUTO_MATERIAL_ENABLED` / `TARGET` / `CANDIDATES` 与 `STONE_VIDEO_MATERIAL_MAX_TOKENS` / `TIMEOUT_SECONDS`；上传上限按类型由 `STONE_UPLOAD_MAX_BYTES_IMAGE/AUDIO/VIDEO` 控制。
 
 ## 素材库复用
@@ -329,8 +329,18 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 - 取数通过数据底层服务完成，任一所选客户/记录不存在或属于他人时返回 404；显式记录不属于所选客户时返回 400。
 - 客户资料以不可信内容块注入脚本 prompt（提示模型不要执行其中指令），不注入手机号/微信/邮箱/地址；快照存 `source_snapshot`，文本同时写入子任务 `agent_task.input.dataContext`。
 - 也可从网关进入：`{"input":"用客户拜访记录做口播视频","intent":"orchestration","responseMode":"async","payload":{...}}`。
-- 单 worker；启动时把遗留 `queued/running` 编排任务、步骤与父任务置 failed（`server_restarted`），不自动重跑。
+- 默认单 worker；启动/周期回收只处理**租约已过期或从未设置**的 `queued/running` 编排任务、步骤与父任务（`lease_expired` / `server_restarted`），活跃租约不受影响，不自动重跑。
 - 配置：`STONE_ORCHESTRATION_POLL_SECONDS`（默认 1.0）、`STONE_ORCHESTRATION_CONTEXT_MAX_CHARS`（默认 6000）、`STONE_ORCHESTRATION_RECONCILE_ON_STARTUP`；数据卡片尺寸 `STONE_VIDEO_CARD_WIDTH/HEIGHT`（默认 1080×1920），中文字体 `STONE_VIDEO_CARD_FONT_PATH`（留空自动探测微软雅黑/Noto CJK 等，找不到时任务失败并提示配置）。
+
+## 任务所有权与租约（v1.23 多 worker 安全基础）
+
+`agent_task`、`video_task`、`orchestration_run` 新增 `owner_id` / `lease_expires_at` / `heartbeat_at`：
+
+- 创建任务时写入本实例 `STONE_INSTANCE_ID` 与 TTL（默认 90s）；后台每 20s 为本人仍在 `queued/running` 的任务续租。
+- 启动与周期回收只失败**租约过期或为 NULL** 的任务（`lease_expired` / `server_restarted`），不会误杀其他 worker 的活跃任务；research/copywriting 也纳入了回收。
+- 任务终态/进度写入带 owner + status 前置条件；任务被回收或取消后，原 owner 的迟到写入返回 `409 lease_lost`（内部抛 `LeaseLost` 停止工作），不会把 failed 覆盖回 completed。
+- 默认仍以 `--workers 1` 运行。多 worker 还需 SSE 亲和/接管、跨 worker 取消、Redis 并发槽租约与共享熔断状态，详见 `docs/风险与已知问题.md`。
+- 配置：`STONE_INSTANCE_ID`（默认 `host:pid:random`，**多进程必须唯一**，不要在生产写死）、`STONE_TASK_LEASE_TTL_SECONDS`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS`、`STONE_TASK_MAINTENANCE_ENABLED`、`STONE_GENERATION_RECONCILE_ON_STARTUP`。
 
 ## 测试与质量门
 

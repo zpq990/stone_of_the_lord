@@ -44,11 +44,14 @@ from app.core.config import Settings, get_settings
 from app.core.keys import load_keys
 from app.core.logging import configure_logging
 from app.data_layer.files_routes import router as files_router
+from app.data_layer.generation_maintenance import reconcile_stale_generation_tasks
+from app.data_layer.leases import TaskLeaseHeartbeat
 from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
 from app.data_layer.routes import router as data_router
 from app.data_layer.service import DataLayerService
 from app.data_layer.storage import build_storage
 from app.data_layer.storage.minio_backend import MinioStorage
+from app.data_layer.task_maintenance import task_reconcile_loop
 from app.data_layer.video_maintenance import reconcile_stale_video_jobs
 from app.db.session import create_engine, create_session_factory
 from app.db.uow import uow_factory_from_session_factory
@@ -300,10 +303,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await reconcile_stale_orchestration_runs(uow_factory)
             except Exception:
                 logger.warning("orchestration reconciliation failed", exc_info=True)
+        if settings.generation_reconcile_on_startup:
+            try:
+                await reconcile_stale_generation_tasks(uow_factory)
+            except Exception:
+                logger.warning("generation reconciliation failed", exc_info=True)
+
+        lease_heartbeat: TaskLeaseHeartbeat | None = None
+        reconcile_task: asyncio.Task[None] | None = None
+        if settings.task_maintenance_enabled:
+            lease_heartbeat = TaskLeaseHeartbeat(
+                uow_factory,
+                clock,
+                owner_id=settings.instance_id,
+                ttl_seconds=settings.task_lease_ttl_seconds,
+                interval_seconds=settings.task_lease_heartbeat_seconds,
+                not_before=clock.now(),
+            )
+            await lease_heartbeat.start()
+            reconcile_task = asyncio.create_task(
+                task_reconcile_loop(uow_factory, settings.task_reconcile_interval_seconds),
+                name="task-reconcile-loop",
+            )
 
         try:
             yield
         finally:
+            if reconcile_task is not None:
+                reconcile_task.cancel()
+                await asyncio.gather(reconcile_task, return_exceptions=True)
             if warmup_task is not None:
                 warmup_task.cancel()
                 try:
@@ -314,6 +342,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await orchestration_runner.shutdown()
             await video_job_runner.shutdown()
             await generation_runner.wait_idle()
+            if lease_heartbeat is not None:
+                await lease_heartbeat.close()
             await event_bus.close()
             await redis.aclose()
             await engine.dispose()

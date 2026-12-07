@@ -10,6 +10,7 @@ from uuid import UUID
 from app.agents.video.schemas import CardPlanOut, ImageSelectionOut, VideoJobCreate
 from app.agents.video.service import VideoService
 from app.common.errors import Conflict, NotFound, ServiceUnavailable, ValidationError
+from app.common.lease import lease_fields
 from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.core.config import Settings
@@ -112,6 +113,11 @@ class OrchestrationService:
         task: dict[str, Any] | None = None
         run: dict[str, Any] | None = None
         try:
+            lease = lease_fields(
+                owner_id=self.settings.instance_id,
+                ttl_seconds=self.settings.task_lease_ttl_seconds,
+                now=datetime.now(UTC),
+            )
             task = await self.data_layer.create(
                 "agent_task",
                 principal.tenant_id,
@@ -121,8 +127,10 @@ class OrchestrationService:
                     "input": input_payload,
                     "status": "queued",
                     "trace_id": trace_id,
+                    **lease,
                 },
                 trace_id=trace_id,
+                allow_system_fields=True,
             )
             task_id = UUID(str(task["id"]))
             run = await self.data_layer.create(
@@ -138,8 +146,10 @@ class OrchestrationService:
                     "source_snapshot": snapshot,
                     "progress": 10,
                     "result": {"progress": 10, "stage": _DEFAULT_STAGE},
+                    **lease,
                 },
                 trace_id=trace_id,
+                allow_system_fields=True,
             )
             run_id = UUID(str(run["id"]))
             await self.data_layer.update(
@@ -150,6 +160,10 @@ class OrchestrationService:
                 {"result": {"runId": str(run_id), "progress": 10, "stage": _DEFAULT_STAGE}},
                 audit=False,
                 publish_event=False,
+                expected={
+                    "owner_id": self.settings.instance_id,
+                    "status": ("queued", "running"),
+                },
             )
             await self._create_steps(
                 principal, run_id, len(request.customer_card_ids), len(snapshot["visits"]), trace_id

@@ -75,6 +75,7 @@ class AgentTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
         CheckConstraint("status IN ('queued', 'running', 'completed', 'failed')", name="status"),
         UniqueConstraint("idempotency_key", name="uq_agent_task_idempotency_key"),
         Index("ix_agent_task_user_created", "user_id", "created_at"),
+        Index("ix_agent_task_status_lease", "status", "lease_expires_at"),
     )
 
     type: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -83,6 +84,11 @@ class AgentTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 __all__ = ["AgentTask", "Copywriting", "ResearchReport"]

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    DateTime,
     Index,
     SmallInteger,
     String,
@@ -34,6 +36,7 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
         CheckConstraint("image_source IN ('library', 'generate')", name="image_source"),
         UniqueConstraint("agent_task_id", name="uq_video_task_agent_task_id"),
         Index("ix_video_task_user_created", "user_id", "created_at"),
+        Index("ix_video_task_status_lease", "status", "lease_expires_at"),
     )
 
     agent_task_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
@@ -66,6 +69,11 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
         SmallInteger, nullable=False, default=0, server_default=text("0")
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 __all__ = ["VideoTask"]
