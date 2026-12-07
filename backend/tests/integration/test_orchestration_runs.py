@@ -118,6 +118,7 @@ def _stub_video_service(
     calls: dict[str, Any] = {
         "count": 0,
         "cancelled": [],
+        "cancel_event": asyncio.Event(),
         "started": asyncio.Event(),
         "subtitles": [],
         "tts": [],
@@ -213,6 +214,7 @@ def _stub_video_service(
 
     async def fake_cancel(principal, job_id) -> bool:
         calls["cancelled"].append(job_id)
+        calls["cancel_event"].set()
         video = await env.app.state.data_layer.get(
             "video_task", job_id, principal.tenant_id, principal.user_id
         )
@@ -762,6 +764,70 @@ async def test_orchestration_cancel_stops_child_video(env, create_user, login, m
     )
     assert repeated.status_code == 409
     await _wait(env)
+
+
+async def test_orchestration_remote_cancel_stops_child_video(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch, hold=True)
+    monkeypatch.setattr(
+        env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0
+    )
+    user = await create_user("orch_remote_cancel")
+    headers = _headers(await login("orch_remote_cancel"))
+    card = await _create_card(env, headers, "周八")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait_started(calls)
+    # Let the initial child-creation writes finish so the simulation below does
+    # not overlap them on the single shared test connection.
+    await asyncio.sleep(0.3)
+
+    run_id = UUID(created.json()["runId"])
+    task_id = UUID(created.json()["taskId"])
+    sentinel = "remote cancel sentinel"
+    result = {"stage": "cancelled", "error": "cancelled", "message": sentinel}
+    # Simulate worker B: it cannot signal this process's asyncio.Event, so it
+    # only writes the terminal state to the database.
+    await env.app.state.data_layer.update(
+        "orchestration_run",
+        run_id,
+        user.tenant_id,
+        user.id,
+        {"status": "failed", "error": "cancelled", "result": result},
+        publish_event=False,
+        audit=False,
+    )
+    await env.app.state.data_layer.update(
+        "agent_task",
+        task_id,
+        user.tenant_id,
+        user.id,
+        {"status": "failed", "result": result},
+        publish_event=False,
+        audit=False,
+    )
+
+    await asyncio.wait_for(calls["cancel_event"].wait(), timeout=5)
+    await _wait(env)
+
+    run = await env.app.state.data_layer.get("orchestration_run", run_id, user.tenant_id, user.id)
+    assert run["status"] == "failed"
+    assert run["result"]["stage"] == "cancelled"
+    assert run["result"]["message"] == sentinel
+    video_job_id = run.get("video_task_id")
+    assert video_job_id is not None
+    assert UUID(str(video_job_id)) in calls["cancelled"]
+
+    video = await env.app.state.data_layer.get(
+        "video_task", UUID(str(video_job_id)), user.tenant_id, user.id
+    )
+    assert video["status"] == "failed"
+    child = await env.app.state.data_layer.get(
+        "agent_task", UUID(str(video["agent_task_id"])), user.tenant_id, user.id
+    )
+    assert child["status"] == "failed"
+    parent = await env.app.state.data_layer.get("agent_task", task_id, user.tenant_id, user.id)
+    assert parent["status"] == "failed"
 
 
 async def test_orchestration_retry_creates_new_run(env, create_user, login, monkeypatch):

@@ -9,10 +9,10 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.23）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.24）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消（owner 观察 run 终态/LeaseLost 后取消本地子视频）**。
 - **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
@@ -958,7 +958,43 @@ psql "$STONE_DATABASE_URL" -c \
 - 自动化：`uv run pytest tests/unit/test_lease.py tests/integration/test_task_leases.py -q`（12 个用例：lease_fields、实例 ID、心跳归属/not_before、三表回收、generation 回收、LeaseLost fencing）。
 - 预期错误码：行存在但 owner/status 不满足 → `409 lease_lost`；行不存在 → `404 not_found`。
 - 配置：`STONE_INSTANCE_ID`（默认 host:pid:random，**多进程必须唯一**）、`STONE_TASK_LEASE_TTL_SECONDS=90`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS=20`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS=30`、`STONE_TASK_MAINTENANCE_ENABLED=true`、`STONE_GENERATION_RECONCILE_ON_STARTUP=true`。
-- 边界：默认 `--workers 1`；跨 worker SSE 接管、跨 worker 取消、Redis 并发槽租约、共享熔断仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 接管、Redis 并发槽租约、共享熔断仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+
+### 2.27 编排跨 worker 取消（v1.24）
+
+> 前置：两个 worker 进程共享同一 PG/Redis，`STONE_INSTANCE_ID` 必须不同；真实 ffmpeg 可用。取消端点落在 B，编排 run 运行在 A。
+
+```bash
+# 0. 无需迁移；确认无待生成迁移
+cd backend && uv run alembic check
+
+# 1. 启动 A/B（不同实例 ID/端口）
+STONE_INSTANCE_ID=worker-a uv run uvicorn app.main:app --port 9560 --workers 1
+STONE_INSTANCE_ID=worker-b STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+  STONE_STORAGE_BACKEND=local uv run uvicorn app.main:app --port 9561 --workers 1
+
+# 2. 在 A 创建带长音频的编排（60s AAC + 1 张图），轮询 run 至 videoJobId 非空、子视频 running
+#    Windows 可用 tasklist /FI "IMAGENAME eq ffmpeg.exe" 确认 ffmpeg=1
+#    Redis 确认 video:active:<user_id> 存在
+
+# 3. 从 B 调取消
+curl -s -X POST http://127.0.0.1:9561/api/v1/agents/orchestration/runs/<runId>/cancel \
+  -H "Authorization: Bearer $TOKEN"
+# 预期：200，响应 status=failed、stage=cancelled；B 不需要持有 runner
+
+# 4. 在 A 轮询 run / 子视频 / 系统进程
+curl -s http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId> -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:9560/api/v1/agents/video/jobs/<videoJobId> -H "Authorization: Bearer $TOKEN"
+# 预期：≤2s 内子视频 failed（Video task cancelled）、ffmpeg 进程消失、
+#       video:active:<user_id> 不存在；run 仍 failed/stage=cancelled，远端终态未被覆盖。
+
+# 5. LeaseLost 兜底（集成测试覆盖）
+# tests/integration/test_orchestration_runs.py::test_orchestration_remote_cancel_stops_child_video
+# 用 data_layer 直接写 run/父任务 failed 模拟 worker B，断言 owner 取消子视频且哨兵 message 未被覆盖。
+```
+
+- 自动化：`uv run pytest tests/integration/test_orchestration_runs.py -k cancel -q`（本地取消、远端模拟取消、重复取消/重试隔离）。
+- 边界：仅覆盖编排（子视频与 run 同进程创建）；直连视频/生成任务无取消入口；子视频拆分到独立 worker 后仍需传播方案。取消延迟取决于 `STONE_ORCHESTRATION_POLL_SECONDS`。
 
 ---
 
@@ -1101,6 +1137,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] Pillow 数据卡片：generate 卡片清单/顺序/截断、1080×1920 成片、TTS+字幕不压页脚、图片互斥 400、字体缺失失败（第 2.24 部分）通过
 - [ ] 搜索 Tool/缓存：同用户二次命中、换用户 miss、关闭搜索不写 key、Redis 故障 fail-open、Web 缓存提示（第 2.25 部分）通过
 - [ ] 任务租约：迁移 0010、owner/lease/heartbeat、第二实例回收不误杀活跃任务、过期/NULL 任务失败、LeaseLost fencing、崩溃恢复（第 2.26 部分）通过
+- [ ] 编排跨 worker 取消：B 取消后 A 终止 ffmpeg、释放 video 槽、run/子视频 failed 且 stage=cancelled（第 2.27 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿

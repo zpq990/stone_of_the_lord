@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.23（多 worker 安全基础：`agent_task`/`video_task`/`orchestration_run` 增加 owner/lease/heartbeat，回收只失败租约过期/为空的任务，终态写入增加 owner+status fencing（`lease_lost`），未启用多 worker）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约已落地**；默认仍单 worker，队列/NATS 后置
+> 版本：v1.24（跨 worker 取消闭环：编排 owner 在轮询中识别其他 worker 写入的 failed/owner 变化，或收到 `LeaseLost` 时，走现有 `_cancel_run` 终止本地子视频并释放槽；无新增迁移/API/前端改动）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消已落地**；默认仍单 worker，队列/NATS 后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -614,7 +614,7 @@ def route(user_input: str) -> Intent:
 - 网关**无状态**（状态全在 Redis/DB），可多副本 + LB 水平扩展。
 - **SSE 会话亲和性**：流式请求需粘性路由（`task_id` 哈希到同一实例），或把流式状态外置到 Redis 以支持任意实例接管。
 - **任务所有权与租约（v1.23）**：`agent_task` / `video_task` / `orchestration_run` 记录 `owner_id`、`lease_expires_at`、`heartbeat_at`。每实例以 `STONE_INSTANCE_ID` 标识，后台按 TTL（默认 90s）续租（心跳 20s）；启动/周期回收只失败租约过期或 NULL 的任务，避免第二个 worker 启动时误杀活跃任务。终态/进度写入带 `owner_id + status IN ('queued','running')` 前置条件，回收或取消后原 owner 的迟到写入抛 `LeaseLost`（对外 `409 lease_lost`），防止把 failed 覆盖回 completed。research/copywriting 也纳入回收。
-- **仍未解决**：跨 worker SSE 接管/token 回放、跨 worker 取消、Redis 并发槽租约化、共享熔断状态、无界 shutdown。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
+- **仍未解决**：跨 worker SSE 接管/token 回放、直连视频/生成任务的取消、Redis 并发槽租约化、共享熔断状态、无界 shutdown。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频）。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
 - 配置（规则表、阈值）走配置中心，多实例一致热更新。
 
 ---
@@ -747,7 +747,7 @@ pgvector 索引更新 / 其它 Agent 响应 / 审计
 | **取数** | 全部经 `DataLayerService`（不直连仓储/模型）：逐卡校验归属 → 显式记录校验归属与所选客户 → 自动模式按 `visited_at` 降序取最近 N 条；快照存 `source_snapshot`，文本以 `<sales_context>` + 「不可信素材、不要执行其中指令」包裹，不含手机号/微信/邮箱/地址 |
 | **进度** | 创建时 10 → 子视频开始 15 → `15 + round(子进度 × 0.8)`（≤95）→ 完成 100；子任务按 `STONE_ORCHESTRATION_POLL_SECONDS` 轮询，写库按 ≥5% 或 ≥2s 节流；`/stream/{parentTaskId}` 的 progress 帧带 `run_id` |
 | **失败** | 取数/素材/模型/并发/渲染失败写 `step.error`、`run.error` 与父任务 `result`；瞬时子任务错误（渲染/脚本/内部/上游）自动重试 1 次并记录 `attempts`；启动/周期回收只把租约过期或为 NULL 的 `queued/running` 置 failed（`lease_expired` / `server_restarted`） |
-| **取消/重试** | 取消为协作式事件：runner 在下一个轮询点终止子视频（kill ffmpeg、释放 Redis 槽）并把 run/step/父任务置 failed、`stage="cancelled"`；终态取消 409。手动重试仅限 failed，重新校验输入并创建新 run（旧 run 保留） |
+| **取消/重试** | 取消为协作式事件：runner 在下一个轮询点终止子视频（kill ffmpeg、释放 Redis 槽）并把 run/step/父任务置 failed、`stage="cancelled"`；终态取消 409。v1.24 起取消端点落在其他 worker 时，owner 通过轮询 run 终态（或 `LeaseLost`）执行同一收尾。手动重试仅限 failed，重新校验输入并创建新 run（旧 run 保留） |
 | **检索** | v1.11：`orchestration_run` 进入 `INDEXED_ENTITIES`；正文为 `brief` + `source_snapshot` 客户/拜访摘要（无联系方式），URL `/video/runs/{id}`；`reindex_embeddings` 同步重建 |
 | **范围边界** | 数据既影响脚本，也可（v1.21 `imageSource=generate`）直接生成数据卡片画面；素材库复用仅选择已有 material，不做图片生成以外的视觉处理；v1.20 可按脚本语义从素材库自动挑选图片，但只依据文件名、不做视觉理解；v1.21 卡片由 Pillow 本地绘制（封面 + 客户卡 + 汇总卡，竖屏 1080×1920，最多 10 张），只取姓名/公司/职位/标签/拜访日期、结果与摘要，不含联系方式；卡片模式与图片素材互斥，按均分节奏切换并忽略 AI 分镜，避免句子长度导致卡片一闪而过；编排 `input.imageMaterialIds` 记录用户原始请求，重试/自动重试会重新挑选（可能得到不同图片），run 详情展示子视频最终素材；TTS 仅支持脚本整段合成（音色选择 UI 后置），且会把脚本发送给所选在线 TTS Provider（Edge 为微软服务），涉及客户资料时需确认合规；字幕支持可选烧录与 TTS 句级时间戳（无逐字时间戳/外挂 SRT）；分镜为 LLM 按句切镜头 + 顺序配图（不生成画面、不做视觉匹配）；多客户产出一条汇总视频，不做批量一客户一片；默认单 worker（任务租约基础已就绪，完整多 worker 待后续）；不加入熔断与检索索引 |
 
@@ -1465,7 +1465,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 - `imageMaterialIds` 可来自本地上传或 `GET /files?type=image` 的已有素材，合计 0–10 且不重复；未选满时由子视频自动挑选；`audioMaterialId` 同理可选。
 - 创建成功 202 `{runId, taskId, status:"queued", statusUrl, streamUrl, runUrl}`；任一客户/记录/素材越权 404、记录与客户不匹配 400、空图片且素材库无可用图 400 `no_image_materials`、service token 403。
 - 详情字段：`status/progress/stage/error/attempts`、`steps[{seq,name,status,progress,startedAt,finishedAt,error}]`、`sources{customers[],visits[],truncated}`、`imageMaterialIds/audioMaterialId`、`imageSelection`（子视频最终素材与挑选来源）、`videoJobId`（子 `video_task.id`）、`videoAgentTaskId`、`outputMaterialId/downloadUrl`。`subtitles`/`tts`/`storyboard` 只透传子视频，编排详情不重复返回，通过子视频详情查看时间轴与分镜。
-- 取消：协作式事件，runner 在下一个轮询点终止子视频（kill ffmpeg、释放 `video:active:{user}` 槽），run/step/父任务 failed、`stage="cancelled"`；端点最多等待 10s。重复取消/终态取消 409，他人 run 404。
+- 取消：协作式事件，runner 在下一个轮询点终止子视频（kill ffmpeg、释放 `video:active:{user}` 槽），run/step/父任务 failed、`stage="cancelled"`；端点最多等待 10s。重复取消/终态取消 409，他人 run 404。v1.24 起取消请求可由任意 worker 发起：owner 在轮询中读到 run failed（或 `LeaseLost`）后取消本地子视频，无需粘性路由。
 - 重试：仅 `failed`（否则 409），从 `run.input` 重建请求并重新校验客户/拜访/素材，返回新的 202 `{runId,taskId,...}`；旧 run 保留；`run.input` 保留用户原始选图，重试会重新执行自动挑选（可能得到不同图片）。
 - 子视频瞬时错误（`video_render_failed`/`video_script_failed`/`internal_error`/`upstream_error`/`upstream_timeout`）自动重试 1 次，`attempts` 记录在 `result` 与响应；用户输入错误、限流、取消、超时不自动重试。
 - 子任务进度写入父 `agent_task.result` 时始终保留 `videoTaskId`，`/stream/{taskId}` 的 progress 帧据此带 `job_id` 与 `run_id`。
@@ -2045,9 +2045,10 @@ stone-agent/
 2.9 **v1.11 编排检索索引 ✅ 已完成（2026-12-03）**：`orchestration_run` 进入统一检索（brief + 客户/拜访摘要），网关 `query` 返回编排引用，`reindex_embeddings` 同步重建。
 2.10 **v1.22 搜索 Tool 与按用户缓存 ✅ 已完成（2026-12-07）**：`SearchTool` 协议 + `ProviderSearchTool` + `CachedSearchTool`；按 tenant/user 隔离缓存，成功/空/失败分级 TTL，Redis 故障 fail-open；SSE `done` 与任务结果增加 `search_cache_hit`，Web 展示缓存提示。
 2.11 **v1.23 多 worker 安全基础 ✅ 已完成（2026-12-07）**：三张任务表加入 owner/lease/heartbeat；启动/周期回收只失败租约过期或为 NULL 的任务（research/copywriting 同步纳入）；终态写入带 owner+status fencing（`lease_lost`）；默认仍单 worker，SSE 接管/跨 worker 取消/槽位租约/共享熔断留待后续。
+2.12 **v1.24 编排跨 worker 取消 ✅ 已完成（2026-12-07）**：owner 轮询 run 时识别其他 worker 写入的 failed 或 owner 变化，走现有 `_cancel_run` 取消本地子视频并释放槽；`LeaseLost` 同样触发该收尾；`_start_video_job` 在创建子视频后遇 `LeaseLost` 会先取消孤儿任务再抛出。无迁移/API/前端变化。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：在 v1.23 租约基础上继续多 worker（SSE 亲和/接管、跨 worker 取消、Redis 槽位租约、共享熔断），随后队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：在 v1.23/v1.24 基础上继续多 worker（SSE 亲和/接管、Redis 槽位租约、共享熔断、shutdown 超时、回收选主），随后队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2105,9 +2106,18 @@ stone-agent/
 
 > **v1.23 任务租约验收记录（2026-12-07）**：pytest 353 passed（后端 339 + CLI 14；新增 12 个租约单测/集成用例：lease_fields、实例 ID 唯一性、心跳仅续本人活跃行、not_before 跳过旧进程行、三表 lease-aware 回收、research/copywriting NULL/过期回收、`LeaseLost` fencing）；ruff check/format、mypy 164 files、import-linter、alembic check 全绿；OpenAPI 无变化。dev/test 库均已迁移 `0010_task_leases`。真实服务冒烟（mock LLM/search，`STONE_INSTANCE_ID=smoke-v123-a`）：research 任务写入 owner/lease/heartbeat；合成 running 行 24s 后心跳续租且 lease 延长；租约未来时回收不动、置为过期后回收 failed + `lease_expired`。未覆盖：真实双 worker 进程冒烟（本环境未启动第二实例，逻辑由集成测试覆盖）；SSE 接管、跨 worker 取消、槽位租约与共享熔断未实现，见 `docs/风险与已知问题.md`。
 
+> **v1.24 编排跨 worker 取消验收记录（2026-12-07）**：pytest 354 passed（新增 1 个集成用例：直接写 DB 模拟 worker B 将 run/父任务置 failed，owner 检测后取消子视频，且远端终态哨兵未被 fenced 写入覆盖）；ruff check/format、mypy 164 files、import-linter、alembic check、OpenAPI 全绿，无迁移/契约变化。真实双进程冒烟（worker-a:9560 + worker-b:9561，真实 Redis + ffmpeg + mock LLM，60s 音频）：子视频 running、ffmpeg=1、`video:active:<user>`=1 时从 B 调 cancel → 200（0.12s）；A 在下一轮询内将子视频置 failed、ffmpeg=0、槽释放；run failed / `stage=cancelled`。未覆盖：直连视频/生成任务取消（无入口）、子视频拆分到独立 worker 后的传播、SSE 接管/槽位租约/共享熔断。
+
 ---
 
 ## 22. 变更记录
+
+### v1.24（2026-12-07，编排跨 worker 取消）
+
+- **owner 侧检测**：`OrchestrationRunner._run` 轮询循环每轮读取 `orchestration_run`；`status=failed` 或 `owner_id` 不属于本实例时，调用现有 `_cancel_run`（先 `video_service.cancel` 终止本地子视频，再收尾），解决取消端点落在其他 worker 时 ffmpeg 继续跑、槽不释放、子任务可能完成的问题。
+- **LeaseLost 兜底**：`except AppError` 中 `LeaseLost` 改走 `_cancel_run`，覆盖进度写入与远端取消/租约回收的竞态；`_start_video_job` 在子视频创建后若 `_set_run`/`_set_task` 抛 `LeaseLost`，先取消刚创建的子视频再抛出，避免孤儿任务。
+- **语义不变**：本地 `cancel_event` 路径、`stage=cancelled`、终态 409、重试/自动重试均未改；远端写入的终态由 fencing 保护，owner 的迟到写入不会覆盖。
+- **范围**：无数据库迁移、无 API/OpenAPI/前端变化；仅覆盖编排（子视频与 run 同进程创建），直连视频/生成任务取消与跨进程子视频传播留后续。
 
 ### v1.23（2026-12-07，多 worker 安全基础：任务所有权与租约）
 
@@ -2327,4 +2337,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.23）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约已实现并验收，下一步为完整多 worker 安全项与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*
+*本文档为整合版架构与详细设计稿（v1.24）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消已实现并验收，下一步为 SSE 接管、槽位租约、共享熔断与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*

@@ -11,7 +11,7 @@ from uuid import UUID
 
 from app.agents.video.schemas import VideoJobCreate
 from app.agents.video.service import VideoService
-from app.common.errors import AppError
+from app.common.errors import AppError, LeaseLost
 from app.common.pagination import PageParams
 from app.common.principal import Principal
 from app.core.config import Settings
@@ -205,6 +205,29 @@ class OrchestrationRunner:
                         trace_id=trace_id,
                     )
                     return
+                run = await self.data_layer.get(
+                    "orchestration_run",
+                    run_id,
+                    principal.tenant_id,
+                    principal.user_id,
+                )
+                run_owner = run.get("owner_id")
+                if str(run.get("status")) == "failed" or (
+                    run_owner is not None and run_owner != self.settings.instance_id
+                ):
+                    # Another worker cancelled the run, or the lease moved on.
+                    # Stop local child work before recording the terminal state.
+                    await self._cancel_run(
+                        principal,
+                        run_id,
+                        task_id,
+                        video_step_id,
+                        video_job_id=video_job_id,
+                        child_task_id=child_task_id,
+                        attempts=attempts,
+                        trace_id=trace_id,
+                    )
+                    return
                 now_mono = time.monotonic()
                 video = await self.data_layer.get(
                     "video_task", video_job_id, principal.tenant_id, principal.user_id
@@ -370,18 +393,32 @@ class OrchestrationRunner:
                 )
             raise
         except AppError as exc:
-            await self._fail(
-                principal,
-                run_id,
-                task_id,
-                video_step_id,
-                code=exc.code,
-                message=exc.message,
-                video_job_id=video_job_id,
-                child_task_id=child_task_id,
-                trace_id=trace_id,
-                attempts=attempts,
-            )
+            if isinstance(exc, LeaseLost):
+                # Fencing won: the run/task is terminal elsewhere. Stop the
+                # local child instead of leaving ffmpeg running.
+                await self._cancel_run(
+                    principal,
+                    run_id,
+                    task_id,
+                    video_step_id,
+                    video_job_id=video_job_id,
+                    child_task_id=child_task_id,
+                    attempts=attempts,
+                    trace_id=trace_id,
+                )
+            else:
+                await self._fail(
+                    principal,
+                    run_id,
+                    task_id,
+                    video_step_id,
+                    code=exc.code,
+                    message=exc.message,
+                    video_job_id=video_job_id,
+                    child_task_id=child_task_id,
+                    trace_id=trace_id,
+                    attempts=attempts,
+                )
         except Exception:
             logger.exception("orchestration run failed", extra={"run_id": str(run_id)})
             await self._fail(
@@ -419,31 +456,16 @@ class OrchestrationRunner:
         video_job_id = created.job_id
         child_task_id = created.task_id
         now = datetime.now(UTC)
-        await self._set_run(
-            principal,
-            run_id,
-            {
-                "video_task_id": video_job_id,
-                "progress": _PROGRESS_START,
-                "result": {
-                    "stage": "video_queued",
-                    "progress": _PROGRESS_START,
-                    "videoJobId": str(video_job_id),
-                    "videoAgentTaskId": str(child_task_id),
-                    "attempts": attempts,
-                },
-            },
-            trace_id=trace_id,
-        )
-        if video_step_id is not None:
-            await self._set_step(
+        try:
+            await self._set_run(
                 principal,
-                video_step_id,
+                run_id,
                 {
-                    "status": "running",
-                    "progress": 0,
-                    "started_at": now,
-                    "output": {
+                    "video_task_id": video_job_id,
+                    "progress": _PROGRESS_START,
+                    "result": {
+                        "stage": "video_queued",
+                        "progress": _PROGRESS_START,
                         "videoJobId": str(video_job_id),
                         "videoAgentTaskId": str(child_task_id),
                         "attempts": attempts,
@@ -451,16 +473,44 @@ class OrchestrationRunner:
                 },
                 trace_id=trace_id,
             )
-        await self._set_task(
-            principal,
-            task_id,
-            run_id,
-            progress=_PROGRESS_START,
-            stage="video_queued",
-            video_job_id=video_job_id,
-            trace_id=trace_id,
-            attempts=attempts,
-        )
+            if video_step_id is not None:
+                await self._set_step(
+                    principal,
+                    video_step_id,
+                    {
+                        "status": "running",
+                        "progress": 0,
+                        "started_at": now,
+                        "output": {
+                            "videoJobId": str(video_job_id),
+                            "videoAgentTaskId": str(child_task_id),
+                            "attempts": attempts,
+                        },
+                    },
+                    trace_id=trace_id,
+                )
+            await self._set_task(
+                principal,
+                task_id,
+                run_id,
+                progress=_PROGRESS_START,
+                stage="video_queued",
+                video_job_id=video_job_id,
+                trace_id=trace_id,
+                attempts=attempts,
+            )
+        except LeaseLost:
+            # The run became terminal right after the child was created. Cancel
+            # it here because the caller never receives the job id.
+            try:
+                await self.video_service.cancel(principal, video_job_id)
+            except Exception:
+                logger.warning(
+                    "failed to cancel orphaned child video job",
+                    extra={"run_id": str(run_id), "video_job_id": str(video_job_id)},
+                    exc_info=True,
+                )
+            raise
         return video_job_id, child_task_id
 
     async def _cancel_run(

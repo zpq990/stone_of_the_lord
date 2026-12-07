@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，为多 worker 铺好安全基础（默认仍单 worker）；NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；跨 worker 编排取消）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，编排 owner 能识别其他 worker 写入的取消终态并回收本地子视频（默认仍单 worker）；NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.23）。风险与已知问题：`docs/风险与已知问题.md`。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.24）。风险与已知问题：`docs/风险与已知问题.md`。
 
 ## 目录
 
@@ -324,6 +324,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 
 - 步骤：`collect`（创建请求内同步完成）→ `video`（异步子视频任务）；整体进度 `10 → 15 + 子进度 × 0.8 ≤ 95 → 100`。
 - 取消为协作式：编排 runner 在下一个轮询点停止并取消子视频（终止 ffmpeg、释放 `video:active:{user}` 槽），run/step/父任务置 failed、`stage="cancelled"`；端点最多等待 10s。
+- 跨 worker 取消（v1.24）：取消端点即使落在其他 worker，owner 也会在下一个轮询点发现 run 已 failed（或 owner 变化），主动取消本进程的子视频；`LeaseLost` 同样触发该收尾，因此不需要粘性路由即可让 ffmpeg 停止并释放槽。仅覆盖编排（子视频与 run 同进程创建）。
 - 子视频失败且错误码为瞬时类（`video_render_failed` / `video_script_failed` / `internal_error` / `upstream_error` / `upstream_timeout`）时自动重试 **1 次**；`attempts` 随 run 返回并在 Web 展示。用户输入错误、限流、取消、超时不自动重试。
 - 手动重试只允许 `failed` 编排，会重新校验客户/拜访/素材并创建**新 run**；`queued/running` 重试返回 409。
 - 取数通过数据底层服务完成，任一所选客户/记录不存在或属于他人时返回 404；显式记录不属于所选客户时返回 400。
@@ -339,7 +340,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 - 创建任务时写入本实例 `STONE_INSTANCE_ID` 与 TTL（默认 90s）；后台每 20s 为本人仍在 `queued/running` 的任务续租。
 - 启动与周期回收只失败**租约过期或为 NULL** 的任务（`lease_expired` / `server_restarted`），不会误杀其他 worker 的活跃任务；research/copywriting 也纳入了回收。
 - 任务终态/进度写入带 owner + status 前置条件；任务被回收或取消后，原 owner 的迟到写入返回 `409 lease_lost`（内部抛 `LeaseLost` 停止工作），不会把 failed 覆盖回 completed。
-- 默认仍以 `--workers 1` 运行。多 worker 还需 SSE 亲和/接管、跨 worker 取消、Redis 并发槽租约与共享熔断状态，详见 `docs/风险与已知问题.md`。
+- 默认仍以 `--workers 1` 运行。多 worker 还需 SSE 亲和/接管、Redis 并发槽租约与共享熔断状态；编排跨 worker 取消已支持。详见 `docs/风险与已知问题.md`。
 - 配置：`STONE_INSTANCE_ID`（默认 `host:pid:random`，**多进程必须唯一**，不要在生产写死）、`STONE_TASK_LEASE_TTL_SECONDS`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS`、`STONE_TASK_MAINTENANCE_ENABLED`、`STONE_GENERATION_RECONCILE_ON_STARTUP`。
 
 ## 测试与质量门
