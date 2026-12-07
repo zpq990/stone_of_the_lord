@@ -121,6 +121,7 @@ def _snapshot(
                 "name": str(item.get("name") or ""),
                 "company": item.get("company"),
                 "title": item.get("title"),
+                "tags": _tags(item.get("tags")),
                 "visitCount": visit_counts.get(str(item.get("id")), 0),
             }
             for item in customers
@@ -192,6 +193,12 @@ def _render_context(
 
 def _join(values: list[Any]) -> str:
     return "｜".join(str(value) for value in values if value)
+
+
+def _tags(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(tag) for tag in value if str(tag).strip()][:6]
 
 
 def _clip(value: Any, limit: int) -> str:

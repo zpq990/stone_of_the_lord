@@ -203,6 +203,42 @@
         "title": "Body_upload_file_api_v1_files_post",
         "type": "object"
       },
+      "CardPlanOut": {
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/GeneratedCardOut"
+            },
+            "title": "Cards",
+            "type": "array"
+          },
+          "height": {
+            "title": "Height",
+            "type": "integer"
+          },
+          "source": {
+            "const": "pillow",
+            "title": "Source",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "width": {
+            "title": "Width",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "width",
+          "height"
+        ],
+        "title": "CardPlanOut",
+        "type": "object"
+      },
       "ChangePasswordRequest": {
         "properties": {
           "newPassword": {
@@ -966,6 +1002,57 @@
         "title": "FileMetaPage",
         "type": "object"
       },
+      "GeneratedCardOut": {
+        "properties": {
+          "customerId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customerid"
+          },
+          "index": {
+            "title": "Index",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "cover",
+              "customer",
+              "summary"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "visitCount": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visitcount"
+          }
+        },
+        "required": [
+          "index",
+          "kind",
+          "title"
+        ],
+        "title": "GeneratedCardOut",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -1256,6 +1343,15 @@
             "title": "Imagematerialids",
             "type": "array"
           },
+          "imageSource": {
+            "default": "library",
+            "enum": [
+              "library",
+              "generate"
+            ],
+            "title": "Imagesource",
+            "type": "string"
+          },
           "kind": {
             "const": "data_video",
             "default": "data_video",
@@ -1381,6 +1477,16 @@
             "title": "Brief",
             "type": "string"
           },
+          "cardPlan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CardPlanOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "createdAt": {
             "format": "date-time",
             "title": "Createdat",
@@ -1430,6 +1536,15 @@
                 "type": "null"
               }
             ]
+          },
+          "imageSource": {
+            "default": "library",
+            "enum": [
+              "library",
+              "generate"
+            ],
+            "title": "Imagesource",
+            "type": "string"
           },
           "kind": {
             "title": "Kind",
@@ -2403,6 +2518,13 @@
             "title": "Name",
             "type": "string"
           },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
           "title": {
             "anyOf": [
               {
@@ -2869,6 +2991,15 @@
             "title": "Imagematerialids",
             "type": "array"
           },
+          "imageSource": {
+            "default": "library",
+            "enum": [
+              "library",
+              "generate"
+            ],
+            "title": "Imagesource",
+            "type": "string"
+          },
           "model": {
             "anyOf": [
               {
@@ -2960,6 +3091,16 @@
             "title": "Brief",
             "type": "string"
           },
+          "cardPlan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CardPlanOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "createdAt": {
             "format": "date-time",
             "title": "Createdat",
@@ -3009,6 +3150,15 @@
                 "type": "null"
               }
             ]
+          },
+          "imageSource": {
+            "default": "library",
+            "enum": [
+              "library",
+              "generate"
+            ],
+            "title": "Imagesource",
+            "type": "string"
           },
           "inputs": {
             "items": {
@@ -3163,6 +3313,15 @@
             },
             "title": "Imagematerialids",
             "type": "array"
+          },
+          "imageSource": {
+            "default": "library",
+            "enum": [
+              "library",
+              "generate"
+            ],
+            "title": "Imagesource",
+            "type": "string"
           },
           "outputMaterialId": {
             "anyOf": [

@@ -31,6 +31,7 @@ export interface OrchestrationSubmissionInput {
   audio: File | null;
   imageMaterialIds?: string[];
   audioMaterialId?: string;
+  imageSource?: "library" | "generate";
   model?: string;
   subtitles?: boolean;
   tts?: boolean;
@@ -69,6 +70,7 @@ export function useOrchestrationSubmission() {
             customerCardIds: input.customerCardIds,
             visitRecordIds: input.visitRecordIds,
             visitLimitPerCustomer: input.visitLimitPerCustomer,
+            imageSource: input.imageSource ?? "library",
             imageMaterialIds,
             audioMaterialId,
             model: input.model || undefined,

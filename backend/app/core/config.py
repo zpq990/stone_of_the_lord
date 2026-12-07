@@ -142,6 +142,10 @@ class Settings(BaseSettings):
     video_material_max_tokens: int = Field(default=1024, gt=0)
     video_material_timeout_seconds: float = Field(default=20.0, gt=0)
     video_subtitle_font: str = "Microsoft YaHei"
+    # v1.21 Pillow data cards (orchestration imageSource=generate)
+    video_card_width: int = Field(default=1080, ge=64, le=4096)
+    video_card_height: int = Field(default=1920, ge=64, le=4096)
+    video_card_font_path: Path | None = None
     video_tts_provider: Literal["edge", "mock", "none"] = "edge"
     video_tts_voice: str = "zh-CN-XiaoxiaoNeural"
     video_tts_rate: str = "+0%"
@@ -193,9 +197,10 @@ class Settings(BaseSettings):
             "search_sources_path",
             "embedding_cache_dir",
             "video_temp_dir",
+            "video_card_font_path",
         ):
             value = getattr(self, name)
-            if not value.is_absolute():
+            if value is not None and not value.is_absolute():
                 setattr(self, name, ROOT_DIR / value)
         return self
 

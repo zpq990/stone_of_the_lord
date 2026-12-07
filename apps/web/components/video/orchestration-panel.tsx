@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Loader2, Users } from "lucide-react";
+import { Loader2, FileText, Images, Users } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -48,6 +48,9 @@ export function OrchestrationPanel({
     useState<SelectedCustomer[]>(initialCustomers);
   const [visitMode, setVisitMode] = useState<VisitMode>("auto");
   const [visitIds, setVisitIds] = useState<string[]>([]);
+  const [imageSource, setImageSource] = useState<"library" | "generate">(
+    "library",
+  );
   const [formError, setFormError] = useState<string | null>(null);
 
   const {
@@ -92,6 +95,15 @@ export function OrchestrationPanel({
     setVisitIds((current) => current.filter((id) => ids.has(id)));
   }
 
+  function onImageSourceChange(next: "library" | "generate") {
+    setImageSource(next);
+    if (next === "generate") {
+      media.clearImages();
+      media.setError(null);
+      setValue("storyboard", false);
+    }
+  }
+
   async function onSubmit(values: OrchestrationFormValues) {
     const selectionError = validateOrchestrationSelection(
       customers.map((item) => item.id),
@@ -106,16 +118,22 @@ export function OrchestrationPanel({
       media.setError(mediaValidation);
       return;
     }
+    const mediaPayload = media.toPayload();
     const created = await submission.submit({
       brief: values.brief.trim(),
       customerCardIds: customers.map((item) => item.id),
       visitRecordIds: visitMode === "auto" ? null : visitIds,
       visitLimitPerCustomer: values.visitLimitPerCustomer,
-      ...media.toPayload(),
+      images: imageSource === "generate" ? [] : mediaPayload.images,
+      audio: mediaPayload.audio,
+      imageMaterialIds:
+        imageSource === "generate" ? [] : mediaPayload.imageMaterialIds,
+      audioMaterialId: mediaPayload.audioMaterialId,
+      imageSource,
       model: values.model || undefined,
       subtitles: values.subtitles,
       tts: values.tts && !audioSelected,
-      storyboard: values.storyboard,
+      storyboard: values.storyboard && imageSource !== "generate",
     });
     if (created) router.push(`/video/runs/${created.runId}`);
   }
@@ -130,7 +148,7 @@ export function OrchestrationPanel({
           用客户数据生成口播视频
         </CardTitle>
         <CardDescription>
-          选择客户与拜访记录，系统读取资料写入脚本，再结合素材库或上传图片合成成片。
+          选择客户与拜访记录，系统读取资料写入脚本，再结合素材库/上传图片或生成数据卡片合成成片。
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -167,10 +185,58 @@ export function OrchestrationPanel({
             disabled={busy}
           />
 
+          <div className="space-y-2">
+            <Label>画面来源</Label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onImageSourceChange("library")}
+                className={`rounded-md border p-3 text-left transition-colors ${
+                  imageSource === "library"
+                    ? "border-sky-500 bg-sky-500/5"
+                    : "hover:bg-muted/40"
+                }`}
+              >
+                <span className="flex items-center gap-2 text-sm font-medium">
+                  <Images className="size-4 text-muted-foreground" />
+                  素材库图片
+                </span>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  上传或从素材库选择图片，未选满时自动补齐
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onImageSourceChange("generate")}
+                className={`rounded-md border p-3 text-left transition-colors ${
+                  imageSource === "generate"
+                    ? "border-sky-500 bg-sky-500/5"
+                    : "hover:bg-muted/40"
+                }`}
+              >
+                <span className="flex items-center gap-2 text-sm font-medium">
+                  <FileText className="size-4 text-muted-foreground" />
+                  生成数据卡片
+                </span>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  按客户资料生成封面、客户卡与汇总卡
+                </span>
+              </button>
+            </div>
+            {imageSource === "generate" ? (
+              <p className="text-xs text-muted-foreground">
+                将生成「封面 + 客户卡 + 汇总卡」，竖屏 1080×1920，不读取图片素材；仍可选择音频或使用 TTS。
+              </p>
+            ) : null}
+          </div>
+
           <MediaSelectionFields
             selection={media}
             disabled={busy}
             tts={tts && !audioSelected}
+            showImages={imageSource === "library"}
           />
 
           <label className="flex cursor-pointer items-center gap-2 text-sm">
@@ -205,15 +271,17 @@ export function OrchestrationPanel({
 
           <label className="flex cursor-pointer items-center gap-2 text-sm">
             <Checkbox
-              checked={storyboard}
+              checked={storyboard && imageSource !== "generate"}
               onCheckedChange={(checked) =>
                 setValue("storyboard", checked === true)
               }
-              disabled={busy}
+              disabled={busy || imageSource === "generate"}
             />
             <span>AI 分镜</span>
             <span className="text-xs text-muted-foreground">
-              自动把脚本切成镜头，画面切换跟随句子节奏
+              {imageSource === "generate"
+                ? "数据卡片按均分节奏切换，无需分镜"
+                : "自动把脚本切成镜头，画面切换跟随句子节奏"}
             </span>
           </label>
 

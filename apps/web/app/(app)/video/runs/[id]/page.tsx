@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   CircleDashed,
   Clapperboard,
+  FileText,
   Loader2,
   RotateCcw,
   Users,
@@ -114,6 +115,7 @@ export default function OrchestrationRunPage() {
   const customers = data.sources?.customers ?? [];
   const visits = data.sources?.visits ?? [];
   const customerNames = new Map(customers.map((item) => [item.id, item.name]));
+  const cardItems = data.cardPlan?.cards ?? [];
 
   return (
     <div className="space-y-4">
@@ -316,6 +318,60 @@ export default function OrchestrationRunPage() {
               ) : null}
             </CardContent>
           </Card>
+
+          {data.imageSource === "generate" ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <FileText className="size-4 text-muted-foreground" />
+                  生成数据卡片
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2 text-sm">
+                {data.cardPlan ? (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      {data.cardPlan.width}×{data.cardPlan.height} · 竖屏 · 共{" "}
+                      {cardItems.length} 张
+                    </p>
+                    <ul className="space-y-1.5">
+                      {cardItems.map((card) => (
+                        <li
+                          key={card.index}
+                          className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+                        >
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                            {card.kind === "cover"
+                              ? "封面"
+                              : card.kind === "customer"
+                                ? "客户卡"
+                                : "汇总卡"}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {card.title}
+                          </span>
+                          {card.kind === "customer" ? (
+                            <span className="text-muted-foreground">
+                              {card.visitCount ?? 0} 次拜访
+                            </span>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                    {data.cardPlan.truncated ? (
+                      <p className="text-xs text-amber-600 dark:text-amber-400">
+                        客户较多，仅前几位生成客户卡；汇总卡仍统计全部客户与拜访。
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    卡片生成中，完成后会显示清单。
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          ) : null}
         </div>
 
         <Card>
@@ -375,8 +431,22 @@ export default function OrchestrationRunPage() {
                 <dd>{formatDateTime(data.updatedAt)}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt className="text-muted-foreground">图片数量</dt>
-                <dd>{data.imageMaterialIds?.length ?? 0}</dd>
+                <dt className="text-muted-foreground">画面来源</dt>
+                <dd>
+                  {data.imageSource === "generate"
+                    ? "生成数据卡片"
+                    : "素材库/上传图片"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-muted-foreground">
+                  {data.imageSource === "generate" ? "卡片数量" : "图片数量"}
+                </dt>
+                <dd>
+                  {data.imageSource === "generate"
+                    ? `${cardItems.length} 张`
+                    : (data.imageMaterialIds?.length ?? 0)}
+                </dd>
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">配音</dt>

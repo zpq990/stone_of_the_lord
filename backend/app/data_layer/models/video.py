@@ -31,6 +31,7 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
             name="status",
         ),
         CheckConstraint("progress >= 0 AND progress <= 100", name="progress"),
+        CheckConstraint("image_source IN ('library', 'generate')", name="image_source"),
         UniqueConstraint("agent_task_id", name="uq_video_task_agent_task_id"),
         Index("ix_video_task_user_created", "user_id", "created_at"),
     )
@@ -38,6 +39,9 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
     agent_task_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     brief: Mapped[str] = mapped_column(Text, nullable=False)
+    image_source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="library", server_default=text("'library'")
+    )
     input_material_ids: Mapped[list[Any]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
@@ -54,6 +58,7 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
     subtitle_timing: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     storyboard_plan: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     image_selection: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    card_plan: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     script: Mapped[str | None] = mapped_column(Text, nullable=True)
     output_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     output_material_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)

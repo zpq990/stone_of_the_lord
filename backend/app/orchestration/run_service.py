@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from app.agents.video.schemas import ImageSelectionOut, VideoJobCreate
+from app.agents.video.schemas import CardPlanOut, ImageSelectionOut, VideoJobCreate
 from app.agents.video.service import VideoService
 from app.common.errors import Conflict, NotFound, ServiceUnavailable, ValidationError
 from app.common.pagination import PageParams
@@ -63,6 +63,7 @@ class OrchestrationService:
             raise ServiceUnavailable("Video agent is disabled")
         video_request = VideoJobCreate(
             brief=request.brief,
+            image_source=request.image_source,
             image_material_ids=request.image_material_ids,
             audio_material_id=request.audio_material_id,
             model=request.model,
@@ -98,6 +99,7 @@ class OrchestrationService:
                 else [str(item) for item in request.visit_record_ids]
             ),
             "visitLimitPerCustomer": request.visit_limit_per_customer,
+            "imageSource": request.image_source,
             "imageMaterialIds": [str(item) for item in request.image_material_ids],
             "audioMaterialId": (
                 str(request.audio_material_id) if request.audio_material_id else None
@@ -162,6 +164,7 @@ class OrchestrationService:
             task_id=task_id,
             request=video_request,
             data_context=context,
+            card_data=snapshot if request.image_source == "generate" else None,
             trace_id=trace_id,
         )
         return OrchestrationRunCreated(
@@ -468,7 +471,11 @@ class OrchestrationService:
         raw_input = row.get("input")
         input_payload: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
         image_ids = [UUID(str(item)) for item in input_payload.get("imageMaterialIds") or []]
+        image_source: Literal["library", "generate"] = (
+            "generate" if input_payload.get("imageSource") == "generate" else "library"
+        )
         image_selection: ImageSelectionOut | None = None
+        card_plan: CardPlanOut | None = None
         if base.video_job_id is not None:
             try:
                 video_row = await self.data_layer.get(
@@ -481,19 +488,30 @@ class OrchestrationService:
                 video_row = None
             if video_row is not None:
                 image_ids = [UUID(str(item)) for item in video_row.get("input_material_ids") or []]
+                image_source = (
+                    "generate" if video_row.get("image_source") == "generate" else "library"
+                )
                 raw_selection = video_row.get("image_selection")
                 if isinstance(raw_selection, dict):
                     try:
                         image_selection = ImageSelectionOut.model_validate(raw_selection)
                     except (ValueError, TypeError):
                         image_selection = None
+                raw_cards = video_row.get("card_plan")
+                if isinstance(raw_cards, dict):
+                    try:
+                        card_plan = CardPlanOut.model_validate(raw_cards)
+                    except (ValueError, TypeError):
+                        card_plan = None
         audio_id = input_payload.get("audioMaterialId")
         return OrchestrationRunDetail(
             **base.model_dump(),
             steps=steps,
             sources=snapshot,
+            image_source=image_source,
             image_material_ids=image_ids,
             image_selection=image_selection,
+            card_plan=card_plan,
             audio_material_id=UUID(str(audio_id)) if audio_id else None,
         )
 
@@ -532,6 +550,7 @@ def _request_from_input(value: Any) -> OrchestrationRunCreate:
             customer_card_ids=value["customerCardIds"],
             visit_record_ids=value.get("visitRecordIds"),
             visit_limit_per_customer=value.get("visitLimitPerCustomer", 5),
+            image_source=value.get("imageSource", "library"),
             image_material_ids=value.get("imageMaterialIds", []),
             audio_material_id=value.get("audioMaterialId"),
             model=value.get("model"),
@@ -544,6 +563,11 @@ def _request_from_input(value: Any) -> OrchestrationRunCreate:
 
 
 def _validate_selection(request: OrchestrationRunCreate) -> None:
+    if request.image_source == "generate" and request.image_material_ids:
+        raise ValidationError(
+            "Generated cards cannot be combined with image materials",
+            details={"reason": "image_source_conflict"},
+        )
     if len(set(request.customer_card_ids)) != len(request.customer_card_ids):
         raise ValidationError("Duplicate customer card ids")
     if request.visit_record_ids is not None:
@@ -567,6 +591,7 @@ def _snapshot_out(value: Any) -> SourceSnapshotOut:
                     name=str(item.get("name") or ""),
                     company=item.get("company"),
                     title=item.get("title"),
+                    tags=[str(tag) for tag in item.get("tags") or [] if str(tag).strip()][:6],
                     visit_count=int(item.get("visitCount") or 0),
                 )
                 for item in value.get("customers") or []

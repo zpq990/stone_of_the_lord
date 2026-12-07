@@ -20,10 +20,12 @@ export function MediaSelectionFields({
   selection,
   disabled = false,
   tts = false,
+  showImages = true,
 }: {
   selection: MediaSelectionController;
   disabled?: boolean;
   tts?: boolean;
+  showImages?: boolean;
 }) {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const audioInputRef = useRef<HTMLInputElement>(null);
@@ -34,7 +36,8 @@ export function MediaSelectionFields({
 
   return (
     <>
-      <div className="space-y-2">
+      {showImages ? (
+        <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
           <Label>图片素材（0–{selection.maxImages} 张，可留空）</Label>
           <span className="text-xs text-muted-foreground">
@@ -158,6 +161,7 @@ export function MediaSelectionFields({
           </ul>
         ) : null}
       </div>
+      ) : null}
 
       <div className="space-y-2">
         <Label>配音音频（可选）</Label>
@@ -233,7 +237,7 @@ export function MediaSelectionFields({
         <p className="text-xs text-destructive">{selection.error}</p>
       ) : null}
 
-      {selection.imagePickerOpen ? (
+      {showImages && selection.imagePickerOpen ? (
         <MaterialPicker
           kind="image"
           open={selection.imagePickerOpen}

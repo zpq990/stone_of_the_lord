@@ -13,6 +13,7 @@ from app.common.schemas import CamelModel
 
 class VideoJobCreate(CamelModel):
     brief: str = Field(min_length=1, max_length=2000)
+    image_source: Literal["library", "generate"] = "library"
     image_material_ids: list[UUID] = Field(default_factory=list)
     audio_material_id: UUID | None = None
     model: str | None = None
@@ -86,11 +87,28 @@ class ImageSelectionOut(CamelModel):
     auto_material_ids: list[UUID] = Field(default_factory=list)
 
 
+class GeneratedCardOut(CamelModel):
+    index: int
+    kind: Literal["cover", "customer", "summary"]
+    title: str
+    customer_id: UUID | None = None
+    visit_count: int | None = None
+
+
+class CardPlanOut(CamelModel):
+    source: Literal["pillow"]
+    width: int
+    height: int
+    truncated: bool = False
+    cards: list[GeneratedCardOut] = Field(default_factory=list)
+
+
 class VideoJobOut(CamelModel):
     id: UUID
     task_id: UUID
     status: str
     brief: str
+    image_source: Literal["library", "generate"] = "library"
     script: str | None = None
     image_material_ids: list[UUID] = Field(default_factory=list)
     audio_material_id: UUID | None = None
@@ -109,6 +127,7 @@ class VideoJobDetail(VideoJobOut):
     subtitle_timing: SubtitleTimingOut | None = None
     storyboard_plan: StoryboardPlanOut | None = None
     image_selection: ImageSelectionOut | None = None
+    card_plan: CardPlanOut | None = None
     inputs: list[VideoInputOut] = Field(default_factory=list)
 
 

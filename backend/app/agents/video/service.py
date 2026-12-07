@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from app.agents.video.materials import filter_candidates
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.schemas import (
+    CardPlanOut,
     ImageSelectionOut,
     StoryboardPlanOut,
     SubtitleTimingOut,
@@ -52,6 +53,7 @@ class VideoService:
         trace_id: str | None,
         *,
         data_context: str | None = None,
+        card_data: dict[str, Any] | None = None,
     ) -> VideoJobCreated:
         if not self.settings.video_enabled:
             raise ServiceUnavailable("Video agent is disabled")
@@ -63,6 +65,7 @@ class VideoService:
                 details={"reason": "ffmpeg_missing"},
             )
         self.validate_options(request)
+        self.validate_image_source(request, card_data=card_data)
         inputs = await self.resolve_inputs(principal, request)
         task, job = await self.runner.submit(
             principal,
@@ -74,6 +77,8 @@ class VideoService:
             subtitles=request.subtitles,
             tts=request.tts,
             storyboard=request.storyboard,
+            image_source=request.image_source,
+            card_data=card_data,
         )
         task_id = UUID(str(task["id"]))
         job_id = UUID(str(job["id"]))
@@ -101,7 +106,13 @@ class VideoService:
             raise ValidationError("Duplicate image material ids")
         if request.audio_material_id is not None and request.audio_material_id in image_ids:
             raise ValidationError("Audio material cannot also be an image")
-        if not image_ids:
+        if request.image_source == "generate":
+            if image_ids:
+                raise ValidationError(
+                    "Generated cards cannot be combined with image materials",
+                    details={"reason": "image_source_conflict"},
+                )
+        elif not image_ids:
             await self._ensure_images_available(principal)
 
         images: list[ResolvedMaterial] = []
@@ -165,6 +176,25 @@ class VideoService:
             raise ServiceUnavailable(
                 "TTS provider is not available",
                 details={"reason": "tts_unavailable"},
+            )
+
+    def validate_image_source(
+        self,
+        request: VideoJobCreate,
+        *,
+        card_data: dict[str, Any] | None,
+    ) -> None:
+        if request.image_source != "generate":
+            return
+        if request.image_material_ids:
+            raise ValidationError(
+                "Generated cards cannot be combined with image materials",
+                details={"reason": "image_source_conflict"},
+            )
+        if not card_data:
+            raise ValidationError(
+                "Generated cards require customer data (use orchestration)",
+                details={"reason": "card_data_required"},
             )
 
     async def list_jobs(
@@ -237,11 +267,13 @@ class VideoService:
         subtitle_timing = _parse_jsonb(SubtitleTimingOut, row.get("subtitle_timing"), job_id=job_id)
         storyboard_plan = _parse_jsonb(StoryboardPlanOut, row.get("storyboard_plan"), job_id=job_id)
         image_selection = _parse_jsonb(ImageSelectionOut, row.get("image_selection"), job_id=job_id)
+        card_plan = _parse_jsonb(CardPlanOut, row.get("card_plan"), job_id=job_id)
         return VideoJobDetail(
             **base.model_dump(),
             subtitle_timing=subtitle_timing,
             storyboard_plan=storyboard_plan,
             image_selection=image_selection,
+            card_plan=card_plan,
             inputs=inputs,
         )
 
@@ -254,6 +286,7 @@ class VideoService:
             task_id=UUID(str(row["agent_task_id"])),
             status=str(row["status"]),
             brief=str(row["brief"]),
+            image_source=_image_source(row.get("image_source")),
             script=row.get("script"),
             image_material_ids=image_ids,
             audio_material_id=audio_id,
@@ -323,6 +356,10 @@ def _resolved(row: dict[str, Any]) -> ResolvedMaterial:
 
 def _optional_uuid(value: Any) -> UUID | None:
     return UUID(str(value)) if value else None
+
+
+def _image_source(value: Any) -> Literal["library", "generate"]:
+    return "generate" if value == "generate" else "library"
 
 
 def _parse_jsonb(model_cls: type[Any], value: Any, *, job_id: UUID) -> Any | None:

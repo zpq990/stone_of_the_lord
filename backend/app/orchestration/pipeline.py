@@ -911,6 +911,7 @@ class GatewayPipeline:
         try:
             return VideoJobCreate(
                 brief=payload.get("brief", request.input),
+                image_source=payload.get("imageSource", payload.get("image_source", "library")),
                 image_material_ids=payload.get(
                     "imageMaterialIds", payload.get("image_material_ids", [])
                 ),
@@ -939,6 +940,7 @@ class GatewayPipeline:
                 visit_limit_per_customer=payload.get(
                     "visitLimitPerCustomer", payload.get("visit_limit_per_customer", 5)
                 ),
+                image_source=payload.get("imageSource", payload.get("image_source", "library")),
                 image_material_ids=payload.get(
                     "imageMaterialIds", payload.get("image_material_ids", [])
                 ),

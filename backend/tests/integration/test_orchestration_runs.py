@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
+from app.agents.video.cards import build_card_plan, build_card_plan_payload
 from app.agents.video.schemas import VideoJobCreated
 from app.auth.models import AuditLog
 from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
@@ -71,12 +73,15 @@ async def _create_run(
     subtitles: bool | None = None,
     tts: bool | None = None,
     storyboard: bool | None = None,
+    image_source: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {
         "brief": brief,
         "customerCardIds": card_ids,
         "imageMaterialIds": image_ids,
     }
+    if image_source is not None:
+        payload["imageSource"] = image_source
     if visit_ids is not None:
         payload["visitRecordIds"] = visit_ids
     if visit_limit is not None:
@@ -125,12 +130,24 @@ def _stub_video_service(
         trace_id,
         *,
         data_context: str | None = None,
+        card_data: dict[str, Any] | None = None,
     ) -> VideoJobCreated:
         calls["count"] += 1
         calls["started"].set()
         calls["subtitles"].append(request.subtitles)
         calls["tts"].append(request.tts)
         calls["storyboard"].append(request.storyboard)
+        calls.setdefault("image_source", []).append(request.image_source)
+        calls.setdefault("card_data", []).append(card_data)
+        card_plan = None
+        if card_data is not None:
+            plan = build_card_plan(
+                card_data,
+                brief=request.brief,
+                max_cards=10,
+                today=date(2026, 12, 7),
+            )
+            card_plan = build_card_plan_payload(plan, width=1080, height=1920)
         fail_now = fail or (fail_first and calls["count"] == 1)
         status = "queued" if hold else ("failed" if fail_now else "completed")
         output_id = None if fail_now or hold else uuid4()
@@ -142,6 +159,8 @@ def _stub_video_service(
                 "type": "video",
                 "input": {
                     "brief": request.brief,
+                    "imageSource": request.image_source,
+                    "imageMaterialIds": [str(item) for item in request.image_material_ids],
                     "subtitles": request.subtitles,
                     "tts": request.tts,
                     "storyboard": request.storyboard,
@@ -169,10 +188,12 @@ def _stub_video_service(
                 "agent_task_id": UUID(str(task["id"])),
                 "status": status,
                 "brief": request.brief,
+                "image_source": request.image_source,
                 "input_material_ids": [str(item) for item in request.image_material_ids],
                 "subtitles": request.subtitles,
                 "tts": request.tts,
                 "storyboard": request.storyboard,
+                "card_plan": card_plan,
                 "progress": 100 if status == "completed" else (30 if fail_now else 0),
                 "script": None if fail_now or hold else "fake script",
                 "output_material_id": output_id,
@@ -846,3 +867,66 @@ async def test_orchestration_auto_retry_recovers(env, create_user, login, monkey
     assert detail["attempts"] == 1
     assert calls["count"] == 2
     assert calls["cancelled"] == []
+
+
+async def test_orchestration_generate_cards_passes_snapshot(env, create_user, login, monkeypatch):
+    calls = _stub_video_service(env, monkeypatch)
+    await create_user("orch_cards")
+    headers = _headers(await login("orch_cards"))
+    card = await _create_card(env, headers, "卡片客户")
+    await _create_record(env, headers, card, "确认下周续约，对价格还有一点顾虑")
+
+    created = await _create_run(
+        env,
+        headers,
+        card_ids=[card],
+        image_ids=[],
+        image_source="generate",
+        brief="12 月客户回访回顾",
+    )
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = (await env.client.get(body["runUrl"], headers=headers)).json()
+    assert detail["status"] == "completed", detail
+    assert detail["imageSource"] == "generate"
+    assert detail["imageMaterialIds"] == []
+    assert detail["imageSelection"] is None
+    plan = detail["cardPlan"]
+    assert plan["source"] == "pillow"
+    assert plan["width"] == 1080 and plan["height"] == 1920
+    assert [item["kind"] for item in plan["cards"]] == ["cover", "customer", "summary"]
+    assert plan["cards"][1]["title"] == "卡片客户"
+    assert plan["cards"][1]["visitCount"] == 1
+
+    assert calls["image_source"] == ["generate"]
+    snapshot = calls["card_data"][0]
+    assert snapshot["customers"][0]["name"] == "卡片客户"
+    assert snapshot["visits"][0]["excerpt"] == "确认下周续约，对价格还有一点顾虑"
+
+    child_task = await env.client.get(
+        f"/api/v1/tasks/{detail['videoAgentTaskId']}", headers=headers
+    )
+    assert child_task.status_code == 200, child_task.text
+    child_input = child_task.json()["input"]
+    assert child_input["imageSource"] == "generate"
+    assert child_input["imageMaterialIds"] == []
+
+
+async def test_orchestration_rejects_cards_with_images(env, create_user, login, monkeypatch):
+    _stub_video_service(env, monkeypatch)
+    await create_user("orch_cards_conflict")
+    headers = _headers(await login("orch_cards_conflict"))
+    card = await _create_card(env, headers, "冲突客户")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    created = await _create_run(
+        env,
+        headers,
+        card_ids=[card],
+        image_ids=[image],
+        image_source="generate",
+    )
+    assert created.status_code == 400, created.text
+    assert created.json()["details"]["reason"] == "image_source_conflict"

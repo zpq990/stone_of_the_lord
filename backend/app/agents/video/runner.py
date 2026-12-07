@@ -10,12 +10,18 @@ import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from redis.asyncio import Redis
 
 from app.agents.generation import GenerationSlot, acquire_generation_slot
+from app.agents.video.cards import (
+    CardPlan,
+    build_card_plan,
+    build_card_plan_payload,
+    write_cards,
+)
 from app.agents.video.materials import (
     MaterialCandidate,
     MaterialSelection,
@@ -131,7 +137,11 @@ class VideoJobRunner:
         subtitles: bool = False,
         tts: bool = False,
         storyboard: bool = False,
+        image_source: Literal["library", "generate"] = "library",
+        card_data: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        generate_cards = image_source == "generate"
+        card_plan = self._build_cards(brief, card_data) if generate_cards else None
         slot = await acquire_generation_slot(
             self.redis,
             key=f"video:active:{principal.user_id}",
@@ -140,16 +150,32 @@ class VideoJobRunner:
         task: dict[str, Any] | None = None
         target = min(self.settings.video_auto_material_target, self.settings.video_max_images)
         pending_selection = (
-            self.settings.video_auto_material_enabled and len(inputs.images) < target
+            not generate_cards
+            and self.settings.video_auto_material_enabled
+            and len(inputs.images) < target
         )
-        initial_selection = initial_image_selection(
-            user_count=len(inputs.images),
-            target=target,
-            selected_ids=[item.id for item in inputs.images],
-            pending=pending_selection,
+        initial_selection = (
+            None
+            if generate_cards
+            else initial_image_selection(
+                user_count=len(inputs.images),
+                target=target,
+                selected_ids=[item.id for item in inputs.images],
+                pending=pending_selection,
+            )
+        )
+        card_payload = (
+            build_card_plan_payload(
+                card_plan,
+                width=_even_dimension(self.settings.video_card_width),
+                height=_even_dimension(self.settings.video_card_height),
+            )
+            if card_plan is not None
+            else None
         )
         task_input: dict[str, Any] = {
             "brief": brief,
+            "imageSource": image_source,
             "imageMaterialIds": [str(item.id) for item in inputs.images],
             "audioMaterialId": str(inputs.audio.id) if inputs.audio else None,
             "model": model.alias,
@@ -180,12 +206,14 @@ class VideoJobRunner:
                     "agent_task_id": task_id,
                     "status": "queued",
                     "brief": brief,
+                    "image_source": image_source,
                     "input_material_ids": [str(item.id) for item in inputs.images],
                     "audio_material_id": inputs.audio.id if inputs.audio else None,
                     "subtitles": subtitles,
                     "tts": tts,
                     "storyboard": storyboard,
                     "image_selection": initial_selection,
+                    "card_plan": card_payload,
                     "progress": 0,
                 },
                 trace_id=trace_id,
@@ -218,6 +246,9 @@ class VideoJobRunner:
                 subtitles=subtitles,
                 tts=tts,
                 storyboard=storyboard,
+                image_source=image_source,
+                card_plan=card_plan,
+                card_payload=card_payload,
                 task_input=task_input,
             )
         )
@@ -273,6 +304,9 @@ class VideoJobRunner:
         subtitles: bool = False,
         tts: bool = False,
         storyboard: bool = False,
+        image_source: Literal["library", "generate"] = "library",
+        card_plan: CardPlan | None = None,
+        card_payload: dict[str, Any] | None = None,
         task_input: dict[str, Any] | None = None,
     ) -> None:
         temp_dir = Path(
@@ -280,6 +314,8 @@ class VideoJobRunner:
         )
         stage = "inputs"
         auto_selection: MaterialSelection | None = None
+        generate_cards = image_source == "generate"
+        slides = card_plan.slides if card_plan is not None else ()
         try:
             await self._set_job(
                 principal, job_id, {"status": "running", "progress": 2}, trace_id=trace_id
@@ -290,7 +326,9 @@ class VideoJobRunner:
 
             target = min(self.settings.video_auto_material_target, self.settings.video_max_images)
             auto_requested = (
-                self.settings.video_auto_material_enabled and len(inputs.images) < target
+                not generate_cards
+                and self.settings.video_auto_material_enabled
+                and len(inputs.images) < target
             )
             need = max(0, target - len(inputs.images)) if auto_requested else 0
             candidates = (
@@ -302,7 +340,7 @@ class VideoJobRunner:
                 else []
             )
             need = min(need, len(candidates))
-            planned_count = len(inputs.images) + need
+            planned_count = len(slides) if generate_cards else len(inputs.images) + need
             if planned_count <= 0:
                 raise VideoRenderError("video_no_images", "没有可用图片")
 
@@ -371,49 +409,77 @@ class VideoJobRunner:
                     job_id=job_id,
                 )
 
+            async def render_cards_safe() -> list[Path]:
+                if card_plan is None:
+                    raise VideoRenderError("video_cards_empty", "没有可用于生成卡片的客户数据")
+                return await asyncio.to_thread(
+                    write_cards,
+                    slides,
+                    temp_dir,
+                    width=self.settings.video_card_width,
+                    height=self.settings.video_card_height,
+                    font_path=self.settings.video_card_font_path,
+                )
+
+            cards_task = asyncio.create_task(render_cards_safe()) if generate_cards else None
             selection_task = asyncio.create_task(select_materials()) if need > 0 else None
             tts_task = asyncio.create_task(synthesize_voiceover()) if tts else None
             boundaries: list[SpeechBoundary] = []
             storyboard_ranges: list[ShotRange] | None = None
             try:
-                if selection_task is not None:
-                    auto_selection = await selection_task
-                auto_materials = tuple(
-                    _as_resolved(candidate)
-                    for candidate in (auto_selection.picked if auto_selection is not None else ())
-                )
-                final_images = (*inputs.images, *auto_materials)
-                if not final_images:
-                    raise VideoRenderError("video_no_images", "没有可用图片")
-                image_paths = await self._download_materials(final_images, temp_dir)
-                first_width, first_height = await self.renderer.probe_image(image_paths[0])
-                width, height = even_dimensions(
-                    first_width, first_height, self.settings.video_max_edge
-                )
-                if auto_requested:
-                    selection_payload = build_image_selection(
-                        user_count=len(inputs.images),
-                        target=target,
-                        candidate_count=len(candidates),
-                        selected_ids=[item.id for item in final_images],
-                        auto_material_ids=[item.id for item in auto_materials],
-                        source=auto_selection.source if auto_selection is not None else "none",
+                if cards_task is not None:
+                    image_paths = await cards_task
+                    width = _even_dimension(self.settings.video_card_width)
+                    height = _even_dimension(self.settings.video_card_height)
+                    if card_payload is not None:
+                        await self._set_job(
+                            principal,
+                            job_id,
+                            {"progress": 26, "card_plan": card_payload},
+                            trace_id=trace_id,
+                        )
+                    await self._set_task_progress(principal, task_id, job_id, 26, "cards", trace_id)
+                else:
+                    if selection_task is not None:
+                        auto_selection = await selection_task
+                    auto_materials = tuple(
+                        _as_resolved(candidate)
+                        for candidate in (
+                            auto_selection.picked if auto_selection is not None else ()
+                        )
                     )
-                    await self._persist_selection(
-                        principal,
-                        job_id,
-                        task_id,
-                        final_images,
-                        selection_payload,
-                        trace_id,
-                        task_input or {},
+                    final_images = (*inputs.images, *auto_materials)
+                    if not final_images:
+                        raise VideoRenderError("video_no_images", "没有可用图片")
+                    image_paths = await self._download_materials(final_images, temp_dir)
+                    first_width, first_height = await self.renderer.probe_image(image_paths[0])
+                    width, height = even_dimensions(
+                        first_width, first_height, self.settings.video_max_edge
                     )
+                    if auto_requested:
+                        selection_payload = build_image_selection(
+                            user_count=len(inputs.images),
+                            target=target,
+                            candidate_count=len(candidates),
+                            selected_ids=[item.id for item in final_images],
+                            auto_material_ids=[item.id for item in auto_materials],
+                            source=auto_selection.source if auto_selection is not None else "none",
+                        )
+                        await self._persist_selection(
+                            principal,
+                            job_id,
+                            task_id,
+                            final_images,
+                            selection_payload,
+                            trace_id,
+                            task_input or {},
+                        )
                 if tts_task is not None:
                     audio_path, audio_duration, boundaries = await tts_task
             finally:
                 pending = [
                     task
-                    for task in (selection_task, tts_task)
+                    for task in (cards_task, selection_task, tts_task)
                     if task is not None and not task.done()
                 ]
                 for task in pending:
@@ -421,19 +487,32 @@ class VideoJobRunner:
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
 
-            storyboard_sentences = split_sentences(script) if storyboard else []
+            # Data cards are chapter slides: sentence-driven shot timing would
+            # make some cards flash for a fraction of a second. Even pacing is
+            # the better rhythm, so storyboard is not applied in card mode.
+            apply_storyboard = storyboard and not generate_cards
+            storyboard_sentences = split_sentences(script) if apply_storyboard else []
             max_shots = (
                 min(
                     len(storyboard_sentences),
                     len(image_paths),
                     self.settings.video_storyboard_max_shots,
                 )
-                if storyboard
+                if apply_storyboard
                 else 0
             )
-            stage = "storyboard" if storyboard else ("tts" if tts else stage)
+            stage = (
+                "storyboard"
+                if apply_storyboard
+                else ("tts" if tts else ("cards" if generate_cards else stage))
+            )
             await self._set_task_progress(
-                principal, task_id, job_id, 26 if auto_requested else 20, stage, trace_id
+                principal,
+                task_id,
+                job_id,
+                26 if (auto_requested or generate_cards) else 20,
+                stage,
+                trace_id,
             )
 
             async def generate_storyboard_safe() -> list[ShotRange] | None:
@@ -471,7 +550,7 @@ class VideoJobRunner:
                 else len(image_paths) * self.settings.video_default_image_seconds
             )
             timing = Timing("none", (), ())
-            if subtitles or storyboard:
+            if subtitles or apply_storyboard:
                 timing = build_timing(
                     script,
                     total_duration,
@@ -479,7 +558,7 @@ class VideoJobRunner:
                 )
 
             plan: StoryboardPlan | None = None
-            if storyboard:
+            if apply_storyboard:
                 if storyboard_ranges is not None and timing.sentences:
                     plan = build_llm_plan(
                         storyboard_ranges,
@@ -624,6 +703,8 @@ class VideoJobRunner:
                             "cueCount": len(timing.cues),
                             "autoImageCount": auto_image_count,
                             "imageSelectionSource": image_selection_source,
+                            "imageSource": image_source,
+                            "cardCount": len(slides) if generate_cards else 0,
                         },
                     },
                     trace_id=trace_id,
@@ -671,6 +752,8 @@ class VideoJobRunner:
                         "cueCount": len(timing.cues),
                         "autoImageCount": auto_image_count,
                         "imageSelectionSource": image_selection_source,
+                        "imageSource": image_source,
+                        "cardCount": len(slides) if generate_cards else 0,
                         "progress": 100,
                         "stage": "completed",
                     },
@@ -695,6 +778,17 @@ class VideoJobRunner:
             await slot.release()
             self._job_slots.pop(job_id, None)
             await asyncio.to_thread(shutil.rmtree, temp_dir, True)
+
+    def _build_cards(self, brief: str, card_data: dict[str, Any] | None) -> CardPlan:
+        plan = build_card_plan(
+            card_data or {},
+            brief=brief,
+            max_cards=self.settings.video_max_images,
+            today=self.clock.now().date(),
+        )
+        if not plan.slides:
+            raise VideoRenderError("video_cards_empty", "没有可用于生成卡片的客户数据")
+        return plan
 
     async def _prepare_audio(
         self,
@@ -1049,6 +1143,10 @@ def _as_resolved(candidate: MaterialCandidate) -> ResolvedMaterial:
         filename=candidate.filename,
         size_bytes=candidate.size_bytes,
     )
+
+
+def _even_dimension(value: int) -> int:
+    return max(2, value - value % 2)
 
 
 def _sha256_file(path: Path) -> str:

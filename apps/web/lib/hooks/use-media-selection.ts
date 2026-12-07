@@ -46,6 +46,7 @@ export interface MediaSelectionController {
   onConfirmLibraryAudio: (items: FileMeta[]) => void;
   removeImage: (index: number) => void;
   removeLibraryImage: (id: string) => void;
+  clearImages: () => void;
   clearAudio: () => void;
   autoSelectRecentImages: () => Promise<void>;
   validate: () => string | null;
@@ -118,6 +119,12 @@ export function useMediaSelection({
     setLibraryImages((current) =>
       current.filter((selected) => selected.id !== id),
     );
+  }
+
+  function clearImages() {
+    setImages([]);
+    setLibraryImages([]);
+    setImagePickerOpen(false);
   }
 
   function clearAudio() {
@@ -196,6 +203,7 @@ export function useMediaSelection({
     onConfirmLibraryAudio,
     removeImage,
     removeLibraryImage,
+    clearImages,
     clearAudio,
     autoSelectRecentImages,
     validate,

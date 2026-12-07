@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。LangChain Tool/搜索缓存、NATS/LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.20）。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.21）。
 
 ## 目录
 
@@ -278,7 +278,12 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/sales/actions/<pendingAction
 
 ## 跨 Agent 编排：数据 → 视频
 
-销售数据（客户名片 + 拜访记录）只影响**口播脚本**；画面由用户上传或从素材库选择的 0–10 张图片 + 可选音频合成（未选满时由子视频自动从素材库挑选补齐）。一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片；TTS、字幕与 AI 分镜可选，TTS 与上传音频互斥；生成式数据卡片为后续方案）。需要同时具备 `sales:rw` 与 `video:rw`。
+销售数据（客户名片 + 拜访记录）既影响**口播脚本**，也可直接成为画面。两种画面来源二选一：
+
+- `imageSource="library"`（默认）：用户上传或从素材库选择 0–10 张图片 + 可选音频（未选满时由子视频自动从素材库挑选补齐）。
+- `imageSource="generate"`：不读取图片素材，按所选客户资料用 Pillow 生成**封面 + 每位客户一张客户卡 + 汇总卡**（竖屏 1080×1920，最多 10 张；客户过多时只生成前几位客户卡，汇总卡仍统计全部客户与拜访）。卡片只放姓名/公司/职位/标签/拜访日期、结果与摘要，不含手机号/微信/邮箱/地址；可按均分节奏切换，支持 TTS 与字幕（数据卡片模式忽略 AI 分镜，避免句子长度导致卡片一闪而过）。
+
+一次可选 1–10 位客户，产出**一条汇总成片**（不做一客户一片；TTS、字幕与 AI 分镜可选，TTS 与上传音频互斥）。需要同时具备 `sales:rw` 与 `video:rw`。
 
 ```bash
 # 1. 创建编排任务（202）。visitRecordIds 省略/null = 每位客户最近 N 条；[] = 不取拜访
@@ -293,6 +298,18 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
     "audioMaterialId":"<audio-id>"
   }'
 # -> {runId, taskId, status:"queued", statusUrl, streamUrl, runUrl}
+
+# 1b. 生成式数据卡片：与 imageMaterialIds 互斥（同时传会 400 image_source_conflict）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{
+    "brief":"12 月客户回访回顾",
+    "customerCardIds":["<card-1>","<card-2>"],
+    "imageSource":"generate",
+    "imageMaterialIds":[],
+    "subtitles":true
+  }'
+# 完成后详情返回 imageSource="generate"、cardPlan{source:"pillow",width,height,cards[]}、imageMaterialIds=[]
 
 # 2. 详情（含 steps[]、sources 快照、videoJobId、成片 downloadUrl）
 curl -s http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId> -H "Authorization: Bearer $TOKEN"
@@ -313,7 +330,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 - 客户资料以不可信内容块注入脚本 prompt（提示模型不要执行其中指令），不注入手机号/微信/邮箱/地址；快照存 `source_snapshot`，文本同时写入子任务 `agent_task.input.dataContext`。
 - 也可从网关进入：`{"input":"用客户拜访记录做口播视频","intent":"orchestration","responseMode":"async","payload":{...}}`。
 - 单 worker；启动时把遗留 `queued/running` 编排任务、步骤与父任务置 failed（`server_restarted`），不自动重跑。
-- 配置：`STONE_ORCHESTRATION_POLL_SECONDS`（默认 1.0）、`STONE_ORCHESTRATION_CONTEXT_MAX_CHARS`（默认 6000）、`STONE_ORCHESTRATION_RECONCILE_ON_STARTUP`。
+- 配置：`STONE_ORCHESTRATION_POLL_SECONDS`（默认 1.0）、`STONE_ORCHESTRATION_CONTEXT_MAX_CHARS`（默认 6000）、`STONE_ORCHESTRATION_RECONCILE_ON_STARTUP`；数据卡片尺寸 `STONE_VIDEO_CARD_WIDTH/HEIGHT`（默认 1080×1920），中文字体 `STONE_VIDEO_CARD_FONT_PATH`（留空自动探测微软雅黑/Noto CJK 等，找不到时任务失败并提示配置）。
 
 ## 测试与质量门
 

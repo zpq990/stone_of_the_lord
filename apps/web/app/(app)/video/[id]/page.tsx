@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, Clapperboard } from "lucide-react";
+import { ArrowLeft, Clapperboard, FileText } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -72,10 +72,15 @@ export default function VideoDetailPage() {
   const images = inputs.filter((item) => item.role === "image");
   const audio = inputs.find((item) => item.role === "audio");
   const selection = data.imageSelection;
+  const cardPlan = data.cardPlan;
+  const cardItems = cardPlan?.cards ?? [];
+  const generated = data.imageSource === "generate";
   const autoIds = new Set(selection?.autoMaterialIds ?? []);
   const autoCount = selection?.autoMaterialIds?.length ?? 0;
   const isPicking =
-    selection === null && (data.status === "queued" || data.status === "running");
+    !generated &&
+    selection === null &&
+    (data.status === "queued" || data.status === "running");
 
   return (
     <div className="space-y-4">
@@ -138,8 +143,12 @@ export default function VideoDetailPage() {
 
           <Card>
             <CardHeader className="flex-row items-center justify-between space-y-0">
-              <CardTitle className="text-base">输入素材</CardTitle>
-              {selection ? (
+              <CardTitle className="text-base">
+                {generated ? "生成数据卡片" : "输入素材"}
+              </CardTitle>
+              {generated ? (
+                <Badge variant="secondary">Pillow 生成</Badge>
+              ) : selection ? (
                 <Badge variant="secondary">
                   {imageSelectionModeLabel(selection.mode)}
                 </Badge>
@@ -151,23 +160,68 @@ export default function VideoDetailPage() {
                   素材挑选中，完成后会自动从素材库补齐。
                 </p>
               ) : null}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {images.map((image, index) => (
-                  <figure key={image.id} className="space-y-1">
-                    <AuthenticatedImage
-                      path={image.downloadUrl}
-                      alt={image.filename ?? `素材 ${index + 1}`}
-                      className="aspect-video w-full rounded-md border object-cover"
-                    />
-                    <figcaption className="truncate text-xs text-muted-foreground">
-                      {index === 0 ? "首图 · " : ""}
-                      {autoIds.has(image.id) ? "自动 · " : ""}
-                      {image.filename ?? image.id}
-                      {image.sizeBytes ? ` · ${formatBytes(image.sizeBytes)}` : ""}
-                    </figcaption>
-                  </figure>
-                ))}
-              </div>
+              {generated ? (
+                cardPlan ? (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      {cardPlan.width}×{cardPlan.height} · 竖屏 · 共{" "}
+                      {cardItems.length} 张
+                    </p>
+                    <ul className="space-y-1.5">
+                      {cardItems.map((card) => (
+                        <li
+                          key={card.index}
+                          className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+                        >
+                          <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                            {card.kind === "cover"
+                              ? "封面"
+                              : card.kind === "customer"
+                                ? "客户卡"
+                                : "汇总卡"}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {card.title}
+                          </span>
+                          {card.kind === "customer" ? (
+                            <span className="text-muted-foreground">
+                              {card.visitCount ?? 0} 次拜访
+                            </span>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                    {cardPlan.truncated ? (
+                      <p className="text-xs text-amber-600 dark:text-amber-400">
+                        客户较多，仅前几位生成客户卡；汇总卡统计全部客户。
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    卡片生成中，完成后会显示清单。
+                  </p>
+                )
+              ) : (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {images.map((image, index) => (
+                    <figure key={image.id} className="space-y-1">
+                      <AuthenticatedImage
+                        path={image.downloadUrl}
+                        alt={image.filename ?? `素材 ${index + 1}`}
+                        className="aspect-video w-full rounded-md border object-cover"
+                      />
+                      <figcaption className="truncate text-xs text-muted-foreground">
+                        {index === 0 ? "首图 · " : ""}
+                        {autoIds.has(image.id) ? "自动 · " : ""}
+                        {image.filename ?? image.id}
+                        {image.sizeBytes ? ` · ${formatBytes(image.sizeBytes)}` : ""}
+                      </figcaption>
+                    </figure>
+                  ))}
+                </div>
+              )}
               {audio ? (
                 <div className="space-y-1">
                   <p className="text-xs text-muted-foreground">
@@ -178,9 +232,11 @@ export default function VideoDetailPage() {
                 </div>
               ) : (
                 <p className="text-xs text-muted-foreground">
-                  {data.storyboard
-                    ? "无配音：成片为静音，图片按分镜节奏切换。"
-                    : "无配音：成片为静音，每张图片 3 秒。"}
+                  {generated
+                    ? "无配音：成片为静音，每张卡片 3 秒。"
+                    : data.storyboard
+                      ? "无配音：成片为静音，图片按分镜节奏切换。"
+                      : "无配音：成片为静音，每张图片 3 秒。"}
                 </p>
               )}
             </CardContent>
@@ -233,27 +289,37 @@ export default function VideoDetailPage() {
                 <dd>{formatDateTime(data.updatedAt)}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt className="text-muted-foreground">图片数量</dt>
-                <dd>{imageMaterialIds.length}</dd>
+                <dt className="text-muted-foreground">
+                  {generated ? "卡片数量" : "图片数量"}
+                </dt>
+                <dd>
+                  {generated
+                    ? cardItems.length
+                    : imageMaterialIds.length}
+                </dd>
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">素材来源</dt>
                 <dd>
-                  {selection
-                    ? imageSelectionModeLabel(selection.mode)
-                    : isPicking
-                      ? "挑选中"
-                      : "手动选择"}
+                  {generated
+                    ? "生成数据卡片"
+                    : selection
+                      ? imageSelectionModeLabel(selection.mode)
+                      : isPicking
+                        ? "挑选中"
+                        : "手动选择"}
                 </dd>
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-muted-foreground">自动挑选</dt>
                 <dd>
-                  {selection && autoCount > 0
-                    ? `${autoCount} 张 · ${imageSelectionSourceLabel(
-                        selection.source,
-                      )} · 候选 ${selection.candidates ?? 0}`
-                    : "无"}
+                  {generated
+                    ? "不使用"
+                    : selection && autoCount > 0
+                      ? `${autoCount} 张 · ${imageSelectionSourceLabel(
+                          selection.source,
+                        )} · 候选 ${selection.candidates ?? 0}`
+                      : "无"}
                 </dd>
               </div>
               <div className="flex justify-between gap-3">

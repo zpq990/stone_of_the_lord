@@ -62,6 +62,7 @@ class OrchestrationRunner:
         task_id: UUID,
         request: VideoJobCreate,
         data_context: str,
+        card_data: dict[str, Any] | None,
         trace_id: str | None,
     ) -> None:
         cancel_event = asyncio.Event()
@@ -73,6 +74,7 @@ class OrchestrationRunner:
                 task_id=task_id,
                 request=request,
                 data_context=data_context,
+                card_data=card_data,
                 trace_id=trace_id,
                 cancel_event=cancel_event,
             )
@@ -106,6 +108,7 @@ class OrchestrationRunner:
         task_id: UUID,
         request: VideoJobCreate,
         data_context: str,
+        card_data: dict[str, Any] | None,
         trace_id: str | None,
         cancel_event: asyncio.Event,
     ) -> None:
@@ -171,6 +174,7 @@ class OrchestrationRunner:
                 video_step_id=video_step_id,
                 request=request,
                 data_context=data_context,
+                card_data=card_data,
                 trace_id=trace_id,
                 attempts=attempts,
             )
@@ -263,6 +267,7 @@ class OrchestrationRunner:
                             video_step_id=video_step_id,
                             request=request,
                             data_context=data_context,
+                            card_data=card_data,
                             trace_id=trace_id,
                             attempts=attempts,
                         )
@@ -404,11 +409,12 @@ class OrchestrationRunner:
         video_step_id: UUID | None,
         request: VideoJobCreate,
         data_context: str,
+        card_data: dict[str, Any] | None,
         trace_id: str | None,
         attempts: int,
     ) -> tuple[UUID, UUID]:
         created = await self.video_service.create_job(
-            principal, request, trace_id, data_context=data_context
+            principal, request, trace_id, data_context=data_context, card_data=card_data
         )
         video_job_id = created.job_id
         child_task_id = created.task_id

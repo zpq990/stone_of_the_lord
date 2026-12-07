@@ -8,9 +8,12 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from app.agents.video.cards import resolve_font_path
 from app.agents.video.renderer import VideoRenderError
+from app.agents.video.schemas import VideoJobCreate
 from app.agents.video.tts import MockTTSProvider
 from app.auth.models import AuditLog
+from app.common.principal import Principal
 from app.data_layer.models.generation import AgentTask
 from tests.conftest import TestEnv as Env
 from tests.fakes.llm import ScriptedLLMClient
@@ -772,6 +775,8 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
         subtitles=False,
         tts=False,
         storyboard=False,
+        image_source="library",
+        card_data=None,
     ):
         from uuid import UUID
 
@@ -878,3 +883,104 @@ async def test_dispatch_video_rejects_sync_and_scope(env, create_user, login):
         json={"input": "剪个视频", "intent": "video", "payload": {"imageMaterialIds": [image]}},
     )
     assert unauth.status_code == 401
+
+
+async def test_video_job_rejects_generate_without_card_data(env, create_user, login):
+    await create_user("video_cards_guard")
+    headers = _headers(await login("video_cards_guard"))
+
+    response = await env.client.post(
+        "/api/v1/agents/video/jobs",
+        headers=headers,
+        json={"brief": "生成卡片", "imageSource": "generate", "imageMaterialIds": []},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["details"]["reason"] == "card_data_required"
+
+
+async def test_video_job_generates_data_cards(env, create_user):
+    try:
+        resolve_font_path()
+    except VideoRenderError:
+        pytest.skip("no CJK font available on this machine")
+
+    user = await create_user("video_cards")
+    principal = Principal(
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        role=user.role,
+        scopes=("video:rw",),
+    )
+    snapshot = {
+        "customers": [
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "name": "张三",
+                "company": "甲公司",
+                "title": "采购总监",
+                "tags": ["VIP"],
+                "visitCount": 1,
+            }
+        ],
+        "visits": [
+            {
+                "id": "22222222-2222-2222-2222-222222222222",
+                "customerId": "11111111-1111-1111-1111-111111111111",
+                "visitedAt": "2026-12-05T10:00:00+00:00",
+                "result": "有意向",
+                "excerpt": "确认下周续约。",
+            }
+        ],
+        "truncated": False,
+    }
+
+    created = await env.app.state.video_service.create_job(
+        principal,
+        VideoJobCreate(
+            brief="12 月客户回访回顾",
+            image_source="generate",
+            storyboard=True,
+        ),
+        None,
+        card_data=snapshot,
+    )
+    await _wait(env)
+
+    row = await env.app.state.data_layer.get(
+        "video_task", created.job_id, principal.tenant_id, principal.user_id
+    )
+    assert row["status"] == "completed", row.get("error")
+    assert row["image_source"] == "generate"
+    assert row["input_material_ids"] == []
+    assert row["image_selection"] is None
+    plan = row["card_plan"]
+    assert plan["source"] == "pillow"
+    assert plan["width"] == 1080 and plan["height"] == 1920
+    assert [card["kind"] for card in plan["cards"]] == [
+        "cover",
+        "customer",
+        "summary",
+    ]
+    assert plan["cards"][1]["title"] == "张三"
+    assert plan["cards"][1]["visitCount"] == 1
+
+    task = await env.app.state.data_layer.get(
+        "agent_task", row["agent_task_id"], principal.tenant_id, principal.user_id
+    )
+    assert task["input"]["imageSource"] == "generate"
+    assert task["result"]["imageSource"] == "generate"
+    assert task["result"]["cardCount"] == 3
+    assert task["result"]["imageCount"] == 3
+    assert task["result"]["hasStoryboard"] is False
+    # Cards use even pacing; sentence-driven storyboard is ignored in card mode.
+    assert row["storyboard_plan"] is None
+
+    renderer = env.app.state.video_job_runner.renderer
+    spec = renderer.last_spec
+    assert spec is not None
+    assert len(spec.images) == 3
+    assert spec.width == 1080 and spec.height == 1920
+    assert spec.image_durations == (3.0, 3.0, 3.0)
+    assert spec.duration == 9.0
+    assert all(path.name.startswith("card_") for path in spec.images)

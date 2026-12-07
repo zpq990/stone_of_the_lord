@@ -841,6 +841,25 @@ export interface components {
             /** File */
             file: string;
         };
+        /** CardPlanOut */
+        CardPlanOut: {
+            /** Cards */
+            cards?: components["schemas"]["GeneratedCardOut"][];
+            /** Height */
+            height: number;
+            /**
+             * Source
+             * @constant
+             */
+            source: "pillow";
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /** Width */
+            width: number;
+        };
         /** ChangePasswordRequest */
         ChangePasswordRequest: {
             /** Newpassword */
@@ -1063,6 +1082,22 @@ export interface components {
             /** Nextcursor */
             nextCursor?: string | null;
         };
+        /** GeneratedCardOut */
+        GeneratedCardOut: {
+            /** Customerid */
+            customerId?: string | null;
+            /** Index */
+            index: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "cover" | "customer" | "summary";
+            /** Title */
+            title: string;
+            /** Visitcount */
+            visitCount?: number | null;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -1169,6 +1204,12 @@ export interface components {
             /** Imagematerialids */
             imageMaterialIds?: string[];
             /**
+             * Imagesource
+             * @default library
+             * @enum {string}
+             */
+            imageSource: "library" | "generate";
+            /**
              * Kind
              * @default data_video
              * @constant
@@ -1231,6 +1272,7 @@ export interface components {
             audioMaterialId?: string | null;
             /** Brief */
             brief: string;
+            cardPlan?: components["schemas"]["CardPlanOut"] | null;
             /**
              * Createdat
              * Format: date-time
@@ -1248,6 +1290,12 @@ export interface components {
             /** Imagematerialids */
             imageMaterialIds?: string[];
             imageSelection?: components["schemas"]["ImageSelectionOut"] | null;
+            /**
+             * Imagesource
+             * @default library
+             * @enum {string}
+             */
+            imageSource: "library" | "generate";
             /** Kind */
             kind: string;
             /** Outputmaterialid */
@@ -1594,6 +1642,8 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+            /** Tags */
+            tags?: string[];
             /** Title */
             title?: string | null;
             /**
@@ -1781,6 +1831,12 @@ export interface components {
             brief: string;
             /** Imagematerialids */
             imageMaterialIds?: string[];
+            /**
+             * Imagesource
+             * @default library
+             * @enum {string}
+             */
+            imageSource: "library" | "generate";
             /** Model */
             model?: string | null;
             /**
@@ -1826,6 +1882,7 @@ export interface components {
             audioMaterialId?: string | null;
             /** Brief */
             brief: string;
+            cardPlan?: components["schemas"]["CardPlanOut"] | null;
             /**
              * Createdat
              * Format: date-time
@@ -1843,6 +1900,12 @@ export interface components {
             /** Imagematerialids */
             imageMaterialIds?: string[];
             imageSelection?: components["schemas"]["ImageSelectionOut"] | null;
+            /**
+             * Imagesource
+             * @default library
+             * @enum {string}
+             */
+            imageSource: "library" | "generate";
             /** Inputs */
             inputs?: components["schemas"]["VideoInputOut"][];
             /** Outputmaterialid */
@@ -1903,6 +1966,12 @@ export interface components {
             id: string;
             /** Imagematerialids */
             imageMaterialIds?: string[];
+            /**
+             * Imagesource
+             * @default library
+             * @enum {string}
+             */
+            imageSource: "library" | "generate";
             /** Outputmaterialid */
             outputMaterialId?: string | null;
             /** Progress */

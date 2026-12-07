@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.20）。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**。
-- **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、Pillow 生成式数据卡片（`imageSource=generate`）、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.21）。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**。
+- **尚未实现**：逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、LangChain Tool/搜索缓存、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -825,6 +825,48 @@ curl -s -X POST .../api/v1/agents/video/jobs -d '{"brief":"x","imageMaterialIds"
 - 迁移：`uv run alembic upgrade head` 应执行 `0008_video_task_image_selection`；`alembic check` 无 diff。
 - 边界：LLM 为纯文本，语义只来自文件名（不做视觉理解）；目标数量不超过 `VIDEO_MAX_IMAGES`；自动补齐会改变用户只选少量图时的成片张数；分镜/脚本在挑选后使用最终图片数；挑选失败不失败任务。
 
+### 2.24 Pillow 生成式数据卡片（v1.21）
+
+> 前置：同 2.12（真实 ffmpeg）；需要系统 CJK 字体（Windows 默认微软雅黑；Linux 可设 `STONE_VIDEO_CARD_FONT_PATH` 指向 Noto CJK/文泉驿）。卡片模式仅编排支持，普通视频 / 网关 video 传 `imageSource=generate` 会 400 `card_data_required`。
+
+```bash
+# 0. 迁移（应执行 0009）
+cd backend && uv run alembic upgrade head
+
+# 1. 创建编排：generate + 空图片（可叠加 subtitles/tts）
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"brief":"12 月客户回访回顾","customerCardIds":["'$CARD_ID'"],"imageSource":"generate","imageMaterialIds":[],"subtitles":true,"storyboard":true}'
+# 预期：202；完成后 detail.imageSource="generate"，imageMaterialIds=[]，imageSelection=null，
+#       cardPlan.source="pillow"、width=1080、height=1920，
+#       cards 顺序为 cover → customer（每位客户一张）→ summary；
+#       子视频 detail.storyboardPlan=null（卡片模式忽略 AI 分镜），subtitleTiming.source 为 estimated/tts。
+
+# 2. 成片断言
+curl -s -o cards.mp4 .../api/v1/files/$OUTPUT_MATERIAL_ID -H "Authorization: Bearer $TOKEN"
+ffprobe -v error -show_entries stream=codec_name,width,height:format=duration -of json cards.mp4
+# 预期：h264 1080x1920 + aac；TTS 时 duration 跟随语音，无音频时 卡片数×3s；
+#       抽帧可见封面/客户卡/汇总卡，页面右上角显示页码与日期，底部字幕不压页脚。
+
+# 3. TTS + 字幕
+# 同一请求加 "tts":true
+# 预期：completed；subtitleTiming.source="tts"；三张卡片按音频时长均分切换；volumedetect 非静音。
+
+# 4. 客户较多
+# 选 10 位客户：cardPlan.cards 长度=10（封面+8 位客户卡+汇总），truncated=true；汇总卡统计全部客户与拜访。
+# 选 1 位客户：3 张卡片。
+
+# 5. 错误路径
+# generate + 非空 imageMaterialIds -> 400，details.reason="image_source_conflict"（编排创建阶段）
+# 普通视频 / gateway video payload.imageSource="generate" -> 400，details.reason="card_data_required"
+# 找不到 CJK 字体（如 STONE_VIDEO_CARD_FONT_PATH 指向不存在文件）-> 任务 failed，error 含 video_card_font_missing
+# 他人客户 / 素材隔离同 2.13；编排重试仍为 generate（run.input 保留 imageSource）
+```
+
+- 自动化：`uv run pytest tests/unit/test_video_cards.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py -q`。
+- 迁移：`uv run alembic upgrade head` 应执行 `0009_video_task_cards`；`alembic check` 无 diff。
+- 边界：卡片只含姓名/公司/职位/标签/拜访日期、结果与摘要，不含手机号/微信/邮箱/地址；不做图片生成以外的视觉理解；卡片模式与素材库图片互斥；最多 10 张（封面+汇总占 2 张），超出时只生成前几位客户卡；卡片模式忽略 storyboard；字体缺失会失败任务而不是输出豆腐块。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -927,6 +969,11 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 | 67 | 普通视频页勾选「AI 分镜」后提交 | 请求体含 `storyboard:true`；详情“分镜”显示“AI 分镜/自动分镜”；右侧出现镜头时间轴与字幕时间轴卡片 |
 | 68 | TTS + 字幕 + 分镜同时开启 | 时间轴徽章显示“TTS 精准”；镜头切点与句子起止一致；cue 列表显示起止时间与文本 |
 | 69 | 关闭字幕只开分镜（静音） | 成片仍正常；卡片显示“字符估算”；无 ASS 烧录但时间轴可见 |
+| 70 | 编排页「画面来源」切到“生成数据卡片” | 图片上传/素材库区域隐藏；已选图片被清空；AI 分镜禁用并提示“数据卡片按均分节奏切换”；音频/TTS/字幕仍可选 |
+| 71 | 卡片模式提交（1–10 位客户） | 请求体 `imageSource:"generate"`、`imageMaterialIds:[]`；成功后详情出现“生成数据卡片”卡片清单（封面/客户卡/汇总卡）与竖屏尺寸 |
+| 72 | 卡片模式开启 TTS + 字幕 | 成片 1080×1920，三张卡片按语音时长均分切换；字幕在底部、不遮挡右上角页码/日期 |
+| 73 | 卡片模式选 10 位客户 | 清单最多 10 张（封面+8 客户卡+汇总），出现“客户较多，仅前几位生成客户卡”提示 |
+| 74 | 从子视频详情查看 | 显示“生成数据卡片”徽章、卡片清单与卡片数量；不显示图片素材区 |
 
 > 视频 Web 页面已实现；成片播放通过带 Bearer 的 Blob URL（`<video src>` 不能直接携带 Authorization）。编排页的客户预选来自 query `?customerCardIds=`，加载完成前显示骨架屏。
 
@@ -955,6 +1002,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] TTS 自动配音：Edge 真实语音、TTS+字幕、音频互斥 400、关闭沿用旧行为、编排透传/重试（第 2.21 部分）通过
 - [ ] 字幕时间戳/AI 分镜：TTS 句级时间戳、镜头覆盖与图片分配、仅分镜/上传音频/LLM 降级、编排透传/重试（第 2.22 部分）通过
 - [ ] 素材语义挑选：空图自动补齐、部分补齐顺序、LLM 回退、空库 400、用户隔离、编排/网关透传（第 2.23 部分）通过
+- [ ] Pillow 数据卡片：generate 卡片清单/顺序/截断、1080×1920 成片、TTS+字幕不压页脚、图片互斥 400、字体缺失失败（第 2.24 部分）通过
 - [ ] 用户隔离、幂等、并发 429、断连继续
 - [ ] Web UI 人工链路（第 3 部分）通过
 - [ ] 质量门（pytest / ruff / mypy / import-linter / alembic / OpenAPI / 前端 lint+typecheck+test+build+类型 diff）全绿
