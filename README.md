@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；跨 worker 编排取消；Redis 并发槽租约；SSE 跨 worker token 回放；Redis 共享熔断；有界 shutdown；周期回收 advisory lock 互斥）**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，编排 owner 能识别其他 worker 写入的取消终态并回收本地子视频（默认仍单 worker）；生成 token 已写入 Redis Stream，任意 worker 可按 `after`/`Last-Event-ID` 回放并接管 SSE 连接；周期回收已用 PostgreSQL 事务级 advisory lock 保证每轮单 worker 执行；NATS/LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；跨 worker 编排取消；Redis 并发槽租约；SSE 跨 worker token 回放；Redis 共享熔断；有界 shutdown；周期回收 advisory lock 互斥；NATS JetStream 事件总线（可选））**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，编排 owner 能识别其他 worker 写入的取消终态并回收本地子视频（默认仍单 worker）；生成 token 已写入 Redis Stream，任意 worker 可按 `after`/`Last-Event-ID` 回放并接管 SSE 连接；周期回收已用 PostgreSQL 事务级 advisory lock 保证每轮单 worker 执行；事件总线可选 NATS JetStream（多 worker 共享 durable consumer）；LangGraph 在后续阶段。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.29）。风险与已知问题：`docs/风险与已知问题.md`。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.30）。风险与已知问题：`docs/风险与已知问题.md`。
 
 ## 目录
 
@@ -49,6 +49,11 @@ cd ..
 
 # 5. 启动（默认单 worker：进程内事件总线；端口约定见 docs/端口分配.md）
 cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
+
+# 可选：多 worker 使用 NATS JetStream 事件总线
+#   docker compose -f infra/docker-compose.yml up -d nats
+#   STONE_EVENT_BUS_BACKEND=nats STONE_NATS_URL=nats://127.0.0.1:9565 \
+#     uv run uvicorn app.main:app --port 9560 --workers 2
 ```
 
 > 没有 Redis 且无管理员权限时，可用开发用的 fakeredis TCP 服务（**不要用于生产**）：
@@ -61,12 +66,12 @@ cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
 
 ```bash
 curl -s http://127.0.0.1:9560/health
-curl -s http://127.0.0.1:9560/ready   # db/redis/storage
+curl -s http://127.0.0.1:9560/ready   # db/redis/storage/event_bus
 ```
 
-## Docker Compose（MinIO + SearXNG）
+## Docker Compose（MinIO + SearXNG + NATS）
 
-PostgreSQL 使用本机 **5432**、Redis 使用本机 **6379**，不放进 compose。
+PostgreSQL 使用本机 **5432**、Redis 使用本机 **6379**，不放进 compose。NATS（9565/9566）为 v1.30 可选事件总线，只有多 worker 时才需要。
 
 ```bash
 docker compose -f infra/docker-compose.yml up -d
@@ -340,7 +345,7 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 - 默认单 worker；启动/周期回收只处理**租约已过期或从未设置**的 `queued/running` 编排任务、步骤与父任务（`lease_expired` / `server_restarted`），活跃租约不受影响，不自动重跑。
 - 配置：`STONE_ORCHESTRATION_POLL_SECONDS`（默认 1.0）、`STONE_ORCHESTRATION_CONTEXT_MAX_CHARS`（默认 6000）、`STONE_ORCHESTRATION_RECONCILE_ON_STARTUP`；数据卡片尺寸 `STONE_VIDEO_CARD_WIDTH/HEIGHT`（默认 1080×1920），中文字体 `STONE_VIDEO_CARD_FONT_PATH`（留空自动探测微软雅黑/Noto CJK 等，找不到时任务失败并提示配置）。
 
-## 任务、并发槽、SSE 接管、共享熔断、有界 shutdown 与回收互斥（v1.23 / v1.25–v1.29 多 worker 安全基础）
+## 任务、并发槽、SSE 接管、共享熔断、有界 shutdown、回收互斥与 NATS 事件总线（v1.23 / v1.25–v1.30 多 worker 安全基础）
 
 `agent_task`、`video_task`、`orchestration_run` 新增 `owner_id` / `lease_expires_at` / `heartbeat_at`：
 
@@ -352,8 +357,9 @@ curl -s -X POST http://127.0.0.1:9560/api/v1/agents/orchestration/runs/<runId>/r
 - **共享熔断（v1.27）**：每个 intent 的 `CLOSED/OPEN/HALF_OPEN`、失败计数与半开探针存 Redis Hash `gateway:breaker:v1:<intent>`，WATCH/MULTI 原子转移；半开探针带租约，超时未回报按失败处理并重新 OPEN，避免崩溃探针永久占满。Redis 故障/超时或 WATCH 冲突耗尽时 fail-open。OPEN 中的迟到成功被忽略。
 - **有界 shutdown（v1.28）**：lifespan 关闭使用总预算 `STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10s）。generation 先自然收尾（剩余预算的 75%），超时后强制取消；video/orchestration/pipeline、心跳、event bus、Redis/engine 关闭均有界。`_shutting_down` 门禁拒绝关闭期间的新任务。超时被放弃的任务会在 TTL（90s）后由其他 worker 回收。使用 Docker/systemd 时 `stop_grace_period`/`TimeoutStopSec` 需明显大于预算；长连接/SSE 还需 uvicorn `--timeout-graceful-shutdown`。
 - **回收互斥（v1.29）**：启动回收与每轮周期回收先取 PostgreSQL 事务级 advisory lock（`pg_try_advisory_xact_lock`，key `0x53544F4E`），只有一个 worker 执行三个 reconciler，其余跳过。锁随事务结束自动释放，无需 TTL/续租；循环加 ±20% 抖动。取锁本身失败时 fail-open 执行未加锁回收（reconciler 幂等）。
-- 默认仍以 `--workers 1` 运行。aggregate 聚合流级接管仍待完成；编排跨 worker 取消、并发槽租约、单任务 SSE 回放、共享熔断、有界 shutdown 与回收互斥已支持。详见 `docs/风险与已知问题.md`。
-- 配置：`STONE_INSTANCE_ID`（默认 `host:pid:random`，**多进程必须唯一**，不要在生产写死）、`STONE_TASK_LEASE_TTL_SECONDS`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS`、`STONE_TASK_MAINTENANCE_ENABLED`、`STONE_GENERATION_RECONCILE_ON_STARTUP`；槽租约 `STONE_SLOT_LEASE_TTL_SECONDS`（默认 90）、`STONE_SLOT_LEASE_HEARTBEAT_SECONDS`（默认 20）、`STONE_SLOT_LEASE_MAINTENANCE_ENABLED`；SSE 流 `STONE_TASK_STREAM_TTL_SECONDS`（默认 3600）、`STONE_TASK_STREAM_MAX_EVENTS`（默认 20000）、`STONE_TASK_STREAM_READ_BLOCK_MS`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS`；熔断 `STONE_GATEWAY_BREAKER_BACKEND`（默认 `redis`）、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS`（默认 180）、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS`（默认 3600）、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS`（默认 0.5）；关闭 `STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10，0 表示不等待）。
+- **NATS 事件总线（v1.30，可选）**：`STONE_EVENT_BUS_BACKEND=nats` 时事件按 `events.{domain}.{entity}.{action}.v1` 发布到 JetStream stream `STONE_EVENTS`；各 worker 共享 durable pull consumer，每个事件只被一个 worker 消费，`Nats-Msg-Id=event_id` 去重，失败 `nak`、达到 `max_deliver` 后 `term`。`/ready` 增加 `event_bus` 检查。默认 `inprocess`，本地开发无需 NATS。
+- 默认仍以 `--workers 1` 运行；多 worker 必须显式设置 `STONE_EVENT_BUS_BACKEND=nats` 并启动 NATS。aggregate 聚合流级接管仍待完成；编排跨 worker 取消、并发槽租约、单任务 SSE 回放、共享熔断、有界 shutdown、回收互斥与 NATS 事件总线已支持。详见 `docs/风险与已知问题.md`。
+- 配置：`STONE_INSTANCE_ID`（默认 `host:pid:random`，**多进程必须唯一**，不要在生产写死）、`STONE_TASK_LEASE_TTL_SECONDS`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS`、`STONE_TASK_MAINTENANCE_ENABLED`、`STONE_GENERATION_RECONCILE_ON_STARTUP`；槽租约 `STONE_SLOT_LEASE_TTL_SECONDS`（默认 90）、`STONE_SLOT_LEASE_HEARTBEAT_SECONDS`（默认 20）、`STONE_SLOT_LEASE_MAINTENANCE_ENABLED`；SSE 流 `STONE_TASK_STREAM_TTL_SECONDS`（默认 3600）、`STONE_TASK_STREAM_MAX_EVENTS`（默认 20000）、`STONE_TASK_STREAM_READ_BLOCK_MS`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS`；熔断 `STONE_GATEWAY_BREAKER_BACKEND`（默认 `redis`）、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS`（默认 180）、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS`（默认 3600）、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS`（默认 0.5）；关闭 `STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10，0 表示不等待）；事件总线 `STONE_EVENT_BUS_BACKEND`（`inprocess`/`nats`）、`STONE_NATS_URL`、`STONE_NATS_EVENT_STREAM`、`STONE_NATS_EVENT_SUBJECT_PREFIX`（同一 NATS 上不同环境必须使用不同 stream/prefix，避免 subject 重叠）、`STONE_NATS_EVENT_RETENTION_SECONDS`、`STONE_NATS_CONSUMER_MAX_DELIVER`、`STONE_NATS_CONSUMER_ACK_WAIT_SECONDS`、`STONE_NATS_CONSUMER_MAX_ACK_PENDING`。
 
 ## 测试与质量门
 

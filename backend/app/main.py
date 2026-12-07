@@ -64,7 +64,7 @@ from app.gateway.rules import GatewayRouter, RuleRouter
 from app.llm.factory import build_llm_client, build_model_registry
 from app.llm.routes import router as models_router
 from app.messaging.events import Event
-from app.messaging.inprocess import InProcessEventBus
+from app.messaging.factory import build_event_bus
 from app.orchestration.pipeline import GatewayPipeline
 from app.orchestration.routes import router as orchestration_router
 from app.orchestration.run_routes import router as orchestration_run_router
@@ -157,7 +157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await storage.ensure_bucket()
             except Exception:  # MinIO may not be up yet; /ready reports it.
                 logger.warning("minio bucket check failed at startup", exc_info=True)
-        event_bus = InProcessEventBus()
+        event_bus = build_event_bus(settings)
         clock = SystemClock()
         uow_factory = uow_factory_from_session_factory(session_factory)
         data_layer = DataLayerService(uow_factory, event_bus, clock)
@@ -310,7 +310,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if indexer is not None:
                 await indexer.handle_event(event)
 
-        event_bus.subscribe("*", index_event)
+        if vector_index is not None:
+            event_bus.subscribe("*", index_event)
+        await event_bus.start()
 
         async def _reconcile_on_startup() -> None:
             if settings.video_reconcile_on_startup:
@@ -484,6 +486,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks["storage"] = bool(await request.app.state.storage.health())
         except Exception:
             checks["storage"] = False
+
+        checks["event_bus"] = request.app.state.event_bus.ready()
 
         healthy = all(checks.values())
         return JSONResponse(

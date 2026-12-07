@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.29（周期回收 advisory lock 互斥：启动/每轮回收使用 PostgreSQL 事务级 advisory lock，保证同一时刻只有一个 worker 执行 reconciler，带 ±20% 抖动；无迁移/API/前端变化）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥已落地**；默认仍单 worker，aggregate 流级接管与队列/NATS 后置
+> 版本：v1.30（NATS JetStream 事件总线可选后端：`events.{domain}.{entity}.{action}.v1`、durable pull consumer、at-least-once 与失败重投；默认仍 inprocess；无迁移/API/前端变化）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线已落地**；默认仍单 worker，aggregate 流级接管与 LangGraph 后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -619,7 +619,8 @@ def route(user_input: str) -> Intent:
 - **共享熔断（v1.27）**：每个 intent 的熔断状态存 Redis Hash `gateway:breaker:v1:<intent>`（字段 `state/failures/opened_at/probes_remaining/probe_expires_at`），所有 worker 读写同一状态。CLOSED 健康流量只 `HGETALL`、不创建 key；OPEN→HALF_OPEN、探针扣减、失败记账用 WATCH/MULTI 原子完成。半开探针带租约（默认 180s），到期未回报按失败重新 OPEN；OPEN 中迟到成功忽略。Redis 故障/超时/冲突耗尽 fail-open，不阻塞网关。
 - **有界 shutdown（v1.28）**：lifespan `finally` 使用 `ShutdownBudget`（`STONE_SHUTDOWN_TIMEOUT_SECONDS`，默认 10s）。reconcile/warmup、pipeline、orchestration、video 各有小阶段上限；generation 用剩余预算的 75% 自然收尾，超时后 `GenerationRunner.shutdown(timeout)` 强制取消；心跳、event bus、Redis、engine 关闭均用 `wait_bounded` 包裹。`cancel_tasks` 超时后放弃任务并保留强引用消费迟到异常。runner 增加 `_shutting_down` 门禁，关闭期间新任务返回 503。心跳仍在 runner 收尾之后关闭，避免等待期间租约提前过期。
 - **周期回收互斥（v1.29）**：启动回收与 `task_reconcile_loop` 每轮先执行 `pg_try_advisory_xact_lock(0x53544F4E)`（事务级、非阻塞）；获锁 worker 执行三个 reconciler，其余跳过。锁随事务提交/回滚或连接断开自动释放，不需要 TTL/续租；循环在间隔上叠加 ±20% 抖动。取锁本身异常时 fail-open，执行未加锁回收（reconciler 幂等）。没有持久 leader，每轮临时选主。
-- **仍未解决**：aggregate 聚合流级接管（无父任务 id）、直连视频/生成任务的取消。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频），共享熔断已在 v1.27 支持，shutdown 已在 v1.28 加总预算，周期回收互斥已在 v1.29 支持。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
+- **NATS 事件总线（v1.30，可选）**：`STONE_EVENT_BUS_BACKEND=nats` 时 `NatsEventBus` 按 `events.{domain}.{entity}.{action}.v1` 发布到 JetStream stream `STONE_EVENTS`；每个订阅过滤创建 durable pull consumer（同一部署 worker 共享，事件只被一个 worker 处理），`Nats-Msg-Id=event_id`、显式 ack、失败 `nak`、达到 `max_deliver` 后 `term`。连接断开自动重连，`/ready` 增加 `event_bus` 检查。默认 inprocess；无索引能力的 worker 不订阅索引事件，避免抢走并 ack。
+- **仍未解决**：aggregate 聚合流级接管（无父任务 id）、直连视频/生成任务的取消、LangGraph 编排。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频），共享熔断已在 v1.27 支持，shutdown 已在 v1.28 加总预算，周期回收互斥已在 v1.29 支持，NATS 事件总线已在 v1.30 支持。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
 - 配置（规则表、阈值）走配置中心，多实例一致热更新。
 
 ---
@@ -1250,6 +1251,8 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 `events.{domain}.{entity}.{action}.{version}`，如 `events.sales.customer_card.created.v1`
 
+> v1.30 实现映射（`backend/app/messaging/subjects.py`）：`aggregate_type` → `domain/entity`（sales / content / research / copywriting / ops / video / orchestration；未知类型归入 `other`），`action` 取 `event_type` 最后一段。例如 `research_report.created` → `events.research.report.created.v1`，`copywriting.result.created` → `events.copywriting.result.created.v1`；订阅 `"*"` 映射为 `events.>`。
+
 ### 12.2 公共信封（Envelope）
 
 ```jsonc
@@ -1285,10 +1288,11 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 
 ### 12.4 消费约定
 
-- **幂等**：消费者以 `event_id` 去重。
-- **顺序**：同 `(aggregate_type, aggregate_id)` 按 `version` 排序处理。
-- **重试**：M0 走进程内有限重试 + 死信日志；M2 换 NATS JetStream 的 DLQ。
-- **重建**：事件可丢，索引类消费者须支持从 `event_log` 与业务表全量重建。
+- **幂等**：消费者以 `event_id` 去重；v1.30 NATS 后端还设置 `Nats-Msg-Id=event_id`，并在进程内保留事件 ID LRU。索引类消费者另有 content hash + upsert 幂等。
+- **顺序**：同 `(aggregate_type, aggregate_id)` 按 `version` 排序处理。v1.30 的 durable consumer 在多 worker 间竞争消费，不保证跨 worker 的严格顺序；索引类实体多为 `versioned=False`（version=1），消费逻辑不得依赖跨事件顺序。
+- **重试**：v1.30 NATS 后端在 handler 失败时 `nak`，达到 `STONE_NATS_CONSUMER_MAX_DELIVER` 后 `term`（当前无独立 DLQ）；进程内后端仍为有限重试 + 日志。
+- **重建**：事件可丢，索引类消费者须支持从 `event_log` 与业务表全量重建（`reindex_embeddings`）。
+- **发布**：仍在业务数据 commit 之后发布；commit→publish 之间崩溃会丢事件，由 `event_log` + 重建兜底。
 
 ---
 
@@ -1902,7 +1906,7 @@ sequenceDiagram
 - **密钥注入**：`.env` 提供 `OPENCODE_API_KEY`；LiteLLM 从环境/Secret 读取，禁止硬编码。搜索使用自建 SearXNG，无需 key。
 - **M1 搜索服务**：docker-compose 增加 `searxng`（仅内网，不暴露公网），配置 `infra/searxng/settings.yml` 开启 JSON 输出与引擎列表。
 - **M0 账号初始化**：在 `backend/` 目录下执行 `python -m scripts.seed_admin --username <name>`（密码来自环境变量，幂等，已存在则跳过），创建首个管理员；一期无自助注册。
-- **健康检查**：`GET /health`（存活）与 `GET /ready`（依赖 DB/Redis/MinIO 就绪）供 LB/K8s 探针使用。
+- **健康检查**：`GET /health`（存活）与 `GET /ready`（依赖 DB/Redis/MinIO/事件总线就绪）供 LB/K8s 探针使用。v1.30 起 `/ready` 增加 `event_bus`；inprocess 恒为 true，NATS 模式反映连接状态。
 - **扩展（M2+）**：K8s 部署，网关、编排引擎、各子 Agent、LiteLLM 独立 Deployment；PG 用托管/主从；MinIO 集群；NATS 集群。
 - **配置/密钥**：起步文件热重载 + `.env`/docker secrets；生产 Nacos/Consul + Vault/云 KMS。
 - **可观测**：M0 结构化日志 + trace_id；M2 引入 OpenTelemetry + Prometheus + Grafana + Loki。
@@ -1919,7 +1923,7 @@ sequenceDiagram
 
 > 完整分配与预留规则见 `docs/端口分配.md`。新增三方组件前先登记端口。
 
-> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见，需改用 Redis Streams（复用现有 Redis）或直接上 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放，v1.27 支持按 intent 的 Redis 共享熔断，v1.28 支持有界 shutdown，v1.29 让启动/周期回收通过 PostgreSQL advisory lock 单 worker 执行；aggregate 流级接管仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
+> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见。v1.30 提供可选 NATS JetStream 事件总线（`STONE_EVENT_BUS_BACKEND=nats`），多 worker 必须显式启用并启动 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放，v1.27 支持按 intent 的 Redis 共享熔断，v1.28 支持有界 shutdown，v1.29 让启动/周期回收通过 PostgreSQL advisory lock 单 worker 执行，v1.30 支持 NATS 事件总线；aggregate 流级接管仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
 
 ---
 
@@ -1989,7 +1993,7 @@ stone-agent/
 │   │   ├── orchestration/            # LangGraph 图编排（M1+ 启用）
 │   │   │   ├── graphs.py
 │   │   │   └── nodes.py
-│   │   └── messaging/                # EventBus 接口（M0 进程内 / M2 NATS）
+│   │   └── messaging/                # EventBus 接口（默认进程内 / 可选 NATS JetStream）
 │   ├── contracts/                    # 共享 Pydantic schema + OpenAPI 生成
 │   ├── migrations/                   # Alembic
 │   ├── scripts/                      # seed_admin.py 等运维脚本
@@ -2004,7 +2008,7 @@ stone-agent/
 │   └── registry/                     # 能力注册表（provider/搜索源）
 │
 ├── infra/
-│   ├── docker-compose.yml            # M0：web / api / litellm / postgres / minio / redis（无 NATS）；M1：+ searxng
+│   ├── docker-compose.yml            # MinIO / SearXNG；v1.30 增加可选 NATS（9565/9566）
 │   ├── searxng/settings.yml          # 自建搜索配置（JSON 输出、聚合引擎列表）
 │   └── k8s/                          # 生产扩展（预留）
 └── docs/                             # 本文档
@@ -2037,7 +2041,7 @@ stone-agent/
 | 13 | LLM 兜底超时预算 | 建议 | 500ms，超时落 general |
 | 14 | 一期 LLM provider/模型 | ✅ 已确认 | OpenCode Go（Anthropic Messages API），多模型注册；默认 deepseek-v4-pro，可切换 |
 | 15 | 网络搜索源选型 | ✅ 已确认 | 自建 SearXNG（Docker）聚合 Google/Bing/DuckDuckGo；后续可扩展 Serper/Tavily 适配器 |
-| 16 | 事件总线实现 | ✅ 已确认 | M0 进程内 EventBus；多 worker 用 Redis Streams；M2 换 NATS |
+| 16 | 事件总线实现 | ✅ 已确认 | 默认进程内 EventBus；v1.30 起可选 NATS JetStream（`STONE_EVENT_BUS_BACKEND=nats`），多 worker 显式启用 |
 | 17 | 幂等存储 | ✅ 已确认 | Redis，TTL 24h |
 | 18 | Web 端 SSE 鉴权 | ✅ 已确认 | fetch + ReadableStream + Authorization 头 |
 
@@ -2061,9 +2065,10 @@ stone-agent/
 2.15 **v1.27 Redis 共享熔断 ✅ 已完成（2026-12-07）**：per-intent 熔断状态迁到 Redis Hash（`gateway:breaker:v1:<intent>`），WATCH/MULTI 原子转移；健康 CLOSED 流量只读不建 key；半开探针带租约，租约到期按失败重新 OPEN，避免崩溃探针永久半开；OPEN 中迟到成功忽略；Redis 故障/超时 fail-open；aggregate 子流启动的上游错误补记账。无迁移/OpenAPI/前端变化。
 2.16 **v1.28 有界 shutdown ✅ 已完成（2026-12-07）**：lifespan 关闭使用 `ShutdownBudget`（`STONE_SHUTDOWN_TIMEOUT_SECONDS`，默认 10s）；generation 先自然收尾再强制取消，pipeline/video/orchestration、心跳、event bus、Redis/engine 关闭均有界；新增 `GenerationRunner.shutdown()` 与三个 runner 的 `_shutting_down` 门禁；超时放弃任务保留强引用并消费迟到异常。无迁移/OpenAPI/前端变化。
 2.17 **v1.29 周期回收 advisory lock 互斥 ✅ 已完成（2026-12-07）**：启动回收与每轮 `task_reconcile_loop` 先取 `pg_try_advisory_xact_lock`（key `0x53544F4E`），只有一个 worker 执行三个 reconciler；锁随事务结束释放，锁事务内关闭 `idle_in_transaction_session_timeout`；循环加 ±20% 抖动；取锁异常 fail-open。无迁移/API/前端变化。
-3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
+2.18 **v1.30 NATS JetStream 事件总线 ✅ 已完成（2026-12-07）**：新增可选 `NatsEventBus` 与 `STONE_EVENT_BUS_BACKEND`；主题映射 `events.{domain}.{entity}.{action}.v1`，durable pull consumer 多 worker 竞争消费，`Nats-Msg-Id` 去重、失败 `nak`/`max_deliver` 后 `term`；`/ready` 增加 `event_bus`。默认 inprocess，无迁移/API/前端变化。
+3. **M2 ⏳ 未开始**：引入 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：队列/NATS 与 LangGraph（多 worker P0 仅剩 aggregate 聚合流级接管与事件总线迁移）。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：LangGraph 编排（NATS 事件总线已落地；多 worker P0 仅剩 aggregate 聚合流级接管与独立取消传播）。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2133,9 +2138,21 @@ stone-agent/
 
 > **v1.29 周期回收互斥验收记录（2026-12-07）**：`task_maintenance.py` 新增 `RECONCILE_LOCK_KEY=0x53544F4E`、`reconciliation_lock`（`pg_try_advisory_xact_lock` + 锁事务内 `SET LOCAL idle_in_transaction_session_timeout = 0`）、`run_reconcile_cycle` 与带 ±20% 抖动的 `task_reconcile_loop`；启动回收与周期循环都传入 engine 并走同一把锁，取锁异常 fail-open。验证：全仓 pytest 418 passed（新增 5 个用例：抖动边界、锁互斥、持锁跳过、并发 cycle 串行、锁异常 fail-open）；ruff check/format、mypy 166 files、import-linter、alembic check、OpenAPI 快照全绿，无迁移/契约/前端变化。真实 PostgreSQL 脚本：两个并发 cycle 一个返回计数、一个 `None`，`pg_locks` 中 advisory lock 持有期间 0→1、释放后归 0。未覆盖：真实双 worker 进程长跑观察 skip 日志、锁等待/持锁时长指标、滚动升级期新旧 worker 并发回收。
 
+> **v1.30 NATS 事件总线验收记录（2026-12-07）**：新增 `NatsEventBus`（`backend/app/messaging/nats_bus.py`）、主题映射 `subjects.py`、工厂与 `STONE_EVENT_BUS_BACKEND`；JetStream stream `STONE_EVENTS`（`events.>`、file storage、保留 24h），每个订阅过滤一个 durable pull consumer，`Nats-Msg-Id=event_id`、显式 ack、失败 `nak`、`max_deliver` 后 `term`、event_id LRU 去重；`Event.from_dict`、`EventBus.start/ready`；`main.py` 仅在有索引能力时订阅并启动总线，`/ready` 增加 `event_bus`。验证：全仓 pytest **439 passed, 4 skipped**（NATS 集成用例在未设置 `STONE_TEST_NATS_URL` 时跳过；新增 25 个单元/集成用例）；ruff check/format、mypy 169 files、import-linter、alembic check、OpenAPI 快照全绿，无迁移/契约/前端变化。真实本地 `nats-server 2.15.3 -js`：4 个 NATS 集成用例全通过（双 worker 单消费、离线补投、失败重投、close 停止 consumer）；uvicorn `STONE_EVENT_BUS_BACKEND=nats` 冒烟 `/ready` 四项全绿，JetStream 中可见 `STONE_EVENTS` 与 durable consumer；停 NATS 后 `/ready` 变 503、`event_bus=false`，重启后恢复 200。未覆盖：真实多进程长跑、NATS 集群/主从、DLQ、指标、超大 payload 与滚动升级 consumer 配置。
+
 ---
 
 ## 22. 变更记录
+
+### v1.30（2026-12-07，NATS JetStream 事件总线可选后端）
+
+- **接口**：`EventBus` 协议增加 `start()`/`ready()`；`InProcessEventBus` 提供 no-op start 与恒 true ready；新增 `build_event_bus(settings)` 工厂。
+- **主题**：`events.{domain}.{entity}.{action}.v1`，`aggregate_type` 映射 domain/entity，`action` 取 `event_type` 最后一段；`"*"` → `events.>`。未知类型归入 `other`。
+- **NATS 后端**：`NatsEventBus` 发布到 JetStream stream（默认 `STONE_EVENTS`，`events.>`、file storage、保留 24h），`Nats-Msg-Id=event_id`；每个订阅过滤一个 durable pull consumer，多 worker 竞争消费；显式 ack、失败 `nak`、达到 `max_deliver` 后 `term`、坏消息 `term`；本地 event_id LRU；连接断开自动重连，`ready()` 反映连接状态。
+- **接线**：`main.py` 通过工厂创建总线；只有存在 `vector_index` 时才订阅索引事件；订阅后 `await event_bus.start()`，NATS 初始连接失败会启动失败；`/ready` 增加 `event_bus` 检查；关闭仍由 `wait_bounded` 包裹。
+- **配置**：`STONE_EVENT_BUS_BACKEND=inprocess|nats`（默认 inprocess）、`STONE_NATS_URL`、`STONE_NATS_EVENT_STREAM`、`STONE_NATS_EVENT_SUBJECT_PREFIX`、`STONE_NATS_EVENT_RETENTION_SECONDS`、`STONE_NATS_EVENT_MAX_MSGS`、连接/发布超时、consumer `ack_wait/max_deliver/max_ack_pending`。
+- **依赖/部署**：`nats-py>=2.9`；CI 启动 `nats:2.10-alpine -js` 并设置 `STONE_TEST_NATS_URL`；compose 增加 NATS 9565/9566；端口文档更新。
+- **范围**：无数据库迁移、无 OpenAPI/前端变化；默认仍单 worker；不包含 LangGraph、aggregate 聚合流级接管、outbox、DLQ 管理界面与 NATS 集群。
 
 ### v1.29（2026-12-07，周期回收 advisory lock 互斥）
 
@@ -2404,4 +2421,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.29）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥已实现并验收，下一步为 aggregate 聚合流级接管与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*
+*本文档为整合版架构与详细设计稿（v1.30）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线已实现并验收，下一步为 LangGraph 编排与 aggregate 聚合流级接管。风险与已知问题见 `docs/风险与已知问题.md`。*

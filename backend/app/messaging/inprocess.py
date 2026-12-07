@@ -29,6 +29,12 @@ class InProcessEventBus:
     def subscribe(self, event_type: str, handler: EventHandler) -> None:
         self._handlers.setdefault(event_type, []).append(handler)
 
+    async def start(self) -> None:
+        """In-process bus needs no connection."""
+
+    def ready(self) -> bool:
+        return True
+
     async def publish(self, event: Event) -> None:
         async with self._lock:
             if event.event_id in self._seen:

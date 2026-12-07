@@ -138,6 +138,19 @@ class Settings(BaseSettings):
     task_stream_read_block_ms: int = Field(default=1000, ge=50, le=30000)
     task_stream_status_check_seconds: float = Field(default=5.0, gt=0)
 
+    # Domain event bus (in-process default; NATS JetStream for multi-worker)
+    event_bus_backend: Literal["inprocess", "nats"] = "inprocess"
+    nats_url: str = "nats://127.0.0.1:9565"
+    nats_event_stream: str = "STONE_EVENTS"
+    nats_event_subject_prefix: str = "events"
+    nats_event_retention_seconds: int = Field(default=86400, ge=60)
+    nats_event_max_msgs: int = Field(default=1_000_000, ge=1)
+    nats_connect_timeout_seconds: float = Field(default=2.0, gt=0)
+    nats_publish_timeout_seconds: float = Field(default=2.0, gt=0)
+    nats_consumer_ack_wait_seconds: int = Field(default=30, ge=1)
+    nats_consumer_max_deliver: int = Field(default=5, ge=1)
+    nats_consumer_max_ack_pending: int = Field(default=100, ge=1)
+
     # Task ownership leases (multi-worker safety foundation)
     instance_id: str = Field(default_factory=_default_instance_id)
     task_lease_ttl_seconds: int = Field(default=90, gt=0)

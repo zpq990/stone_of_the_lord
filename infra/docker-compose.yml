@@ -3,8 +3,18 @@ name: stone-agent
 # 端口约定（详见 docs/端口分配.md）：
 #   DB 5432（本机 PostgreSQL）/ Redis 6379（本机）/ API 9560
 #   其它三方组件统一使用 9561-9599
-# 本 compose 提供 MinIO 与 SearXNG；PostgreSQL 与 Redis 使用本机服务。
+# 本 compose 提供 MinIO、SearXNG 与 NATS；PostgreSQL 与 Redis 使用本机服务。
 services:
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "9565:4222"   # 客户端
+      - "9566:8222"   # 监控
+    volumes:
+      - natsdata:/data
+    restart: unless-stopped
+
   minio:
     image: minio/minio:latest
     command: server /data --address ":9000" --console-address ":9001"
@@ -36,3 +46,4 @@ services:
 
 volumes:
   miniodata:
+  natsdata:

@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.29）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**。
-- **尚未实现**：aggregate 聚合流级接管、执行级恢复；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.30）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**。
+- **尚未实现**：LangGraph 编排、aggregate 聚合流级接管、执行级恢复；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -152,7 +152,7 @@ uv run python -m scripts.seed_admin --username admin
 uv run alembic check                 # 预期：No new upgrade operations detected
 ```
 
-启动（必须是单 worker，进程内事件总线）：
+启动（默认单 worker，进程内事件总线；多 worker 需 NATS，见 2.33）：
 
 ```bash
 cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
@@ -958,7 +958,7 @@ psql "$STONE_DATABASE_URL" -c \
 - 自动化：`uv run pytest tests/unit/test_lease.py tests/integration/test_task_leases.py -q`（12 个用例：lease_fields、实例 ID、心跳归属/not_before、三表回收、generation 回收、LeaseLost fencing）。
 - 预期错误码：行存在但 owner/status 不满足 → `409 lease_lost`；行不存在 → `404 not_found`。
 - 配置：`STONE_INSTANCE_ID`（默认 host:pid:random，**多进程必须唯一**）、`STONE_TASK_LEASE_TTL_SECONDS=90`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS=20`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS=30`、`STONE_TASK_MAINTENANCE_ENABLED=true`、`STONE_GENERATION_RECONCILE_ON_STARTUP=true`。
-- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29，有界 shutdown 见 2.31，周期回收互斥见 2.32；aggregate 流级接管仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29，有界 shutdown 见 2.31，周期回收互斥见 2.32，NATS 事件总线见 2.33；aggregate 流级接管仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
 
 ### 2.27 编排跨 worker 取消（v1.24）
 
@@ -1165,7 +1165,7 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy backend/app apps/cli/stone_cli
 PYTHONPATH="backend;apps/cli" uv run lint-imports
 cd backend && uv run alembic check
-# 预期：pytest 418 passed；ruff/format/mypy/import-linter/alembic 全绿；OpenAPI 无变化
+# 预期：pytest 439 passed, 4 skipped（未启动 NATS 时）；ruff/format/mypy/import-linter/alembic 全绿；OpenAPI 无变化
 
 # 3. 手工（可直接用后端 venv 跑一段 asyncio 脚本）
 #    创建两个独立 engine，monkeypatch task_maintenance.reconcile_stale_tasks 为计数并 sleep 的实现，
@@ -1176,6 +1176,41 @@ cd backend && uv run alembic check
 
 - 行为：启动回收与周期循环共用 `pg_try_advisory_xact_lock(0x53544F4E)`；锁事务内 `SET LOCAL idle_in_transaction_session_timeout = 0`；未获锁的 worker 跳过该轮；取锁异常 fail-open（reconciler 幂等）。
 - 边界：无持久 leader，每轮临时选主；慢回收会占用锁到该轮结束；滚动升级期旧 worker 不取锁；锁跳过/持锁时长只有 debug 日志，无指标；PostgreSQL 专属。
+
+### 2.33 NATS JetStream 事件总线（v1.30，可选）
+
+> 前置：真实 PostgreSQL/Redis；NATS 2.10+ 且启用 JetStream。默认 `inprocess` 不需要 NATS。
+
+```bash
+# 1. 启动本地 NATS（或用 compose：docker compose -f infra/docker-compose.yml up -d nats）
+#    Windows 可用 winget download NATSAuthors.NATSServer 解压后运行
+nats-server -js -p 9565 -m 9566 -sd /tmp/nats-data
+
+# 2. 自动化：主题/信封/总线单元 + 真实 NATS 集成
+cd backend
+uv run pytest tests/unit/test_event_subjects.py tests/unit/test_event_envelope.py \
+  tests/unit/test_nats_event_bus.py -q
+# 预期：21 passed
+STONE_TEST_NATS_URL=nats://127.0.0.1:9565 \
+  uv run pytest tests/integration/test_event_bus_nats.py -q
+# 预期：4 passed（双 worker 单消费、离线补投、失败重投、close 停止 consumer）
+
+# 3. 应用冒烟（NATS 模式）
+STONE_EVENT_BUS_BACKEND=nats STONE_NATS_URL=nats://127.0.0.1:9565 \
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+  uv run uvicorn app.main:app --port 9560 --workers 1
+curl -s http://127.0.0.1:9560/ready
+# 预期：200，checks 含 "event_bus":true；JetStream 中存在 STONE_EVENTS 与 durable consumer
+# 停掉 NATS 后 /ready 变 503 且 "event_bus":false；重启 NATS 后恢复 200
+
+# 4. 全量门禁
+cd .. && STONE_TEST_NATS_URL=nats://127.0.0.1:9565 uv run pytest -q
+# 预期：443 passed（含 4 个 NATS 集成用例）；ruff/format/mypy/import-linter/alembic 全绿
+```
+
+- 配置：`STONE_EVENT_BUS_BACKEND=inprocess|nats`（默认 inprocess）、`STONE_NATS_URL`（默认 `nats://127.0.0.1:9565`）、`STONE_NATS_EVENT_STREAM=STONE_EVENTS`、`STONE_NATS_EVENT_SUBJECT_PREFIX=events`、保留 86400s、consumer `max_deliver=5`、`ack_wait=30`、`max_ack_pending=100`；多 worker 部署必须显式启用 nats。
+- 行为：`events.{domain}.{entity}.{action}.v1`；`Nats-Msg-Id=event_id`；durable pull consumer 跨 worker 竞争消费；失败 `nak`，达到 `max_deliver` 后 `term`；无索引能力的 worker 不订阅。
+- 边界：commit→publish 崩溃窗口、at-least-once 重复、跨 worker 顺序不保证、1MB payload 上限、无 DLQ/指标、单 NATS 未验证集群、滚动升级 consumer 配置；详见 `docs/风险与已知问题.md` §2.5。
 
 ---
 
@@ -1306,6 +1341,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 共享熔断：Redis key/状态、双实例共享、探针租约、fail-open（第 2.30 部分）通过
 - [ ] 有界 shutdown：总预算、generation 强制取消、任务置 failed、无在途任务快速退出（第 2.31 部分）通过
 - [ ] 周期回收互斥：两路 cycle 单执行、pg_locks 持锁/释放、锁异常 fail-open（第 2.32 部分）通过
+- [ ] NATS 事件总线：主题映射、双 worker 单消费、离线补投、失败重投、/ready event_bus（第 2.33 部分）通过
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过

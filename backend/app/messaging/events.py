@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -34,3 +35,19 @@ class Event:
             "trace_id": self.trace_id,
             "payload": self.payload,
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Event:
+        trace_id = data.get("trace_id")
+        return cls(
+            event_id=UUID(str(data["event_id"])),
+            event_type=str(data["event_type"]),
+            aggregate_type=str(data["aggregate_type"]),
+            aggregate_id=UUID(str(data["aggregate_id"])),
+            tenant_id=UUID(str(data["tenant_id"])),
+            user_id=UUID(str(data["user_id"])),
+            version=int(data["version"]),
+            occurred_at=datetime.fromisoformat(str(data["occurred_at"])),
+            trace_id=None if trace_id is None else str(trace_id),
+            payload=dict(data["payload"]),
+        )
