@@ -128,6 +128,14 @@ class Settings(BaseSettings):
     search_cache_error_ttl_seconds: int = Field(default=60, gt=0)
     search_sources_path: Path = ROOT_DIR / "config" / "registry" / "search_sources.yaml"
 
+    # Deep research (LangGraph query planning + reflection)
+    research_deep_enabled: bool = True
+    research_deep_max_queries: int = Field(default=4, ge=1, le=8)
+    research_deep_max_rounds: int = Field(default=2, ge=1, le=3)
+    research_deep_max_results: int = Field(default=20, ge=1, le=50)
+    research_deep_llm_max_tokens: int = Field(default=1024, ge=64, le=2048)
+    research_deep_timeout_seconds: float = Field(default=90.0, gt=0)
+
     # Generation / SSE
     generation_max_concurrent: int = 2
     sse_ping_seconds: float = 15.0

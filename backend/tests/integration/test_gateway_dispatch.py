@@ -59,6 +59,26 @@ async def test_dispatch_research_stream_and_audit(env, create_user, login):
     assert audits[-1].meta["mode"] == "stream"
 
 
+async def test_dispatch_research_deep_passes_depth(env, create_user, login):
+    await create_user("dispatch_deep")
+    headers = await _headers(login, "dispatch_deep")
+
+    response = await _dispatch(
+        env,
+        headers,
+        input="帮我调研 2026 AI Agent 趋势",
+        payload={"depth": "deep"},
+    )
+    assert response.status_code == 200, response.text
+    frames = parse_sse(response.text)
+    done = frames[-1][1]
+    assert frames[-1][0] == "done"
+
+    task = await env.client.get(f"/api/v1/tasks/{done['task_id']}", headers=headers)
+    assert task.status_code == 200, task.text
+    assert task.json()["input"]["depth"] == "deep"
+
+
 async def test_dispatch_research_async_completes(env, create_user, login):
     await create_user("dispatch_async")
     headers = await _headers(login, "dispatch_async")

@@ -84,6 +84,7 @@ export const researchFormSchema = z.object({
     .max(2000, "主题不能超过 2000 个字符"),
   model: z.string().trim().optional(),
   useSearch: z.boolean(),
+  depth: z.enum(["standard", "deep"]),
 });
 
 export const copywritingFormSchema = z.object({

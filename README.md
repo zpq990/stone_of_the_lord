@@ -1,8 +1,8 @@
 # Stone Agent
 
-多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；跨 worker 编排取消；Redis 并发槽租约；SSE 跨 worker token 回放；Redis 共享熔断；有界 shutdown；周期回收 advisory lock 互斥；NATS JetStream 事件总线（可选））**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，编排 owner 能识别其他 worker 写入的取消终态并回收本地子视频（默认仍单 worker）；生成 token 已写入 Redis Stream，任意 worker 可按 `after`/`Last-Event-ID` 回放并接管 SSE 连接；周期回收已用 PostgreSQL 事务级 advisory lock 保证每轮单 worker 执行；事件总线可选 NATS JetStream（多 worker 共享 durable consumer）；LangGraph 在后续阶段。
+多系统 Agent 交互系统。当前处于 **M1 + Web UI + pgvector RAG + 全量网关 Pipeline + 视频子 Agent + 数据 → 视频跨 Agent 编排 + NL 销售执行 + 多子流聚合 / 自动多意图建议 / aggregate 按意图拆分输入（含取消/重试/自动重试、检索索引与素材库复用；字幕精确时间戳 / AI 分镜 / 素材语义挑选 / Pillow 生成式数据卡片；搜索 Tool 抽象与按用户 Redis 缓存；任务所有权与租约；跨 worker 编排取消；Redis 并发槽租约；SSE 跨 worker token 回放；Redis 共享熔断；有界 shutdown；周期回收 advisory lock 互斥；NATS JetStream 事件总线（可选））**：M0 后端 + CLI 闭环之上，接入**调研 / 文案 Agent**（SSE 逐 token 流式）、**视频 Agent**（图片 + 可选配音/TTS → 口播脚本 → ffmpeg 异步合成 MP4，可选字幕烧录、TTS 句级时间戳、AI 分镜与素材库语义挑选）、**跨 Agent 编排**（销售客户/拜访数据 → 视频脚本 → 成片，或直接生成竖屏数据卡片）与**自然语言销售执行**（一句话查询客户/创建名片/拜访/记录，确认后落库），OpenCode Go、SearXNG 适配与 **pgvector 统一检索/历史 RAG**；Web UI 已覆盖**全局 Agent、销售 Agent、调研 Agent、文案 Agent、视频、客户数据生成**，以及账号 / API Key 管理。网关规则未命中支持 **LLM 兜底**，并提供统一入口 `POST /api/v1/gateway/dispatch`（单意图 + `aggregate` 多子流、sync/stream/async、按 intent 熔断与审计）；内部**关键词/向量/混合检索**、任务**状态 SSE**、Cookie 端点 **Origin 校验**与**日志脱敏**均已落地。搜索已封装为与 LangChain `BaseTool` 同形状的 `SearchTool`，并按 tenant/user 缓存结果；任务表已具备 owner/lease/heartbeat 与终态 fencing，编排 owner 能识别其他 worker 写入的取消终态并回收本地子视频（默认仍单 worker）；生成 token 已写入 Redis Stream，任意 worker 可按 `after`/`Last-Event-ID` 回放并接管 SSE 连接；周期回收已用 PostgreSQL 事务级 advisory lock 保证每轮单 worker 执行；事件总线可选 NATS JetStream（多 worker 共享 durable consumer）；research 已落地首个 LangGraph 深度调研图（查询规划 → 并行搜索 → 反思补查），跨 Agent LangGraph 编排仍后置。
 
-设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.30）。风险与已知问题：`docs/风险与已知问题.md`。
+设计与契约：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.31）。风险与已知问题：`docs/风险与已知问题.md`。
 
 ## 目录
 
@@ -162,6 +162,12 @@ curl -N -X POST http://127.0.0.1:9560/api/v1/agents/research \
   -d '{"topic":"2026 年 AI Agent 行业趋势","model":"llm/deepseek-v4-pro"}'
 # 预期：event: meta -> event: token ... -> event: done {result_id}
 
+# 深度调研：LangGraph 规划多查询 -> 并行搜索 -> 反思补查（需开启搜索）
+curl -N -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"2026 年 AI Agent 行业趋势","depth":"deep"}'
+# 预期同上；规划/反思失败时回退为标准单查询，超时 90s 后回退
+
 # 断连/换 worker 后回放：after 为上一帧的 id；也可用 Last-Event-ID 头
 curl -N "http://127.0.0.1:9560/api/v1/stream/<task_id>?after=<stream_id>" \
   -H "Authorization: Bearer $TOKEN"
@@ -175,6 +181,7 @@ curl -s http://127.0.0.1:9560/api/v1/tasks/<task_id> -H "Authorization: Bearer $
 - 回放有保留期：默认 1 小时、最多 20000 帧（`STONE_TASK_STREAM_*`）；过期或超长后回退为任务状态流（只有 `done/result_id`，无 token）。aggregate 聚合流没有父任务 id，断连后仍通过子任务 id 找回。
 - **没有 LLM key** 时可用 `STONE_LLM_PROVIDER=mock` 验证完整链路。
 - `STONE_LLM_DEFAULT_MODEL` 可写别名（`llm/deepseek-v4-pro`）或真实模型名（`deepseek-v4-pro`），两种都支持。
+- **深度调研（v1.31）**：`depth=deep` 在 `prepare` 阶段运行 LangGraph（规划最多 4 个查询 → 并行搜索 → 最多 1 次反思补查），复用现有任务、租约、并发槽、SSE 与搜索缓存；默认 90s 超时，规划/反思/整图失败会回退为标准单查询。`depth` 默认 `standard`；deep 必须 `useSearch=true`，否则 400 `deep_research_requires_search`；`STONE_RESEARCH_DEEP_ENABLED=false` 时 400 `deep_research_disabled`。参数见 `STONE_RESEARCH_DEEP_MAX_QUERIES/MAX_ROUNDS/MAX_RESULTS/LLM_MAX_TOKENS/TIMEOUT_SECONDS`；无 checkpoint/断点续跑，跨 Agent LangGraph 编排仍后置。
 - **没有 SearXNG** 时保持 `STONE_SEARCH_PROVIDER=searxng` 会自动降级；也可显式设为 `none`（`mock` 仅测试），降级状态在 `done.search_degraded` 标注。
 - `purpose` 最长 64 字符（与数据库一致）。
 - 每用户并发生成上限默认 2，超出返回 429。

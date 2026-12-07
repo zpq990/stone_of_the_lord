@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.30（NATS JetStream 事件总线可选后端：`events.{domain}.{entity}.{action}.v1`、durable pull consumer、at-least-once 与失败重投；默认仍 inprocess；无迁移/API/前端变化）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线已落地**；默认仍单 worker，aggregate 流级接管与 LangGraph 后置
+> 版本：v1.31（research 深度调研图：LangGraph 查询规划 → 并行搜索 → 反思补查；复用现有任务/SSE/落库/搜索缓存，超时或异常回退标准搜索；无迁移，OpenAPI/前端仅新增 `depth`）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图（LangGraph）已落地**；默认仍单 worker，aggregate 流级接管与跨 Agent LangGraph 编排后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -20,7 +20,7 @@
 | LLM 密钥纳管 | 引入 LiteLLM（LLM Gateway），一期即用 |
 | 调研/文案输出 | SSE 流式（逐 token） |
 | 写路径一致性 | **方案 A：CRUD 同步写 + 生成异步回传**（事件仅做衍生/通知） |
-| M0 基础设施 | **精简**：进程内事件总线 + PG/Redis/MinIO；NATS/LangGraph/可观测栈后置 |
+| M0 基础设施 | **精简**：进程内事件总线 + PG/Redis/MinIO；NATS 已提供可选后端，research 已引入首个 LangGraph 图；跨 Agent LangGraph/可观测栈后置 |
 | 业务数据读取 | 一期提供逐实体列表/详情/分页 |
 | 账号能力 | 管理员建号 + 登录 + 改密（不做注册/找回） |
 | 事件总线 | M0 进程内 EventBus（接口可替换），M2 换 NATS |
@@ -102,7 +102,7 @@
 | Web 前端 | **Next.js 14+ / React 18** | 优美 UI 的最佳载体，SSR + 组件生态 |
 | UI 设计系统 | **Tailwind CSS + shadcn/ui** | 出活快且观感统一，社区公认高质感 |
 | 后端框架 | **FastAPI** | 异步原生，适配 LLM/HTTP/DB 的 I/O 密集负载 |
-| Agent 编排 | **LangGraph**（M1+ 引入；M0 单 Agent 不需要） | 图式编排、流式输出、checkpoint 持久化 |
+| Agent 编排 | **LangGraph**（v1.31 research 深研图已引入；跨 Agent 图与 checkpoint 后置） | 图式编排、流式输出、checkpoint 持久化 |
 | LLM 网关 | **LiteLLM** | 统一纳管多 provider key、模型路由、fallback、配额（见 §9） |
 | 搜索 | **SearXNG（Docker 自建）** | 聚合 Google/Bing/DuckDuckGo，JSON 输出，零 API 额度 |
 | ORM | **SQLAlchemy 2.0 (async)** + Alembic | 成熟稳定 |
@@ -731,6 +731,8 @@ pgvector 索引更新 / 其它 Agent 响应 / 审计
 | **输出/回传** | `research_report` → 流结束后同步写入数据底层（`done` 前完成），发布事件用于索引 |
 | **读依赖** | 数据底层（历史数据做 RAG）+ 网络搜索工具 |
 | **LLM 用法** | 检索增强生成（RAG）、多源信息整合、结论归纳 |
+| **深度调研（v1.31）** | `depth=deep` 时在 `prepare` 内运行 LangGraph：LLM 规划 1–`max_queries` 个查询（默认最多 4）→ 并发 `SearchTool` → 最多一次反思补查（总搜索轮数默认 2）→ 结果按 URL 去重、最多 20 条；最终报告仍由 `GenerationRunner` 生成。规划/反思失败局部降级，整图 90s 超时回退标准单查询；deep 必须开启搜索。 |
+| **范围边界** | 不改任务/SSE/落库/租约/并发槽；无 checkpoint/断点续跑；不做跨 Agent 编排；多查询搜索缓存只在全部查询命中时报告 `search_cache_hit=true`。 |
 
 ### 7.4 文案编写 Agent
 
@@ -766,12 +768,13 @@ pgvector 索引更新 / 其它 Agent 响应 / 审计
 - **事件驱动**：业务落库后发布领域事件，仅用于衍生数据与通知（可丢、可重放）。
 - **流式推送**：LLM token 流、视频任务进度，经网关 SSE/WebSocket 推给前端/CLI。
 
-### 8.2 编排模型（v1.9 进程内两步骤引擎；LangGraph 后置）
+### 8.2 编排模型（v1.9 进程内两步骤引擎；v1.31 research 深研图；跨 Agent LangGraph 后置）
 - 简单任务：网关直接路由到单 Agent。
 - 复杂任务（跨 Agent 协作，如"用销售数据做一段口播视频"）：
   1. 网关识别意图 → 交给 `OrchestrationService`。
   2. 创建 `orchestration_run` 与两步 `orchestration_step`：`collect`（取数 + 快照，创建请求内同步完成）→ `video`（调用 `VideoService.create_job`，注入 `data_context`，异步轮询子任务）。
-  3. 进度聚合、失败归因、父任务 `agent_task` 与 `/stream` 可见；**不引入 LangGraph/checkpoint/自动重试**，默认单 worker 进程内 runner，启动/周期回收按租约置 failed。
+  3. 进度聚合、失败归因、父任务 `agent_task` 与 `/stream` 可见；**不引入跨 Agent LangGraph/checkpoint/自动重试**，默认单 worker 进程内 runner，启动/周期回收按租约置 failed。
+- v1.31 首个 LangGraph 图限制在 research 的 `prepare` 内部（查询规划 → 并行搜索 → 反思补查），不接管任务生命周期；orchestration 仍为上述两步 runner。
 
 ### 8.3 Agent 调用协议约定
 - **幂等**：写操作支持 `Idempotency-Key` 请求头；Redis 保存 24h，重复请求返回原响应（见 §13.5）。
@@ -2066,9 +2069,10 @@ stone-agent/
 2.16 **v1.28 有界 shutdown ✅ 已完成（2026-12-07）**：lifespan 关闭使用 `ShutdownBudget`（`STONE_SHUTDOWN_TIMEOUT_SECONDS`，默认 10s）；generation 先自然收尾再强制取消，pipeline/video/orchestration、心跳、event bus、Redis/engine 关闭均有界；新增 `GenerationRunner.shutdown()` 与三个 runner 的 `_shutting_down` 门禁；超时放弃任务保留强引用并消费迟到异常。无迁移/OpenAPI/前端变化。
 2.17 **v1.29 周期回收 advisory lock 互斥 ✅ 已完成（2026-12-07）**：启动回收与每轮 `task_reconcile_loop` 先取 `pg_try_advisory_xact_lock`（key `0x53544F4E`），只有一个 worker 执行三个 reconciler；锁随事务结束释放，锁事务内关闭 `idle_in_transaction_session_timeout`；循环加 ±20% 抖动；取锁异常 fail-open。无迁移/API/前端变化。
 2.18 **v1.30 NATS JetStream 事件总线 ✅ 已完成（2026-12-07）**：新增可选 `NatsEventBus` 与 `STONE_EVENT_BUS_BACKEND`；主题映射 `events.{domain}.{entity}.{action}.v1`，durable pull consumer 多 worker 竞争消费，`Nats-Msg-Id` 去重、失败 `nak`/`max_deliver` 后 `term`；`/ready` 增加 `event_bus`。默认 inprocess，无迁移/API/前端变化。
-3. **M2 ⏳ 未开始**：引入 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
+2.19 **v1.31 research 深度调研图（LangGraph）✅ 已完成（2026-12-07）**：`ResearchRequest.depth=standard|deep`，deep 在 `prepare` 内运行 LangGraph（查询规划 → 并行搜索 → 反思补查），复用 `GenerationRunner`/任务租约/并发槽/SSE/落库/搜索缓存；结果按 URL 去重并限流，规划/反思失败局部降级，整图超时回退标准搜索；gateway 透传 `depth`，Web 调研表单增加“深度调研”。无迁移。
+3. **M2 ⏳ 部分开始**：research 深研图已引入 LangGraph；跨 Agent LangGraph 编排、OpenTelemetry 可观测栈、多实例水平扩展仍后置。
 
-> 当前下一步：LangGraph 编排（NATS 事件总线已落地；多 worker P0 仅剩 aggregate 聚合流级接管与独立取消传播）。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：aggregate 聚合流级接管 / 独立取消传播；LangGraph checkpoint 与跨 Agent 图按需评估。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2140,9 +2144,20 @@ stone-agent/
 
 > **v1.30 NATS 事件总线验收记录（2026-12-07）**：新增 `NatsEventBus`（`backend/app/messaging/nats_bus.py`）、主题映射 `subjects.py`、工厂与 `STONE_EVENT_BUS_BACKEND`；JetStream stream `STONE_EVENTS`（`events.>`、file storage、保留 24h），每个订阅过滤一个 durable pull consumer，`Nats-Msg-Id=event_id`、显式 ack、失败 `nak`、`max_deliver` 后 `term`、event_id LRU 去重；`Event.from_dict`、`EventBus.start/ready`；`main.py` 仅在有索引能力时订阅并启动总线，`/ready` 增加 `event_bus`。验证：全仓 pytest **439 passed, 4 skipped**（NATS 集成用例在未设置 `STONE_TEST_NATS_URL` 时跳过；新增 25 个单元/集成用例）；ruff check/format、mypy 169 files、import-linter、alembic check、OpenAPI 快照全绿，无迁移/契约/前端变化。真实本地 `nats-server 2.15.3 -js`：4 个 NATS 集成用例全通过（双 worker 单消费、离线补投、失败重投、close 停止 consumer）；uvicorn `STONE_EVENT_BUS_BACKEND=nats` 冒烟 `/ready` 四项全绿，JetStream 中可见 `STONE_EVENTS` 与 durable consumer；停 NATS 后 `/ready` 变 503、`event_bus=false`，重启后恢复 200。未覆盖：真实多进程长跑、NATS 集群/主从、DLQ、指标、超大 payload 与滚动升级 consumer 配置。
 
+> **v1.31 深度调研图验收记录（2026-12-07）**：新增 `ResearchRequest.depth`（standard/deep）、`backend/app/agents/research/graph.py`（LangGraph `START→plan→search→reflect→search|END`）、`prompts.build_plan_messages/build_reflect_messages`、`common/json_extract.py`；deep 在 `prepare` 中规划最多 4 查询、并行搜索、最多一次反思补查，URL 去重/最多 20 条，90s 超时或图异常回退标准单查询；`generation` 任务 input 记录 depth；gateway `payload.depth` 透传；Web 增加“深度调研”开关（自动开启搜索）。验证：全仓 pytest **460 passed, 4 skipped**（NATS 未配置跳过；新增 15 个图/解析单测 + 5 个 research 集成 + 1 个 gateway 透传用例）；ruff check/format、mypy 171 files、import-linter、alembic check 全绿；OpenAPI/前端类型仅新增 `depth`；前端 lint/typecheck/Vitest **124 passed**/build 全绿。mock LLM + mock search + 真实 DB/Redis uvicorn 冒烟：`depth=deep` SSE meta→token→done、任务 completed、`agent_task.input.depth="deep"`；标准请求回归 completed；`depth=deep&useSearch=false` 返回 400 `deep_research_requires_search`。未覆盖：真实 LLM 的多轮规划质量与空输出（mock 下规划回退 topic）、真实 SearXNG（本机无 Docker）、无 checkpoint/断点续跑与进度事件。
+
 ---
 
 ## 22. 变更记录
+
+### v1.31（2026-12-07，research 深度调研图）
+
+- **接口**：`ResearchRequest.depth: "standard" | "deep"`（默认 standard）；deep 必须 `useSearch=true`；`STONE_RESEARCH_DEEP_ENABLED=false` 时 deep 返回 400 `deep_research_disabled`，未开搜索返回 400 `deep_research_requires_search`。gateway `payload.depth` 透传，任务 `input.depth` 记录模式。
+- **图**：新增 `backend/app/agents/research/graph.py`，`StateGraph` 边 `START→plan→search→reflect→(search|END)`；plan 生成 1–`STONE_RESEARCH_DEEP_MAX_QUERIES` 个查询，search 并行调用 `SearchTool`（每查询 `search_limit`），reflect 在未达 `MAX_ROUNDS`/`MAX_RESULTS` 时生成补查查询并过滤已用查询；结果按 URL 去重、最多 `MAX_RESULTS` 条。无 checkpointer，图只存在于 `prepare` 调用内。
+- **降级**：plan/reflect JSON 解析失败或 LLM 异常局部降级；单查询失败跳过并标记 `search_degraded`；整图 `STONE_RESEARCH_DEEP_TIMEOUT_SECONDS` 超时或异常时回退标准单查询搜索；`search_cache_hit` 仅在全部查询命中时为 true。
+- **复用**：最终报告仍由 `GenerationRunner` 流式生成并落库；任务、租约、并发槽、SSE 回放、历史 RAG、citations/sources 不变；`persist` 不新增字段。
+- **配置/前端**：`STONE_RESEARCH_DEEP_ENABLED/MAX_QUERIES/MAX_ROUNDS/MAX_RESULTS/LLM_MAX_TOKENS/TIMEOUT_SECONDS`；Web 调研表单增加“深度调研”开关，勾选时自动开启搜索、取消搜索时自动回到 standard；OpenAPI 与前端类型新增 `depth`。
+- **范围**：无数据库迁移、无新任务类型、无 SSE 协议变化；不引入 checkpoint/断点续跑、跨 Agent LangGraph 编排、aggregate 流级接管；默认仍单 worker。残余见 `docs/风险与已知问题.md`。
 
 ### v1.30（2026-12-07，NATS JetStream 事件总线可选后端）
 
@@ -2421,4 +2436,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.30）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线已实现并验收，下一步为 LangGraph 编排与 aggregate 聚合流级接管。风险与已知问题见 `docs/风险与已知问题.md`。*
+*本文档为整合版架构与详细设计稿（v1.31）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图已实现并验收，下一步为 aggregate 聚合流级接管与按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`。*

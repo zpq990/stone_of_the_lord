@@ -33,7 +33,7 @@ export function ResearchGenerationPanel() {
     formState: { errors },
   } = useForm<ResearchFormValues>({
     resolver: zodResolver(researchFormSchema),
-    defaultValues: { topic: "", model: "", useSearch: true },
+    defaultValues: { topic: "", model: "", useSearch: true, depth: "standard" },
   });
 
   const model = useWatch({ control, name: "model", defaultValue: "" });
@@ -42,12 +42,18 @@ export function ResearchGenerationPanel() {
     name: "useSearch",
     defaultValue: true,
   });
+  const depth = useWatch({
+    control,
+    name: "depth",
+    defaultValue: "standard",
+  });
 
   function onSubmit(values: ResearchFormValues) {
     void generation.start({
       topic: values.topic.trim(),
       model: values.model || undefined,
       useSearch: values.useSearch,
+      depth: values.depth,
     });
   }
 
@@ -110,21 +116,47 @@ export function ResearchGenerationPanel() {
               </div>
 
               <div className="flex items-end pb-1">
-                <div className="flex items-center gap-2">
-                  <Checkbox
-                    id="useSearch"
-                    checked={useSearch}
-                    disabled={busy}
-                    onCheckedChange={(checked) =>
-                      setValue("useSearch", Boolean(checked))
-                    }
-                  />
-                  <Label htmlFor="useSearch" className="text-sm font-normal">
-                    使用搜索增强
-                  </Label>
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      id="useSearch"
+                      checked={useSearch}
+                      disabled={busy}
+                      onCheckedChange={(checked) => {
+                        const next = Boolean(checked);
+                        setValue("useSearch", next);
+                        if (!next) setValue("depth", "standard");
+                      }}
+                    />
+                    <Label htmlFor="useSearch" className="text-sm font-normal">
+                      使用搜索增强
+                    </Label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Checkbox
+                      id="deepResearch"
+                      checked={depth === "deep"}
+                      disabled={busy}
+                      onCheckedChange={(checked) => {
+                        const next = Boolean(checked);
+                        setValue("depth", next ? "deep" : "standard");
+                        if (next) setValue("useSearch", true);
+                      }}
+                    />
+                    <Label
+                      htmlFor="deepResearch"
+                      className="text-sm font-normal"
+                    >
+                      深度调研
+                    </Label>
+                  </div>
                 </div>
               </div>
             </div>
+
+            <p className="text-xs text-muted-foreground">
+              深度调研会进行多轮检索与反思，耗时更长，并自动开启搜索增强。
+            </p>
 
             <Button type="submit" disabled={busy}>
               {busy ? (

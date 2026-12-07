@@ -1956,6 +1956,15 @@
       },
       "ResearchRequest": {
         "properties": {
+          "depth": {
+            "default": "standard",
+            "enum": [
+              "standard",
+              "deep"
+            ],
+            "title": "Depth",
+            "type": "string"
+          },
           "model": {
             "anyOf": [
               {

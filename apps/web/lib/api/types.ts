@@ -1445,6 +1445,12 @@ export interface components {
         };
         /** ResearchRequest */
         ResearchRequest: {
+            /**
+             * Depth
+             * @default standard
+             * @enum {string}
+             */
+            depth: "standard" | "deep";
             /** Model */
             model?: string | null;
             /** Topic */

@@ -893,6 +893,7 @@ class GatewayPipeline:
                 topic=payload.get("topic", request.input),
                 model=payload.get("model"),
                 use_search=payload.get("useSearch", payload.get("use_search", True)),
+                depth=payload.get("depth") or "standard",
             )
         except PydanticValidationError as exc:
             raise ValidationError(

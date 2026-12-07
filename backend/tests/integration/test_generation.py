@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from uuid import UUID
@@ -8,6 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app.agents.generation import GenerationRunner, GenerationSpec
+from app.agents.research.graph import DeepResearchGraph
 from app.common.errors import RateLimited, UpstreamError
 from app.common.principal import Principal
 from app.data_layer.models.generation import AgentTask
@@ -101,6 +103,116 @@ async def test_research_sse_persists_and_lists(env, create_user, login):
         )
     assert task is not None and task.status == "completed"
     assert event_count is not None
+
+
+async def test_research_deep_mode_streams_and_records_depth(env, create_user, login):
+    await create_user("deep")
+    token = (await login("deep"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers=headers,
+        json={"topic": "2026 AI Agent 趋势", "depth": "deep"},
+    )
+    assert response.status_code == 200, response.text
+
+    frames = parse_sse(response.text)
+    events = [event for event, _ in frames]
+    assert events[0] == "meta"
+    assert "token" in events
+    assert events[-1] == "done"
+    done = frames[-1][1]
+
+    fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["citations"]
+
+    async with env.session_factory() as session:
+        task = await session.scalar(select(AgentTask).where(AgentTask.id == UUID(done["task_id"])))
+    assert task is not None and task.status == "completed"
+    assert task.input["depth"] == "deep"
+
+
+async def test_research_deep_requires_search(env, create_user, login):
+    await create_user("deep-nosearch")
+    token = (await login("deep-nosearch"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers=headers,
+        json={"topic": "2026 AI Agent 趋势", "depth": "deep", "useSearch": False},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "deep_research_requires_search"
+
+
+async def test_research_deep_disabled_returns_400(env, create_user, login, monkeypatch):
+    await create_user("deep-disabled")
+    token = (await login("deep-disabled"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setattr(env.app.state.settings, "research_deep_enabled", False)
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers=headers,
+        json={"topic": "2026 AI Agent 趋势", "depth": "deep"},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "deep_research_disabled"
+
+
+async def test_research_deep_falls_back_when_graph_fails(env, create_user, login, monkeypatch):
+    await create_user("deep-fallback")
+    token = (await login("deep-fallback"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    async def boom(self, *args, **kwargs):
+        raise RuntimeError("graph exploded")
+
+    monkeypatch.setattr(DeepResearchGraph, "collect", boom)
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers=headers,
+        json={"topic": "2026 AI Agent 趋势", "depth": "deep"},
+    )
+    assert response.status_code == 200, response.text
+    frames = parse_sse(response.text)
+    assert frames[0][0] == "meta"
+    assert frames[-1][0] == "done"
+    done = frames[-1][1]
+
+    fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert "Mock" in fetched.json()["contentMd"]
+
+
+async def test_research_deep_timeout_falls_back(env, create_user, login, monkeypatch):
+    await create_user("deep-timeout")
+    token = (await login("deep-timeout"))["accessToken"]
+    headers = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setattr(env.app.state.settings, "research_deep_timeout_seconds", 0.05)
+
+    async def slow(self, *args, **kwargs):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(DeepResearchGraph, "collect", slow)
+
+    response = await env.client.post(
+        "/api/v1/agents/research",
+        headers=headers,
+        json={"topic": "2026 AI Agent 趋势", "depth": "deep"},
+    )
+    assert response.status_code == 200, response.text
+    frames = parse_sse(response.text)
+    assert frames[-1][0] == "done"
+    done = frames[-1][1]
+
+    fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert "Mock" in fetched.json()["contentMd"]
 
 
 async def test_copywriting_sse_persists(env, create_user, login):

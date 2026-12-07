@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.30）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**。
-- **尚未实现**：LangGraph 编排、aggregate 聚合流级接管、执行级恢复；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.31）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**。
+- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、aggregate 聚合流级接管、执行级恢复；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -1212,6 +1212,49 @@ cd .. && STONE_TEST_NATS_URL=nats://127.0.0.1:9565 uv run pytest -q
 - 行为：`events.{domain}.{entity}.{action}.v1`；`Nats-Msg-Id=event_id`；durable pull consumer 跨 worker 竞争消费；失败 `nak`，达到 `max_deliver` 后 `term`；无索引能力的 worker 不订阅。
 - 边界：commit→publish 崩溃窗口、at-least-once 重复、跨 worker 顺序不保证、1MB payload 上限、无 DLQ/指标、单 NATS 未验证集群、滚动升级 consumer 配置；详见 `docs/风险与已知问题.md` §2.5。
 
+### 2.34 research 深度调研图（v1.31）
+
+> 前置：真实 PostgreSQL/Redis；可只用 mock LLM/search。deep 必须开启搜索。
+
+```bash
+# 1. 图与解析单测
+cd backend
+uv run pytest tests/unit/test_research_graph.py -q
+# 预期：15 passed（规划/反思 JSON、并行搜索、去重/上限、缓存命中、全部/部分失败）
+
+# 2. research 深研集成（需测试库）
+uv run pytest tests/integration/test_generation.py -k research_deep -q
+# 预期：5 passed（deep 完成并记录 input.depth、requires_search 400、disabled 400、图异常回退、超时回退）
+
+# 3. 应用冒烟（mock LLM/search，真实 DB/Redis）
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=mock \
+  uv run uvicorn app.main:app --port 9560 --workers 1
+# 登录后：
+curl -N -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"2026 AI Agent 趋势","depth":"deep"}'
+# 预期：meta -> token... -> done；GET /api/v1/tasks/<task_id> 的 input.depth="deep" 且 completed
+curl -s -X POST http://127.0.0.1:9560/api/v1/agents/research \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"topic":"x","depth":"deep","useSearch":false}'
+# 预期：400，code=deep_research_requires_search
+# STONE_RESEARCH_DEEP_ENABLED=false 重启后同请求 → 400 deep_research_disabled
+# 不带 depth 的标准请求 → completed，input.depth="standard"
+
+# 4. 全量门禁
+cd ..
+uv run pytest -q
+# 预期：460 passed, 4 skipped（未设置 STONE_TEST_NATS_URL 时 NATS 用例跳过）
+uv run ruff check backend apps/cli && uv run ruff format --check backend apps/cli
+uv run mypy backend/app apps/cli/stone_cli
+uv run lint-imports
+cd backend && uv run alembic check
+```
+
+- 配置：`STONE_RESEARCH_DEEP_ENABLED`（默认 true）、`MAX_QUERIES=4`、`MAX_ROUNDS=2`、`MAX_RESULTS=20`、`LLM_MAX_TOKENS=1024`、`TIMEOUT_SECONDS=90`。
+- 行为：`depth=deep` 时 `prepare` 内运行 LangGraph（plan → 并行 search → reflect → 可选再 search）；URL 精确去重、跳过空 URL、最多 20 条；`search_cache_hit` 仅全部查询命中时为 true；整图超时/异常回退标准单查询。
+- 边界：无 checkpoint/断点续跑、无深研进度帧/指标、超时/异常回退对用户不可见、真实 LLM 规划质量未评估；详见 `docs/风险与已知问题.md` §5。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1342,6 +1385,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 有界 shutdown：总预算、generation 强制取消、任务置 failed、无在途任务快速退出（第 2.31 部分）通过
 - [ ] 周期回收互斥：两路 cycle 单执行、pg_locks 持锁/释放、锁异常 fail-open（第 2.32 部分）通过
 - [ ] NATS 事件总线：主题映射、双 worker 单消费、离线补投、失败重投、/ready event_bus（第 2.33 部分）通过
+- [ ] research 深度调研图：deep SSE 完成/input.depth、两个 400、图异常回退、标准回归（第 2.34 部分）通过
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field
@@ -15,6 +15,7 @@ class ResearchRequest(CamelModel):
     topic: str = Field(min_length=1, max_length=2000)
     model: str | None = None
     use_search: bool = True
+    depth: Literal["standard", "deep"] = "standard"
 
 
 class ResearchReportOut(CamelModel):

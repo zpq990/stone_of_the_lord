@@ -9,8 +9,12 @@ import {
 describe("researchFormSchema", () => {
   it("requires a topic", () => {
     expect(
-      researchFormSchema.safeParse({ topic: "  ", model: "", useSearch: true })
-        .success,
+      researchFormSchema.safeParse({
+        topic: "  ",
+        model: "",
+        useSearch: true,
+        depth: "standard",
+      }).success,
     ).toBe(false);
   });
 
@@ -20,8 +24,41 @@ describe("researchFormSchema", () => {
         topic: "2026 年 AI Agent 趋势",
         model: "",
         useSearch: true,
+        depth: "standard",
       }).success,
     ).toBe(true);
+  });
+
+  it("accepts deep research", () => {
+    expect(
+      researchFormSchema.safeParse({
+        topic: "2026 年 AI Agent 趋势",
+        model: "",
+        useSearch: true,
+        depth: "deep",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects an unknown depth", () => {
+    expect(
+      researchFormSchema.safeParse({
+        topic: "2026 年 AI Agent 趋势",
+        model: "",
+        useSearch: true,
+        depth: "turbo",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires depth", () => {
+    expect(
+      researchFormSchema.safeParse({
+        topic: "2026 年 AI Agent 趋势",
+        model: "",
+        useSearch: true,
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects a topic over 2000 chars", () => {
@@ -30,6 +67,7 @@ describe("researchFormSchema", () => {
         topic: "a".repeat(2001),
         model: "",
         useSearch: true,
+        depth: "standard",
       }).success,
     ).toBe(false);
   });
