@@ -48,6 +48,7 @@ def settings(tmp_path) -> Settings:
             "storage_backend": "local",
             "local_storage_dir": tmp_path / "objects",
             "gateway_llm_fallback_enabled": False,
+            "gateway_breaker_backend": "memory",
             "embedding_provider": "hash",
             "embedding_dimension": 512,
             "retrieval_enabled": True,

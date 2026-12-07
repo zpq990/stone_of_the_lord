@@ -71,6 +71,7 @@ from app.common.lease import lease_fields
 from app.common.media import MIME_TO_EXT
 from app.common.pagination import PageParams
 from app.common.principal import Principal
+from app.common.shutdown import cancel_tasks
 from app.core.clock import Clock
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
@@ -114,6 +115,7 @@ class VideoJobRunner:
         self._tasks: set[asyncio.Task[None]] = set()
         self._job_tasks: dict[UUID, asyncio.Task[None]] = {}
         self._job_slots: dict[UUID, GenerationSlot] = {}
+        self._shutting_down = False
 
     @property
     def available(self) -> bool:
@@ -148,6 +150,11 @@ class VideoJobRunner:
         image_source: Literal["library", "generate"] = "library",
         card_data: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self._shutting_down:
+            raise ServiceUnavailable(
+                "Application is shutting down",
+                details={"reason": "shutting_down"},
+            )
         generate_cards = image_source == "generate"
         card_plan = self._build_cards(brief, card_data) if generate_cards else None
         slot = await acquire_generation_slot(
@@ -157,6 +164,12 @@ class VideoJobRunner:
             ttl_seconds=self.settings.slot_lease_ttl_seconds,
             heartbeat=self.slot_heartbeat,
         )
+        if self._shutting_down:
+            await slot.release()
+            raise ServiceUnavailable(
+                "Application is shutting down",
+                details={"reason": "shutting_down"},
+            )
         task: dict[str, Any] | None = None
         target = min(self.settings.video_auto_material_target, self.settings.video_max_images)
         pending_selection = (
@@ -1162,12 +1175,10 @@ class VideoJobRunner:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
-    async def shutdown(self) -> None:
-        tasks = list(self._tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    async def shutdown(self, *, timeout_seconds: float | None = None) -> None:
+        self._shutting_down = True
+        tasks = set(self._tasks)
+        await cancel_tasks("video runner", tasks, timeout_seconds)
         self._tasks.clear()
 
 

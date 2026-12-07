@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.26）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**。
-- **尚未实现**：aggregate 聚合流级接管、执行级恢复、共享熔断、shutdown 超时、回收 leader election；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.28）；风险与已知问题见 `docs/风险与已知问题.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**。
+- **尚未实现**：aggregate 聚合流级接管、执行级恢复、回收 leader election；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -402,7 +402,7 @@ curl -s -X POST ... -d '{"input":"调研一下","intent":"research","responseMod
 ```
 
 - 审计落库：`SELECT action, meta FROM audit_log WHERE action='gateway.dispatch' ORDER BY created_at DESC LIMIT 3;`，meta 含 intent/layer/mode/agent/status，不含输入原文。
-- 熔断单测：`uv run pytest backend/tests/unit/test_gateway_breaker.py backend/tests/integration/test_gateway_dispatch.py -q`。
+- 熔断单测：`uv run pytest backend/tests/unit/test_gateway_breaker.py backend/tests/unit/test_redis_breaker.py backend/tests/integration/test_gateway_shared_breaker.py backend/tests/integration/test_gateway_dispatch.py -q`；Redis 共享状态与探针租约见 2.30。
 - 真实 HTTP 冒烟失败时，按「三轮熔断」停止盲试，报告现象、已试方法与日志。
 
 ### 2.12 视频子 Agent（异步 ffmpeg）
@@ -958,7 +958,7 @@ psql "$STONE_DATABASE_URL" -c \
 - 自动化：`uv run pytest tests/unit/test_lease.py tests/integration/test_task_leases.py -q`（12 个用例：lease_fields、实例 ID、心跳归属/not_before、三表回收、generation 回收、LeaseLost fencing）。
 - 预期错误码：行存在但 owner/status 不满足 → `409 lease_lost`；行不存在 → `404 not_found`。
 - 配置：`STONE_INSTANCE_ID`（默认 host:pid:random，**多进程必须唯一**）、`STONE_TASK_LEASE_TTL_SECONDS=90`、`STONE_TASK_LEASE_HEARTBEAT_SECONDS=20`、`STONE_TASK_RECONCILE_INTERVAL_SECONDS=30`、`STONE_TASK_MAINTENANCE_ENABLED=true`、`STONE_GENERATION_RECONCILE_ON_STARTUP=true`。
-- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29；aggregate 流级接管、共享熔断仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
+- 边界：默认 `--workers 1`；编排跨 worker 取消已支持（见 2.27），SSE 单任务 token 回放见 2.29，有界 shutdown 见 2.31；aggregate 流级接管仍未实现，详见 `docs/风险与已知问题.md`。真实双 worker 冒烟需在完成这些项后再做。
 
 ### 2.27 编排跨 worker 取消（v1.24）
 
@@ -1071,6 +1071,84 @@ redis-cli TTL task:stream:v1:<task_id>        # 0..3600
 - 自动化：`uv run pytest tests/unit/test_task_stream.py tests/integration/test_task_stream_replay.py tests/integration/test_generation.py tests/integration/test_tasks_stream.py -q`（流 append/read/游标/TTL、回放、非法游标、外部写入者 tail、DB 终态合成、Redis 失败回退、断连后回放）。
 - 配置：`STONE_TASK_STREAM_TTL_SECONDS=3600`、`STONE_TASK_STREAM_MAX_EVENTS=20000`、`STONE_TASK_STREAM_READ_BLOCK_MS=1000`、`STONE_TASK_STREAM_STATUS_CHECK_SECONDS=5`。
 - 边界：只接管读流，不恢复执行；aggregate 聚合流无父任务 id，仍需子任务找回；流超过保留期/MAXLEN 后回退状态流（无 token）；旧 worker 不写流。
+
+### 2.30 Redis 共享熔断（v1.27）
+
+> 前置：真实 Redis；无迁移。默认 `STONE_GATEWAY_BREAKER_BACKEND=redis`；测试 conftest 使用 `memory`。
+
+```bash
+# 0. 无迁移；确认
+cd backend && uv run alembic check
+
+# 1. 自动化（内存状态机 + Redis 双实例共享/并发探针/租约/失败回退 + pipeline 接线 + aggregate 记账）
+uv run pytest tests/unit/test_gateway_breaker.py tests/unit/test_redis_breaker.py \
+  tests/integration/test_gateway_shared_breaker.py \
+  tests/integration/test_gateway_dispatch.py::test_dispatch_breaker_open_returns_503 \
+  tests/integration/test_gateway_aggregate.py::test_aggregate_breaker_open_blocks_before_start \
+  tests/integration/test_gateway_aggregate.py::test_aggregate_upstream_start_failure_records_breaker -q
+
+# 2. 真实 Redis：两个 breaker 共享同一 intent（短 cooldown/lease）
+cd backend && uv run python - <<'PY'
+import asyncio
+from redis.asyncio import Redis
+from app.core.config import get_settings
+from app.orchestration.breaker import RedisCircuitBreaker
+
+async def main():
+    redis = Redis.from_url(get_settings().redis_url, decode_responses=True)
+    key = "gateway:breaker:v1:smoke_v127"
+    await redis.delete(key)
+    a = RedisCircuitBreaker(redis=redis, intent="smoke_v127", failure_threshold=3,
+                            cooldown_seconds=2.0, probe_lease_seconds=5.0)
+    b = RedisCircuitBreaker(redis=redis, intent="smoke_v127", failure_threshold=3,
+                            cooldown_seconds=2.0, probe_lease_seconds=5.0)
+    for _ in range(3):
+        await a.record_failure()
+    print(await redis.hgetall(key), "ttl=", await redis.ttl(key))
+    print(await b.allow())          # (False, ≈2s)
+    await asyncio.sleep(2.1)
+    print(await b.allow())          # (True, 0.0) 唯一探针
+    print(await b.allow())          # (False, ≈5s) 探针租约
+    await b.record_success()
+    print(await redis.exists(key))  # 0
+    await redis.delete(key)
+    await redis.aclose()
+
+asyncio.run(main())
+PY
+# 预期：state=open / failures=3 / ttl=3600；B 在 OPEN 时拒绝；cooldown 后只放行一个探针；
+#       第二次拒绝的 Retry-After≈探针租约；success 后 key 删除。
+```
+
+- 配置：`STONE_GATEWAY_BREAKER_BACKEND=redis`、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS=180`、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS=3600`、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS=0.5`。
+- 边界：Redis 故障/超时/WATCH 冲突耗尽时 fail-open；OPEN 中迟到成功忽略；探针租约到期按失败重新 OPEN；无指标；未在 Redis Cluster/主从切换下验证。
+
+### 2.31 有界 shutdown（v1.28）
+
+> 前置：真实 DB/Redis；无迁移。默认总预算 10s；冒烟可用 `STONE_SHUTDOWN_TIMEOUT_SECONDS=1`。
+
+```bash
+# 0. 无迁移；确认
+cd backend && uv run alembic check
+
+# 1. 自动化（确定性覆盖：注入卡住的 generation producer，断言 2s 内退出并取消）
+uv run pytest tests/unit/test_shutdown.py tests/integration/test_shutdown.py -q
+# 预期：wait_bounded 超时/取消/放弃任务、GenerationRunner shutdown、lifespan 有界退出全部通过
+
+# 2. 正常关闭冒烟（无在途任务应快速退出）
+STONE_SHUTDOWN_TIMEOUT_SECONDS=1 STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+  uv run uvicorn app.main:app --port 9560 --workers 1 --timeout-graceful-shutdown 2
+# 启动后 Ctrl+C；预期：1s 内退出，无 "did not finish" warning
+
+# 3. 在途 generation 冒烟（可选）
+#    启动服务后，用 mock LLM 发起 async research；由于默认 mock 立即完成，
+#    可在调试器中把 app.state.llm_client.delay_seconds 设为 30，
+#    再停止服务。预期：进程在预算内退出；任务 failed / result.error=cancelled。
+```
+
+- 配置：`STONE_SHUTDOWN_TIMEOUT_SECONDS=10`（`0` 表示不等待）；Docker `stop_grace_period` / systemd `TimeoutStopSec` 需明显大于预算；长连接/SSE 配 uvicorn `--timeout-graceful-shutdown`。
+- 顺序：reconcile/warmup → pipeline → orchestration → video → generation（75% 自然收尾后强制取消）→ slot heartbeat → task heartbeat → event bus → Redis → engine。
+- 边界：永久吞掉 `CancelledError` 的任务、`to_thread` 线程、ffprobe/ffmpeg 极端卡死仍可能拖到 Python 退出阶段；被放弃任务的租约在 TTL（90s）后由其他 worker 回收。
 
 ---
 
@@ -1198,6 +1276,8 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 网关 LLM/内部检索/任务状态流/Origin/日志脱敏（第 2.9 部分）通过
 - [ ] pgvector 扩展/索引、统一检索、历史 RAG 引用与编排检索（第 2.10 部分）通过
 - [ ] 网关 Pipeline：stream/async/query/sales/general、video async、scope、熔断（第 2.11 部分）通过
+- [ ] 共享熔断：Redis key/状态、双实例共享、探针租约、fail-open（第 2.30 部分）通过
+- [ ] 有界 shutdown：总预算、generation 强制取消、任务置 failed、无在途任务快速退出（第 2.31 部分）通过
 - [ ] 视频子 Agent：上传/创建/进度/成片 ffprobe/静音/错误路径/重启 reconciliation（第 2.12 部分）通过
 - [ ] 跨 Agent 编排：取数/快照、步骤进度、子视频联动、网关 orchestration、越权/scope、重启 reconciliation（第 2.13 部分）通过
 - [ ] 编排可靠性：取消终止 ffmpeg/释放槽、409/404、失败重试新 run、自动重试影像（第 2.14 部分）通过

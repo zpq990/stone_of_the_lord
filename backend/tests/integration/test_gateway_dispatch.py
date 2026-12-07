@@ -246,7 +246,7 @@ async def test_dispatch_breaker_open_returns_503(env, create_user, login):
     settings = env.app.state.settings
     breaker = env.app.state.gateway_pipeline.breaker_for("research")
     for _ in range(settings.gateway_breaker_failure_threshold):
-        breaker.record_failure()
+        await breaker.record_failure()
     assert breaker.state is BreakerState.OPEN
 
     response = await _dispatch(env, headers, input="调研一下", intent="research")

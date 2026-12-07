@@ -38,6 +38,7 @@ from app.auth.routes import router as auth_router
 from app.auth.service import AuthService
 from app.common.errors import AppError, app_error_handler, error_body, get_trace_id
 from app.common.idempotency import CachedReplay
+from app.common.shutdown import ShutdownBudget, wait_bounded
 from app.common.task_stream import TaskStreamStore
 from app.common.tracing import TraceMiddleware
 from app.core.clock import SystemClock
@@ -263,7 +264,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             classifier=classifier,
             confidence_threshold=settings.gateway_llm_confidence_threshold,
         )
-        gateway_pipeline = GatewayPipeline(settings=settings, router=gateway_router)
+        gateway_pipeline = GatewayPipeline(settings=settings, router=gateway_router, redis=redis)
         try:
             keys = load_keys(settings.jwt_private_key_path, settings.jwt_public_key_path)
             auth_service: AuthService | None = AuthService(
@@ -347,26 +348,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            budget = ShutdownBudget(settings.shutdown_timeout_seconds)
             if reconcile_task is not None:
                 reconcile_task.cancel()
-                await asyncio.gather(reconcile_task, return_exceptions=True)
+                await wait_bounded(
+                    "task reconcile loop",
+                    reconcile_task,
+                    min(1.0, budget.remaining()),
+                )
             if warmup_task is not None:
                 warmup_task.cancel()
-                try:
-                    await warmup_task
-                except asyncio.CancelledError:
-                    pass
-            await gateway_pipeline.shutdown()
-            await orchestration_runner.shutdown()
-            await video_job_runner.shutdown()
-            await generation_runner.wait_idle()
+                await wait_bounded(
+                    "embedding warmup",
+                    warmup_task,
+                    min(1.0, budget.remaining()),
+                )
+            await gateway_pipeline.shutdown(timeout_seconds=min(2.0, budget.remaining()))
+            await orchestration_runner.shutdown(timeout_seconds=min(2.0, budget.remaining()))
+            await video_job_runner.shutdown(timeout_seconds=min(2.0, budget.remaining()))
+            generation_runner.begin_shutdown()
+            if not await generation_runner.wait_idle(timeout_seconds=budget.remaining() * 0.75):
+                await generation_runner.shutdown(timeout_seconds=budget.remaining())
             if slot_heartbeat is not None:
-                await slot_heartbeat.close()
+                await wait_bounded(
+                    "slot heartbeat",
+                    slot_heartbeat.close(),
+                    min(1.0, budget.remaining()),
+                )
             if lease_heartbeat is not None:
-                await lease_heartbeat.close()
-            await event_bus.close()
-            await redis.aclose()
-            await engine.dispose()
+                await wait_bounded(
+                    "task lease heartbeat",
+                    lease_heartbeat.close(),
+                    min(1.0, budget.remaining()),
+                )
+            await wait_bounded("event bus", event_bus.close(), min(1.0, budget.remaining()))
+            await wait_bounded("redis", redis.aclose(), min(1.0, budget.remaining()))
+            await wait_bounded("database engine", engine.dispose(), min(1.0, budget.remaining()))
 
     app = FastAPI(
         title="Stone Agent",

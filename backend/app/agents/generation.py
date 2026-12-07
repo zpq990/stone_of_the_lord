@@ -21,6 +21,7 @@ from app.common.errors import (
 )
 from app.common.lease import lease_fields
 from app.common.principal import Principal
+from app.common.shutdown import cancel_tasks
 from app.common.sse import encode_sse
 from app.common.task_stream import TaskStreamStore
 from app.core.clock import Clock
@@ -276,6 +277,7 @@ class GenerationRunner:
         self.task_stream = task_stream
         self.slot_heartbeat = slot_heartbeat
         self._tasks: set[asyncio.Task[None]] = set()
+        self._shutting_down = False
 
     @property
     def available(self) -> bool:
@@ -319,6 +321,11 @@ class GenerationRunner:
         model: ModelInfo,
         trace_id: str | None,
     ) -> dict[str, Any]:
+        if self._shutting_down:
+            raise ServiceUnavailable(
+                "Application is shutting down",
+                details={"reason": "shutting_down"},
+            )
         task_input = {**spec.task_input, "model": model.alias}
         return await self.data_layer.create(
             "agent_task",
@@ -348,6 +355,12 @@ class GenerationRunner:
         slot: GenerationSlot,
         trace_id: str | None,
     ) -> AsyncIterator[str]:
+        if self._shutting_down:
+            await slot.release()
+            raise ServiceUnavailable(
+                "Application is shutting down",
+                details={"reason": "shutting_down"},
+            )
         llm = self.require_llm()
         task_id = str(task["id"])
         task_uuid = UUID(task_id)
@@ -510,10 +523,31 @@ class GenerationRunner:
             # must not abort work that will be persisted for later retrieval.
             state["consumer_closed"] = True
 
-    async def wait_idle(self) -> None:
-        """Wait for all in-flight producer tasks (used by tests and shutdown)."""
-        while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+    def begin_shutdown(self) -> None:
+        """Stop accepting new producers before draining existing ones."""
+        self._shutting_down = True
+
+    async def wait_idle(self, *, timeout_seconds: float | None = None) -> bool:
+        """Wait for in-flight producer tasks.
+
+        With ``timeout_seconds`` this returns whether all tasks finished; it
+        does not cancel them (``shutdown`` does that).
+        """
+        if timeout_seconds is None:
+            while self._tasks:
+                await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            return True
+        tasks = set(self._tasks)
+        if not tasks:
+            return True
+        _, pending = await asyncio.wait(tasks, timeout=max(0.0, timeout_seconds))
+        return not pending
+
+    async def shutdown(self, *, timeout_seconds: float | None = None) -> None:
+        self.begin_shutdown()
+        tasks = set(self._tasks)
+        await cancel_tasks("generation runner", tasks, timeout_seconds)
+        self._tasks.clear()
 
     async def _update_task(
         self,

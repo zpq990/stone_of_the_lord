@@ -7,7 +7,7 @@ import logging
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -35,6 +35,7 @@ from app.common.errors import (
 )
 from app.common.pagination import PageParams
 from app.common.principal import Principal
+from app.common.shutdown import cancel_tasks
 from app.common.sse import parse_sse_frame
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
@@ -47,12 +48,15 @@ from app.orchestration.aggregate import (
     merge_streams,
     validate_intents,
 )
-from app.orchestration.breaker import CircuitBreaker
+from app.orchestration.breaker import Breaker, build_breaker
 from app.orchestration.run_schemas import OrchestrationRunCreate
 from app.orchestration.run_service import OrchestrationService
 from app.orchestration.schemas import DispatchRequest
 from app.retrieval.service import RetrievalService
 from app.tools.search.tool import SearchTool
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
 
 logger = logging.getLogger(__name__)
 
@@ -124,16 +128,23 @@ class GatewayPipeline:
     application state (tests replace the data layer, runner and providers).
     """
 
-    def __init__(self, *, settings: Settings, router: GatewayRouter) -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        router: GatewayRouter,
+        redis: Redis | None = None,
+    ) -> None:
         self.settings = settings
         self.router = router
-        self.breakers: dict[str, CircuitBreaker] = {}
+        self.redis = redis
+        self.breakers: dict[str, Breaker] = {}
         self._background: set[asyncio.Task[None]] = set()
 
-    def breaker_for(self, intent: str) -> CircuitBreaker:
+    def breaker_for(self, intent: str) -> Breaker:
         breaker = self.breakers.get(intent)
         if breaker is None:
-            breaker = CircuitBreaker.from_settings(self.settings)
+            breaker = build_breaker(settings=self.settings, intent=intent, redis=self.redis)
             self.breakers[intent] = breaker
         return breaker
 
@@ -178,7 +189,7 @@ class GatewayPipeline:
         mode = self._resolve_mode(decision.intent, request.response_mode)
         breaker = self.breaker_for(decision.intent)
         if decision.intent in _EXECUTABLE:
-            allowed, retry_after = breaker.allow()
+            allowed, retry_after = await breaker.allow()
             if not allowed:
                 raise ServiceUnavailable(
                     "Gateway circuit is open for this intent",
@@ -204,18 +215,18 @@ class GatewayPipeline:
             )
         except AppError as exc:
             if decision.intent in _EXECUTABLE and isinstance(exc, (UpstreamError, UpstreamTimeout)):
-                breaker.record_failure()
+                await breaker.record_failure()
             raise
         except Exception:
             if decision.intent in _EXECUTABLE:
-                breaker.record_failure()
+                await breaker.record_failure()
             raise
 
         if decision.intent in _EXECUTABLE:
             if outcome.stream is not None:
                 outcome.stream = self._monitor(outcome.stream, breaker)
             elif outcome.mode != "async" and outcome.status_code < 400:
-                breaker.record_success()
+                await breaker.record_success()
 
         if on_complete is not None:
             if outcome.stream is not None:
@@ -262,10 +273,10 @@ class GatewayPipeline:
             models[intent] = runner.resolve_model(intent, requested_model).alias
 
         slots = await runner.acquire_slots(principal, len(intents))
-        breakers: dict[str, CircuitBreaker] = {}
+        breakers: dict[str, Breaker] = {}
         for intent in intents:
             breaker = self.breaker_for(intent)
-            allowed, retry_after = breaker.allow()
+            allowed, retry_after = await breaker.allow()
             if not allowed:
                 for slot in slots:
                     await slot.release()
@@ -319,6 +330,8 @@ class GatewayPipeline:
                     )
             except AppError as exc:
                 await slots[index].release()
+                if isinstance(exc, (UpstreamError, UpstreamTimeout)):
+                    await breakers[intent].record_failure()
                 children.append(
                     AggregateChild(
                         stream_id=intent,
@@ -336,6 +349,7 @@ class GatewayPipeline:
                 continue
             except Exception as exc:
                 await slots[index].release()
+                await breakers[intent].record_failure()
                 children.append(
                     AggregateChild(
                         stream_id=intent,
@@ -472,7 +486,7 @@ class GatewayPipeline:
         retrieval: RetrievalService | None,
         video_runner: VideoJobRunner | None,
         orchestration_service: OrchestrationService | None,
-        breaker: CircuitBreaker,
+        breaker: Breaker,
         on_complete: CompleteCallback | None,
     ) -> DispatchOutcome:
         intent = decision.intent
@@ -540,7 +554,7 @@ class GatewayPipeline:
         runner: GenerationRunner,
         search: SearchTool,
         retrieval: RetrievalService | None,
-        breaker: CircuitBreaker,
+        breaker: Breaker,
         on_complete: CompleteCallback | None,
         slot: GenerationSlot | None = None,
     ) -> DispatchOutcome:
@@ -575,7 +589,7 @@ class GatewayPipeline:
         runner: GenerationRunner,
         search: SearchTool,
         retrieval: RetrievalService | None,
-        breaker: CircuitBreaker,
+        breaker: Breaker,
         on_complete: CompleteCallback | None,
         slot: GenerationSlot | None = None,
     ) -> DispatchOutcome:
@@ -607,7 +621,7 @@ class GatewayPipeline:
         agent: str,
         task_id: str,
         raw: AsyncIterator[str],
-        breaker: CircuitBreaker,
+        breaker: Breaker,
         on_complete: CompleteCallback | None,
     ) -> DispatchOutcome:
         stream = await prime_stream(raw)
@@ -959,7 +973,7 @@ class GatewayPipeline:
     def _start_drain(
         self,
         stream: AsyncIterator[str],
-        breaker: CircuitBreaker,
+        breaker: Breaker,
         outcome: DispatchOutcome,
         on_complete: CompleteCallback | None,
     ) -> None:
@@ -1002,32 +1016,29 @@ class GatewayPipeline:
     async def _monitor(
         self,
         stream: AsyncIterator[str],
-        breaker: CircuitBreaker,
+        breaker: Breaker,
     ) -> AsyncIterator[str]:
         try:
             async for chunk in stream:
-                self._observe(chunk, breaker)
+                await self._observe(chunk, breaker)
                 yield chunk
         finally:
             await close_stream(stream)
 
     @staticmethod
-    def _observe(chunk: str, breaker: CircuitBreaker) -> None:
+    async def _observe(chunk: str, breaker: Breaker) -> None:
         parsed = parse_sse_frame(chunk)
         if parsed is None:
             return
         event, payload = parsed
         if event == "done":
-            breaker.record_success()
+            await breaker.record_success()
         elif event == "error" and str(payload.get("code")) in _UPSTREAM_FAILURE_CODES:
-            breaker.record_failure()
+            await breaker.record_failure()
 
-    async def shutdown(self) -> None:
-        tasks = list(self._background)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    async def shutdown(self, *, timeout_seconds: float | None = None) -> None:
+        tasks = set(self._background)
+        await cancel_tasks("gateway pipeline", tasks, timeout_seconds)
         self._background.clear()
 
     async def wait_background(self) -> None:

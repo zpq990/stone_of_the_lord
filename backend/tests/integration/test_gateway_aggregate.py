@@ -354,6 +354,26 @@ async def test_aggregate_start_failure_returns_503_without_side_effects(
     assert await env.redis.zcard(generation_slot_key(user.id)) == 0
 
 
+async def test_aggregate_upstream_start_failure_records_breaker(
+    env, create_user, login, monkeypatch
+) -> None:
+    await create_user("agg-start-upstream")
+    headers = await _headers(login, "agg-start-upstream")
+    runner: GenerationRunner = env.app.state.generation_runner
+    breaker = env.app.state.gateway_pipeline.breaker_for("research")
+    before = breaker.failures
+
+    async def fail(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise UpstreamError("llm down")
+
+    monkeypatch.setattr(runner, "create_task", fail)
+
+    response = await _aggregate(env, headers)
+    assert response.status_code == 502, response.text
+    assert response.json()["code"] == "upstream_error"
+    assert breaker.failures == before + 1
+
+
 async def test_aggregate_partial_start_failure_streams_successful_child(
     env, create_user, login, monkeypatch, serialized_data_layer
 ) -> None:
@@ -473,7 +493,7 @@ async def test_aggregate_breaker_open_blocks_before_start(env, create_user, logi
     settings = env.app.state.settings
     breaker = env.app.state.gateway_pipeline.breaker_for("copywriting")
     for _ in range(settings.gateway_breaker_failure_threshold):
-        breaker.record_failure()
+        await breaker.record_failure()
     assert breaker.state is BreakerState.OPEN
 
     response = await _aggregate(env, headers)

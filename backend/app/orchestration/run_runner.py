@@ -11,9 +11,10 @@ from uuid import UUID
 
 from app.agents.video.schemas import VideoJobCreate
 from app.agents.video.service import VideoService
-from app.common.errors import AppError, LeaseLost
+from app.common.errors import AppError, LeaseLost, ServiceUnavailable
 from app.common.pagination import PageParams
 from app.common.principal import Principal
+from app.common.shutdown import cancel_tasks
 from app.core.config import Settings
 from app.data_layer.registry import FilterSet
 from app.data_layer.service import DataLayerService
@@ -53,6 +54,7 @@ class OrchestrationRunner:
         self.video_service = video_service
         self._tasks: set[asyncio.Task[None]] = set()
         self._cancel_events: dict[UUID, asyncio.Event] = {}
+        self._shutting_down = False
 
     def submit(
         self,
@@ -65,6 +67,11 @@ class OrchestrationRunner:
         card_data: dict[str, Any] | None,
         trace_id: str | None,
     ) -> None:
+        if self._shutting_down:
+            raise ServiceUnavailable(
+                "Application is shutting down",
+                details={"reason": "shutting_down"},
+            )
         cancel_event = asyncio.Event()
         self._cancel_events[run_id] = cancel_event
         task = asyncio.create_task(
@@ -93,12 +100,11 @@ class OrchestrationRunner:
         if self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
-    async def shutdown(self) -> None:
-        tasks = list(self._tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    async def shutdown(self, *, timeout_seconds: float | None = None) -> None:
+        self._shutting_down = True
+        tasks = set(self._tasks)
+        await cancel_tasks("orchestration runner", tasks, timeout_seconds)
+        self._tasks.clear()
 
     async def _run(
         self,

@@ -1,7 +1,7 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.26（SSE 跨 worker 接管：research/copywriting 的 meta/token/done 帧写入 Redis Stream，producer 断连后仍持续落流；`GET /api/v1/stream/{task_id}` 支持 `after`/`Last-Event-ID` 游标回放与 tail，Web 自动重连续传；aggregate 聚合流仍靠子任务找回）
-> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放已落地**；默认仍单 worker，共享熔断/回收选主与队列/NATS 后置
+> 版本：v1.28（有界 shutdown：lifespan 使用总预算，generation 先自然收尾后强制取消；pipeline/video/orchestration、心跳、event bus、Redis/engine 关闭均有界；runner 增加 shutdown 门禁）
+> 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown 已落地**；默认仍单 worker，回收选主与队列/NATS 后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
 
@@ -409,7 +409,7 @@ async def handle(request) -> Response:
   - `video`：仅 async（`auto`/`async` → 202 `{taskId,jobId,statusUrl,streamUrl,jobUrl}`；`sync`/`stream` → 400）。
   - `orchestration`：仅 async（202 `{taskId,runId,statusUrl,streamUrl,runUrl}`；需同时具备 `sales:rw + video:rw`；`sync`/`stream` → 400）。
 - 生成类 ASYNC 在进程内 drain 子流并继续落库；断连不取消 producer；视频与编排任务为进程内异步 runner，重启后只把**租约过期或为 NULL** 的 `queued/running` 置 failed，活跃租约不受其他 worker 启动回收影响，不自动恢复。
-- 每个 intent 一个内存熔断器，仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`；video / orchestration 不参与熔断。
+- 每个 intent 的熔断状态默认存 Redis（v1.27，`gateway:breaker:v1:<intent>`），多 worker 共享；仅计上游错误（`upstream_error` / `upstream_timeout`），400/403/429/503 配置类错误不计；OPEN 时返回 503 + `Retry-After`；半开探针带租约，超时未回报按失败处理并重新 OPEN；OPEN 中迟到的成功被忽略；Redis 故障/超时 fail-open。video / orchestration 不参与熔断。
 - 每次分发写 `audit_log gateway.dispatch`（intent/layer/mode/agent/status，不含输入原文）；service token 不允许调用。
 - 多子流聚合已于 v1.14 落地：`responseMode="aggregate"` + `intents` 并行启动 research/copywriting，同一条 SSE 按 `stream_id` 标记；NL→销售执行已于 v1.13 以独立 plan/confirm 链路落地。
 
@@ -463,7 +463,7 @@ async def authenticate(request):
 - 降级响应：返回 503 + 缓存兜底（若有）或友好错误，避免雪崩。
 - HALF_OPEN：允许少量探测请求，成功则关闭，失败则重新 OPEN。
 
-**已实现（v1.7）**：按 intent 的内存熔断器（单 worker），配置项 `STONE_GATEWAY_BREAKER_ENABLED`、`STONE_GATEWAY_BREAKER_FAILURE_THRESHOLD`（默认 5）、`STONE_GATEWAY_BREAKER_COOLDOWN_SECONDS`（默认 30）、`STONE_GATEWAY_BREAKER_HALF_OPEN_PROBES`（默认 1）。流式/异步错误通过 SSE `event: error` 的 `code` 计入；400、403、429、LLM 未配置的 503 不计入。多副本一致性留待 M2 的共享状态方案。
+**已实现（v1.7 内存 / v1.27 Redis 共享）**：按 intent 的熔断器，状态存 Redis Hash `gateway:breaker:v1:<intent>`，`WATCH/MULTI` 原子转移，多 worker 共享；配置项 `STONE_GATEWAY_BREAKER_BACKEND`（`redis`/`memory`）、`STONE_GATEWAY_BREAKER_ENABLED`、`STONE_GATEWAY_BREAKER_FAILURE_THRESHOLD`（默认 5）、`STONE_GATEWAY_BREAKER_COOLDOWN_SECONDS`（默认 30）、`STONE_GATEWAY_BREAKER_HALF_OPEN_PROBES`（默认 1）、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS`（默认 180）、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS`（默认 3600）、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS`（默认 0.5）。流式/异步错误通过 SSE `event: error` 的 `code` 计入；aggregate 子流启动阶段的 `upstream_error` / `upstream_timeout` 与未知异常也计入；400、403、429、`ServiceUnavailable` 等配置类错误不计。半开探针租约到期按失败重新 OPEN；Redis 故障/超时或 WATCH 冲突耗尽时 fail-open。
 
 ### 5.5 两级意图路由（阶段 3）
 
@@ -616,7 +616,9 @@ def route(user_input: str) -> Intent:
 - **任务所有权与租约（v1.23）**：`agent_task` / `video_task` / `orchestration_run` 记录 `owner_id`、`lease_expires_at`、`heartbeat_at`。每实例以 `STONE_INSTANCE_ID` 标识，后台按 TTL（默认 90s）续租（心跳 20s）；启动/周期回收只失败租约过期或 NULL 的任务，避免第二个 worker 启动时误杀活跃任务。终态/进度写入带 `owner_id + status IN ('queued','running')` 前置条件，回收或取消后原 owner 的迟到写入抛 `LeaseLost`（对外 `409 lease_lost`），防止把 failed 覆盖回 completed。research/copywriting 也纳入回收。
 - **并发槽租约（v1.25）**：`gen:slots:v2:{user}` / `video:slots:v2:{user}` 为 ZSET，member 是独立槽 UUID，score 为到期时间。获取在 WATCH/MULTI 中清理过期 member、统计活跃数并原子写入；后台按 20s 续租，进程崩溃后最长 90s 自动回收。429 的 `required/active/limit` 与 aggregate all-or-nothing 语义不变。
 - **SSE token 回放（v1.26）**：`TaskStreamStore` 以 `XADD MAXLEN ~ 20000` + TTL 写入 `{event,data}`；SSE 帧携带 Redis Stream ID 作为 `id:`。客户端用 `?after=<id>` 或 `Last-Event-ID` 续传；`GET /api/v1/stream/{task_id}` 在流存在时回放/tail，在流过期、视频/编排任务或 Redis 读取失败时回退原有状态轮询。流写入失败不中止生成，只影响回放；默认保留 1h，超期后只能从 `agent_task` 取终态结果。
-- **仍未解决**：aggregate 聚合流级接管（无父任务 id）、直连视频/生成任务的取消、共享熔断状态、无界 shutdown、周期回收无 leader election。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频）。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
+- **共享熔断（v1.27）**：每个 intent 的熔断状态存 Redis Hash `gateway:breaker:v1:<intent>`（字段 `state/failures/opened_at/probes_remaining/probe_expires_at`），所有 worker 读写同一状态。CLOSED 健康流量只 `HGETALL`、不创建 key；OPEN→HALF_OPEN、探针扣减、失败记账用 WATCH/MULTI 原子完成。半开探针带租约（默认 180s），到期未回报按失败重新 OPEN；OPEN 中迟到成功忽略。Redis 故障/超时/冲突耗尽 fail-open，不阻塞网关。
+- **有界 shutdown（v1.28）**：lifespan `finally` 使用 `ShutdownBudget`（`STONE_SHUTDOWN_TIMEOUT_SECONDS`，默认 10s）。reconcile/warmup、pipeline、orchestration、video 各有小阶段上限；generation 用剩余预算的 75% 自然收尾，超时后 `GenerationRunner.shutdown(timeout)` 强制取消；心跳、event bus、Redis、engine 关闭均用 `wait_bounded` 包裹。`cancel_tasks` 超时后放弃任务并保留强引用消费迟到异常。runner 增加 `_shutting_down` 门禁，关闭期间新任务返回 503。心跳仍在 runner 收尾之后关闭，避免等待期间租约提前过期。
+- **仍未解决**：aggregate 聚合流级接管（无父任务 id）、直连视频/生成任务的取消、周期回收无 leader election。编排跨 worker 取消已在 v1.24 支持（owner 观察 run 终态后取消本地子视频），共享熔断已在 v1.27 支持，shutdown 已在 v1.28 加总预算。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
 - 配置（规则表、阈值）走配置中心，多实例一致热更新。
 
 ---
@@ -1340,7 +1342,7 @@ Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}
 - `general` → `{status:"unrouted"}`。
 - `video` + `auto`/`async` → 202 `{taskId, jobId, status:"queued", statusUrl:"/api/v1/tasks/{taskId}", streamUrl:"/api/v1/stream/{taskId}", jobUrl:"/api/v1/agents/video/jobs/{jobId}", intent, layer, agent, mode:"async"}`；`sync`/`stream` → 400 `mode_not_supported`（allowed `["async"]`）；需要 `video:rw`。
 - `orchestration` + `auto`/`async` → 202 `{taskId, runId, status:"queued", statusUrl:"/api/v1/tasks/{taskId}", streamUrl:"/api/v1/stream/{taskId}", runUrl:"/api/v1/agents/orchestration/runs/{runId}", intent, layer, agent:"orchestration", mode:"async"}`；`sync`/`stream` → 400；需同时具备 `sales:rw + video:rw`。
-- scope 不足 403；熔断 503 + `Retry-After`；每次分发审计 `gateway.dispatch`（不记录输入原文）。video / orchestration 不参与熔断（失败多来自 ffmpeg/素材/存储，非上游 LLM）。
+- scope 不足 403；熔断 503 + `Retry-After`（v1.27 状态存 Redis，多 worker 共享；Redis 故障 fail-open）；每次分发审计 `gateway.dispatch`（不记录输入原文）。video / orchestration 不参与熔断（失败多来自 ffmpeg/素材/存储，非上游 LLM）。
 - `payload` 映射：research 取 `topic`（缺省 input）、`model`、`useSearch`；copywriting 取 `purpose`（缺省 input 前 64 字）、`style`、`audience`、`platforms`、`model`、`useSearch`；video 取 `input` 作 `brief`，以及 `imageMaterialIds`（兼容 snake_case）、`audioMaterialId`、`model`、`subtitles`、`tts`；orchestration 取 `input` 作 `brief`（可空），以及 `customerCardIds`、`visitRecordIds`、`visitLimitPerCustomer`、`imageMaterialIds`、`audioMaterialId`、`model`、`subtitles`、`tts`（均兼容 snake_case）。
 
 **销售**
@@ -1916,7 +1918,7 @@ sequenceDiagram
 
 > 完整分配与预留规则见 `docs/端口分配.md`。新增三方组件前先登记端口。
 
-> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见，需改用 Redis Streams（复用现有 Redis）或直接上 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放；共享熔断、aggregate 流级接管与回收选主仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
+> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见，需改用 Redis Streams（复用现有 Redis）或直接上 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放，v1.27 支持按 intent 的 Redis 共享熔断，v1.28 支持有界 shutdown；aggregate 流级接管与回收选主仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
 
 ---
 
@@ -2055,9 +2057,11 @@ stone-agent/
 2.12 **v1.24 编排跨 worker 取消 ✅ 已完成（2026-12-07）**：owner 轮询 run 时识别其他 worker 写入的 failed 或 owner 变化，走现有 `_cancel_run` 取消本地子视频并释放槽；`LeaseLost` 同样触发该收尾；`_start_video_job` 在创建子视频后遇 `LeaseLost` 会先取消孤儿任务再抛出。无迁移/API/前端变化。
 2.13 **v1.25 Redis 并发槽租约 ✅ 已完成（2026-12-07）**：生成/视频槽改为按用户 ZSET，独立 member + 到期 score；WATCH/MULTI 原子获取并在计数前清理过期槽，后台续租，崩溃后最长一个 TTL 自动回收；保持 429 细节与 aggregate all-or-nothing 预占。无迁移/API/前端变化。
 2.14 **v1.26 SSE 跨 worker 接管 ✅ 已完成（2026-12-07）**：生成帧写入 Redis Stream（`task:stream:v1:{task_id}`），producer 断连后仍持续落流；`GET /api/v1/stream/{task_id}` 支持 `after`/`Last-Event-ID` 游标回放与 tail，Web 在 `stream_incomplete`/网络中断时自动 GET 续传；流过期/Redis 故障回退状态轮询。aggregate 聚合流级接管与执行恢复仍未做。
+2.15 **v1.27 Redis 共享熔断 ✅ 已完成（2026-12-07）**：per-intent 熔断状态迁到 Redis Hash（`gateway:breaker:v1:<intent>`），WATCH/MULTI 原子转移；健康 CLOSED 流量只读不建 key；半开探针带租约，租约到期按失败重新 OPEN，避免崩溃探针永久半开；OPEN 中迟到成功忽略；Redis 故障/超时 fail-open；aggregate 子流启动的上游错误补记账。无迁移/OpenAPI/前端变化。
+2.16 **v1.28 有界 shutdown ✅ 已完成（2026-12-07）**：lifespan 关闭使用 `ShutdownBudget`（`STONE_SHUTDOWN_TIMEOUT_SECONDS`，默认 10s）；generation 先自然收尾再强制取消，pipeline/video/orchestration、心跳、event bus、Redis/engine 关闭均有界；新增 `GenerationRunner.shutdown()` 与三个 runner 的 `_shutting_down` 门禁；超时放弃任务保留强引用并消费迟到异常。无迁移/OpenAPI/前端变化。
 3. **M2 ⏳ 未开始**：引入 NATS 与 LangGraph 编排（跨 Agent 复杂任务）、OpenTelemetry 可观测栈、多实例水平扩展。
 
-> 当前下一步：共享熔断、shutdown 超时、周期回收 leader election，随后队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：周期回收 leader election，随后队列/NATS。真实 Redis 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2121,9 +2125,31 @@ stone-agent/
 
 > **v1.26 SSE 跨 worker 接管验收记录（2026-12-07）**：新增 `TaskStreamStore`（Redis Stream `task:stream:v1:{task_id}`，`XADD MAXLEN ~ 20000` + TTL 3600s）与 SSE `id:` 帧；`GenerationRunner` 在客户端断连后仍把每个 token/done/error 落流，本地队列保留原低延迟路径。`GET /api/v1/stream/{task_id}` 对 research/copywriting 回放存储帧并 tail，支持 `after` 查询与 `Last-Event-ID`（查询优先，非法查询 400、非法头忽略），流缺失/过期/Redis 失败回退原状态轮询；Web `use-generation` 在 `stream_incomplete`/网络中断时按最后 `id` 自动 GET 最多 2 次，保留已生成文本与 meta。验证：全仓 pytest 381 passed（后端 367 + CLI 14；新增流存储单测、回放/游标/外部写入者 tail/DB 终态合成/Redis 失败回退、断连后回放用例）；ruff check/format、mypy、import-linter、alembic check、OpenAPI 快照全绿；前端 121 passed、lint/typecheck/build 全绿；`gen:api` 已更新 `after` 查询参数。未覆盖：aggregate 聚合流级接管（无父任务 id）、执行级恢复（worker 崩溃仍由租约置 failed）、超 1h 或 20000 帧后的 token 回放、真实双 worker 并发 tail 的延迟压测。
 
+> **v1.27 Redis 共享熔断验收记录（2026-12-07）**：新增 `Breaker` 协议（异步 `allow/record_success/record_failure`）与 `RedisCircuitBreaker`；key `gateway:breaker:v1:<intent>`，字段 `state/failures/opened_at/probes_remaining/probe_expires_at`；健康 CLOSED 流量只 `HGETALL`、不建 key，OPEN→HALF_OPEN、探针扣减与失败记账用 WATCH/MULTI 原子完成。半开探针带租约（默认 180s），到期未回报按失败重新 OPEN；OPEN 中迟到成功忽略；Redis 异常、命令超时或 WATCH 冲突耗尽 fail-open，记录失败/成功则丢弃。内存 `CircuitBreaker` 同步异步化与探针租约语义。aggregate 子流启动阶段的 `UpstreamError/UpstreamTimeout` 与未知异常补记账，`ServiceUnavailable` 等配置错误不计。验证：全仓 pytest 402 passed（新增 23 个 breaker 单测/共享与 aggregate 记账集成用例）；ruff check/format、mypy 165 files、import-linter、alembic check、OpenAPI 快照全绿，无迁移/契约/前端变化。真实 Redis 脚本：A 记录 3 次失败后 B `allow` 拒绝（retry≈2s），cooldown 后只放行一个探针（第二个 retry≈5s 探针租约），success 后 key 删除。未覆盖：真实双 worker HTTP 上游故障压测、熔断指标、Redis 集群/主从切换。
+
+> **v1.28 有界 shutdown 验收记录（2026-12-07）**：新增 `app/common/shutdown.py`（`ShutdownBudget`、`wait_bounded`、`cancel_tasks`、放弃任务强引用与迟到异常消费）；lifespan 关闭使用总预算 `STONE_SHUTDOWN_TIMEOUT_SECONDS=10`，reconcile/warmup 1s、pipeline/orchestration/video 各 2s、generation 剩余 75% 自然收尾后强制取消、心跳/event bus/redis/engine 各 1s。`GenerationRunner` 新增 `begin_shutdown()`/`shutdown(timeout)`/`wait_idle(timeout)`，三个 runner 增加 `_shutting_down` 门禁；pipeline/video/orchestration 的 `shutdown(timeout)` 改用 `cancel_tasks`。验证：全仓 pytest 413 passed（新增 11 个 shutdown 单测/集成用例）；ruff check/format、mypy 166 files、import-linter、alembic check、OpenAPI 快照全绿，无迁移/契约/前端变化。真实 uvicorn 冒烟：mock LLM 每 token 延迟 30s 的 async research 在途时停止服务，预算 1s 下 0.92s 退出，任务置 failed/result `error=cancelled`；无在途任务时正常快速退出。未覆盖：永久吞掉 `CancelledError` 的任务、`to_thread` 线程结束、ffprobe/ffmpeg 极端卡死、Docker/systemd 停止参数。
+
 ---
 
 ## 22. 变更记录
+
+### v1.28（2026-12-07，有界 shutdown）
+
+- **通用工具**：新增 `app/common/shutdown.py`。`ShutdownBudget` 提供单调总预算；`wait_bounded` 用 `asyncio.wait`（不用 `wait_for`）等待任意 awaitable，超时取消并返回 `False`，不等待取消完成；`cancel_tasks` 统一“取消 + 有界等待 + 放弃任务记录”；模块级强引用集合消费迟到异常。
+- **配置**：`STONE_SHUTDOWN_TIMEOUT_SECONDS`（默认 10，`0` 表示不等待）。文档要求 Docker `stop_grace_period`/systemd `TimeoutStopSec` 明显大于预算，长连接/SSE 配合 uvicorn `--timeout-graceful-shutdown`。
+- **runner**：`GenerationRunner` 新增 `begin_shutdown()`、`shutdown(timeout)`、`wait_idle(timeout)`；`VideoJobRunner`/`OrchestrationRunner`/`GatewayPipeline` 的 `shutdown` 接受可选超时并使用 `cancel_tasks`。三个 runner 增加 `_shutting_down` 门禁，关闭后新任务返回 `503 service_unavailable`（`reason=shutting_down`）。
+- **关闭顺序**：reconcile/warmup → pipeline → orchestration → video → generation 自然等待/强制取消 → slot heartbeat → task lease heartbeat → event bus → Redis → engine。心跳仍最后关闭，避免等待期间租约过期；超时放弃的任务在心跳停止后由 TTL 回收。
+- **范围**：无数据库迁移、无 OpenAPI/前端变化；不重写 renderer/ffprobe/`to_thread` 内部等待，残余风险见 `docs/风险与已知问题.md` §2.7。
+
+### v1.27（2026-12-07，Redis 共享熔断）
+
+- **接口**：`app/orchestration/breaker.py` 新增 `Breaker` 协议与 `build_breaker`；`CircuitBreaker` 与 `RedisCircuitBreaker` 的 `allow/record_success/record_failure` 全部异步化。`GatewayPipeline` 接收 `redis`，按 intent 懒创建 breaker；`_observe` 改为异步。
+- **共享状态**：`gateway:breaker:v1:{intent}` Redis Hash；CLOSED 健康流量只读不建 key；OPEN→HALF_OPEN、探针扣减、失败/成功记账用 WATCH/MULTI；10 次指数退避 + 抖动重试。写入 TTL 取 `max(3600, cooldown+probe_lease+60)`。
+- **探针租约**：HALF_OPEN 探针带 `probe_expires_at`；额度耗尽时拒绝并返回探针剩余时间；租约到期视为探针失败，重新 OPEN（不是重置额度直接再放行）。OPEN 中迟到成功忽略；HALF_OPEN 租约过期后的成功也忽略。
+- **容错**：每次 Redis 操作有 0.5s 上限；Redis 异常/超时/冲突耗尽时 `allow` fail-open、`record_*` 丢弃；warning 限频 60s，避免故障期刷屏。
+- **aggregate**：子流启动失败时，上游错误与未知异常计入对应 intent 的熔断；`ServiceUnavailable` 等配置类错误保持不计。
+- **配置**：`STONE_GATEWAY_BREAKER_BACKEND`（`redis`/`memory`，默认 redis）、`STONE_GATEWAY_BREAKER_PROBE_LEASE_SECONDS=180`、`STONE_GATEWAY_BREAKER_STATE_TTL_SECONDS=3600`、`STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS=0.5`；测试 conftest 使用 `memory`。
+- **范围**：无数据库迁移、无 OpenAPI/前端变化；不包含熔断指标、Redis 集群/主从故障演练与 aggregate 全部错误语义调整。
 
 ### v1.26（2026-12-07，SSE 跨 worker 接管与 token 回放）
 
@@ -2367,4 +2393,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.26）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放已实现并验收，下一步为共享熔断、shutdown/回收选主与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*
+*本文档为整合版架构与详细设计稿（v1.28）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排跨 worker 取消、并发槽租约、SSE 跨 worker token 回放、Redis 共享熔断、有界 shutdown 已实现并验收，下一步为回收选主与队列/NATS。风险与已知问题见 `docs/风险与已知问题.md`。*

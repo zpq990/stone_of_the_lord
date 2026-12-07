@@ -81,11 +81,15 @@ class Settings(BaseSettings):
     gateway_llm_max_tokens: int = Field(default=1024, ge=1)
     gateway_llm_model: str | None = None
 
-    # Gateway pipeline circuit breaker (per intent, in-memory)
+    # Gateway pipeline circuit breaker (per intent, shared via Redis by default)
     gateway_breaker_enabled: bool = True
+    gateway_breaker_backend: Literal["memory", "redis"] = "redis"
     gateway_breaker_failure_threshold: int = Field(default=5, ge=1)
     gateway_breaker_cooldown_seconds: float = Field(default=30.0, gt=0)
     gateway_breaker_half_open_probes: int = Field(default=1, ge=1)
+    gateway_breaker_probe_lease_seconds: float = Field(default=180.0, gt=0)
+    gateway_breaker_state_ttl_seconds: int = Field(default=3600, ge=60)
+    gateway_breaker_redis_timeout_seconds: float = Field(default=0.5, gt=0)
 
     # Natural-language sales actions
     sales_action_max_tokens: int = Field(default=800, ge=1)
@@ -146,6 +150,9 @@ class Settings(BaseSettings):
     slot_lease_ttl_seconds: int = Field(default=90, gt=0)
     slot_lease_heartbeat_seconds: int = Field(default=20, gt=0)
     slot_lease_maintenance_enabled: bool = True
+
+    # Graceful shutdown budget for the lifespan finally block
+    shutdown_timeout_seconds: float = Field(default=10.0, ge=0)
 
     # Video agent (async ffmpeg rendering)
     video_enabled: bool = True
