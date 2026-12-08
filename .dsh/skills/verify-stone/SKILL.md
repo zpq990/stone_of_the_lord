@@ -1479,6 +1479,54 @@ STONE_SEARCH_PROVIDER=mock STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSI
 - 边界：请求耗时不含流消费；流时长/终态只覆盖经 `_monitor` 的网关流（含 aggregate 子流与 async drain），不含 aggregate 合并流本身；熔断 state 是本进程最近观测值；NATS 发布成功只代表 PubAck，超时可能已送达；缓存里的 empty/degraded 结果也算 hit。
 - 行为修复：NATS fetch 短暂失败不再让消费者永久退出；metadata 读取失败不再直接 term。
 
+### 2.40 全量 HTTP 与鉴权指标（v1.37）
+
+> 前置：真实 PostgreSQL/Redis；mock LLM/search 即可。核心验证点是路由模板标签（不能出现 UUID/原始路径）、鉴权结果分支、API Key 缓存命中/未命中与撤销。
+
+```bash
+# 1. 单测 + 集成
+cd backend
+uv run pytest tests/unit/test_http_metrics.py tests/unit/test_metrics.py \
+  tests/integration/test_auth_metrics.py tests/integration/test_cors.py -q
+# 预期：全部通过（HTTP 中间件 7 个、鉴权/缓存 9 个、CORS 预检与开关）
+
+# 2. 启动真实服务（真实 DB/Redis + mock LLM/search）
+cd backend
+STONE_INSTANCE_ID=http-metrics-smoke STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=mock \
+STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+  uv run uvicorn app.main:app --port 9560 --workers 1 &
+
+# 3. 登录取 token；分别请求 /api/v1/auth/me
+#    - Bearer token -> 200
+#    - 无凭据 -> 401
+#    - Bearer not-a-jwt -> 401
+#    - X-API-Key（同一把 key 连续两次）-> 200, 200
+#    - 撤销该 key 后再用 -> 401 api_key_revoked
+#    - GET /api/v1/no-such-route -> 404
+#    - OPTIONS /api/v1/auth/me + Origin/Allow-Method -> 200（CORS 预检）
+
+# 4. GET /metrics 检查
+#    stone_http_requests_total{method="GET",route="/api/v1/auth/me",status="200"|"401"}
+#    stone_http_requests_total{method="GET",route="unmatched",status="404"}
+#    stone_http_requests_total{method="OPTIONS",route="unmatched",status="200"}
+#    stone_http_requests_total{method="GET",route="/metrics",status="200"}（抓取自身也计数）
+#    stone_http_request_duration_seconds_count{method="GET",route="/api/v1/auth/me"}
+#    stone_auth_attempts_total{method="jwt",result="ok"}
+#    stone_auth_attempts_total{method="none",result="missing"}
+#    stone_auth_attempts_total{method="jwt",result="invalid_token"}
+#    stone_auth_attempts_total{method="api_key",result="ok"}
+#    stone_auth_attempts_total{method="api_key",result="api_key_revoked"}
+#    stone_auth_api_key_cache_total{result="miss"}（首次 + 撤销后）
+#    stone_auth_api_key_cache_total{result="hit"}（第二次）
+#    stone_auth_duration_seconds_count{method="jwt"|"api_key"}
+#    反向检查：route 标签中不得出现 UUID（8-4-...）或原始 404 路径
+```
+
+- 指标范围：所有路由 method/路径模板/状态码/响应建立耗时；JWT/API Key 鉴权结果与耗时；API Key 缓存命中/未命中/过期/损坏。
+- 边界：route 永远取路由模板，404/重定向/CORS 预检为 `unmatched`；未知方法归一 `other`；耗时只到 `http.response.start`（SSE 流长度看 `stone_sse_active_connections` / 网关流指标）；响应开始后的异常不重复计数，开始前异常记一次 500；被取消请求不记录；`max_body_size` 的 413 不计入；`/metrics` 自身会形成抓取基线；`STONE_METRICS_ENABLED=false` 跳过中间件但函数级 counter 仍记录。
+- 鉴权语义：`result="ok"` 只表示凭据有效（scope 拒绝看 HTTP 403）；无凭据记 `none/missing` 且无耗时；`/internal/auth/introspect` 每次产生 2 个样本（service token + 被查 token）；登录/刷新不在鉴权指标内（审计 + HTTP 指标覆盖）；缓存命中率用 PromQL 由 counter 派生。
+- 行为修复：非对象 JSON 缓存（`null`、`[1]`）不再 500，删除后回退 DB 并记 `corrupt`，不记 `miss`。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1603,6 +1651,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] Prometheus 指标与多 worker 压测：`/metrics` 指标族、双实例压测 `verdict OK`、跨实例取消 observed、kill 后回收 `lease_expired`（第 2.37 部分）通过
 - [ ] P1 可靠性指标与实例冲突检测：心跳 duration/last_success、回收 `reason` 拆分、shutdown 指标、同 ID 冲突告警与 TTL 恢复（第 2.38 部分）通过
 - [ ] P2 可观测指标：网关请求/层级/流终态、熔断 gauge/拒绝/fail-open、限流拒绝、SSE 活跃数、NATS 发布/消费/重投、深研回退/轮数/查询数、搜索缓存与上游（第 2.39 部分）通过
+- [ ] 全量 HTTP 与鉴权指标：路由模板/状态码/响应建立耗时、JWT/API Key 结果与耗时、API Key 缓存命中/未命中/撤销（第 2.40 部分）通过
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧

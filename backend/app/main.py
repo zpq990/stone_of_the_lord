@@ -37,6 +37,7 @@ from app.auth.routes import internal_router as auth_internal_router
 from app.auth.routes import router as auth_router
 from app.auth.service import AuthService
 from app.common.errors import AppError, app_error_handler, error_body, get_trace_id
+from app.common.http_metrics import HttpMetricsMiddleware
 from app.common.idempotency import CachedReplay
 from app.common.instance_guard import InstancePresence
 from app.common.metrics import (
@@ -473,6 +474,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "X-RateLimit-Remaining",
         ],
     )
+    if settings.metrics_enabled:
+        app.add_middleware(HttpMetricsMiddleware)
     app.add_middleware(TraceMiddleware, header_name=settings.trace_header)
 
     app.add_exception_handler(AppError, app_error_handler)  # type: ignore[arg-type]

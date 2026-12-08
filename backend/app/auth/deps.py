@@ -10,6 +10,7 @@ from fastapi import Depends, Header, Request
 from redis.asyncio import Redis
 
 from app.auth.service import AuthService
+from app.common import metrics
 from app.common.deps import get_redis, get_settings_dep
 from app.common.errors import Forbidden, ServiceUnavailable, Unauthorized
 from app.common.principal import Principal
@@ -35,6 +36,7 @@ def extract_token(request: Request) -> str:
     api_key = request.headers.get("X-API-Key")
     if api_key:
         return api_key
+    metrics.AUTH_ATTEMPTS.labels(method="none", result="missing").inc()
     raise Unauthorized("Missing credentials", code="invalid_token")
 
 

@@ -6,6 +6,7 @@ import httpx
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.common import metrics
+from app.common.http_metrics import HttpMetricsMiddleware
 from app.main import create_app
 
 _STATIC_FAMILIES = (
@@ -41,6 +42,11 @@ _STATIC_FAMILIES = (
     "stone_gateway_breaker_rejected_total",
     "stone_gateway_breaker_fail_open_total",
     "stone_rate_limit_rejected_total",
+    "stone_http_requests_total",
+    "stone_http_request_duration_seconds",
+    "stone_auth_attempts_total",
+    "stone_auth_duration_seconds",
+    "stone_auth_api_key_cache_total",
     "stone_sse_active_connections",
     "stone_event_publish_total",
     "stone_event_publish_duration_seconds",
@@ -99,6 +105,13 @@ async def test_metrics_endpoint_can_be_disabled(settings) -> None:
         response = await client.get("/metrics")
     assert response.status_code == 404
     assert "/metrics" not in app.openapi()["paths"]
+
+
+def test_http_metrics_middleware_follows_enabled_flag(settings) -> None:
+    enabled = create_app(settings)
+    disabled = create_app(settings.model_copy(update={"metrics_enabled": False}))
+    assert any(m.cls is HttpMetricsMiddleware for m in enabled.user_middleware)
+    assert not any(m.cls is HttpMetricsMiddleware for m in disabled.user_middleware)
 
 
 async def test_db_pool_collector_survives_disposed_and_cleared_engine(settings) -> None:

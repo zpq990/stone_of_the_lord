@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -31,6 +32,7 @@ from app.auth.tokens import (
     new_refresh_token,
     refresh_jti,
 )
+from app.common import metrics
 from app.common.audit import write_audit
 from app.common.errors import (
     Forbidden,
@@ -106,6 +108,18 @@ class IntrospectResult:
     active: bool
     reason: str | None
     principal: Principal | None
+
+
+_AUTH_RESULTS = frozenset(
+    {REASON_INVALID, REASON_API_KEY_EXPIRED, REASON_API_KEY_REVOKED, REASON_ACCOUNT_DISABLED}
+)
+
+
+def _auth_result(result: IntrospectResult) -> str:
+    if result.active:
+        return "ok"
+    reason = result.reason
+    return reason if reason in _AUTH_RESULTS else REASON_INVALID
 
 
 def _user_view(user: User, scopes: tuple[str, ...]) -> UserView:
@@ -480,9 +494,20 @@ class AuthService:
     # ---------- introspection ----------
 
     async def introspect(self, token: str) -> IntrospectResult:
-        if looks_like_api_key(token):
-            return await self._introspect_api_key(token)
-        return self._introspect_jwt(token)
+        method = "api_key" if looks_like_api_key(token) else "jwt"
+        started = time.monotonic()
+        try:
+            if method == "api_key":
+                result = await self._introspect_api_key(token)
+            else:
+                result = self._introspect_jwt(token)
+        except Exception:
+            metrics.AUTH_DURATION.labels(method=method).observe(time.monotonic() - started)
+            metrics.AUTH_ATTEMPTS.labels(method=method, result="error").inc()
+            raise
+        metrics.AUTH_DURATION.labels(method=method).observe(time.monotonic() - started)
+        metrics.AUTH_ATTEMPTS.labels(method=method, result=_auth_result(result)).inc()
+        return result
 
     async def authenticate(self, token: str) -> Principal:
         result = await self.introspect(token)
@@ -556,6 +581,7 @@ class AuthService:
                 data = json.loads(cached)
                 if datetime.fromisoformat(data["expires_at"]) <= now:
                     await self.redis.delete(cache_key)
+                    metrics.AUTH_API_KEY_CACHE.labels(result="expired").inc()
                     return IntrospectResult(False, REASON_API_KEY_EXPIRED, None)
                 principal = Principal(
                     user_id=UUID(data["user_id"]),
@@ -566,9 +592,13 @@ class AuthService:
                     username=data.get("username"),
                     key_id=UUID(data["key_id"]),
                 )
+                metrics.AUTH_API_KEY_CACHE.labels(result="hit").inc()
                 return IntrospectResult(True, None, principal)
-            except (ValueError, KeyError, json.JSONDecodeError):
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError):
                 await self.redis.delete(cache_key)
+                metrics.AUTH_API_KEY_CACHE.labels(result="corrupt").inc()
+        else:
+            metrics.AUTH_API_KEY_CACHE.labels(result="miss").inc()
 
         async with self._uow_factory() as uow:
             row = (

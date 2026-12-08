@@ -251,6 +251,43 @@ RATE_LIMIT_REJECTED = Counter(
     registry=REGISTRY,
 )
 
+# HTTP surface (common/http_metrics.py). Duration stops at http.response.start,
+# so stream bodies are excluded; route is the Starlette path template.
+HTTP_REQUESTS = Counter(
+    "stone_http_requests_total",
+    "Completed HTTP requests by method, route template and status.",
+    ["method", "route", "status"],
+    registry=REGISTRY,
+)
+HTTP_REQUEST_DURATION = Histogram(
+    "stone_http_request_duration_seconds",
+    "Wall time from request entry to response start (stream body excluded).",
+    ["method", "route"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+    registry=REGISTRY,
+)
+
+# Token introspection (auth/service.py introspect, auth/deps.py extract_token).
+AUTH_ATTEMPTS = Counter(
+    "stone_auth_attempts_total",
+    "Token introspection attempts by credential kind and outcome.",
+    ["method", "result"],
+    registry=REGISTRY,
+)
+AUTH_DURATION = Histogram(
+    "stone_auth_duration_seconds",
+    "Wall time of one token introspection (JWT decode or API-key lookup).",
+    ["method"],
+    buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
+    registry=REGISTRY,
+)
+AUTH_API_KEY_CACHE = Counter(
+    "stone_auth_api_key_cache_total",
+    "API-key introspection cache outcome; exactly one label per lookup.",
+    ["result"],
+    registry=REGISTRY,
+)
+
 # SSE connections (common/sse.py). Counts HTTP consumers only; detached
 # aggregate producers are not connections.
 SSE_ACTIVE_CONNECTIONS = Gauge(
