@@ -38,7 +38,9 @@ from app.auth.routes import router as auth_router
 from app.auth.service import AuthService
 from app.common.errors import AppError, app_error_handler, error_body, get_trace_id
 from app.common.idempotency import CachedReplay
+from app.common.instance_guard import InstancePresence
 from app.common.metrics import (
+    TASK_RECONCILE_FAILURES,
     metrics_content_type,
     register_db_pool,
     render_metrics,
@@ -204,6 +206,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 interval_seconds=settings.slot_lease_heartbeat_seconds,
             )
             await slot_heartbeat.start()
+        instance_guard: InstancePresence | None = None
+        if settings.instance_guard_enabled:
+            instance_guard = InstancePresence(
+                redis,
+                instance_id=settings.instance_id,
+                ttl_seconds=settings.instance_guard_ttl_seconds,
+                interval_seconds=settings.instance_guard_interval_seconds,
+            )
+            await instance_guard.start()
         generation_runner = GenerationRunner(
             settings=settings,
             redis=redis,
@@ -308,6 +319,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.llm_client = llm_client
         app.state.search_provider = search_provider
         app.state.search_tool = search_tool
+        app.state.slot_heartbeat = slot_heartbeat
+        app.state.instance_guard = instance_guard
         app.state.generation_runner = generation_runner
         app.state.video_renderer = video_renderer
         app.state.video_job_runner = video_job_runner
@@ -333,16 +346,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     await reconcile_stale_video_jobs(uow_factory)
                 except Exception:
+                    TASK_RECONCILE_FAILURES.labels(kind="video").inc()
                     logger.warning("video job reconciliation failed", exc_info=True)
             if settings.orchestration_reconcile_on_startup:
                 try:
                     await reconcile_stale_orchestration_runs(uow_factory)
                 except Exception:
+                    TASK_RECONCILE_FAILURES.labels(kind="orchestration").inc()
                     logger.warning("orchestration reconciliation failed", exc_info=True)
             if settings.generation_reconcile_on_startup:
                 try:
                     await reconcile_stale_generation_tasks(uow_factory)
                 except Exception:
+                    TASK_RECONCILE_FAILURES.labels(kind="generation").inc()
                     logger.warning("generation reconciliation failed", exc_info=True)
 
         if (
@@ -425,6 +441,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await wait_bounded(
                     "task lease heartbeat",
                     lease_heartbeat.close(),
+                    min(1.0, budget.remaining()),
+                )
+            if instance_guard is not None:
+                await wait_bounded(
+                    "instance guard",
+                    instance_guard.close(),
                     min(1.0, budget.remaining()),
                 )
             await wait_bounded("event bus", event_bus.close(), min(1.0, budget.remaining()))

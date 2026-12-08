@@ -13,9 +13,16 @@ import time
 from collections.abc import Awaitable, Iterable
 from typing import Any
 
+from app.common import metrics
+
 logger = logging.getLogger(__name__)
 
 _abandoned: set[asyncio.Task[Any]] = set()
+
+
+def _component(name: str) -> str:
+    """Sanitize a human-readable phase name for use as a metric label."""
+    return name.strip().lower().replace(" ", "_").replace("-", "_")
 
 
 class ShutdownBudget:
@@ -40,19 +47,26 @@ async def wait_bounded(
     task that suppresses ``CancelledError`` cannot block shutdown.
     """
     task = asyncio.ensure_future(awaitable)
+    component = _component(name)
+    started = time.monotonic()
     timeout_seconds = max(0.0, timeout_seconds)
-    if timeout_seconds > 0:
-        _, pending = await asyncio.wait({task}, timeout=timeout_seconds)
-        if not pending:
-            _consume(task, name)
-            return True
-    else:
-        pending = {task}
+    try:
+        if timeout_seconds > 0:
+            _, pending = await asyncio.wait({task}, timeout=timeout_seconds)
+            if not pending:
+                _consume(task, name)
+                return True
+        else:
+            pending = {task}
 
-    task.cancel()
-    _abandon(task, name)
-    logger.warning("%s did not finish within %.1fs; cancelled", name, timeout_seconds)
-    return False
+        task.cancel()
+        _abandon(task, name)
+        logger.warning("%s did not finish within %.1fs; cancelled", name, timeout_seconds)
+        if timeout_seconds > 0:
+            metrics.SHUTDOWN_PHASES_TIMED_OUT.labels(component=component).inc()
+        return False
+    finally:
+        metrics.SHUTDOWN_DURATION.labels(component=component).observe(time.monotonic() - started)
 
 
 async def cancel_tasks(
@@ -61,32 +75,40 @@ async def cancel_tasks(
     timeout_seconds: float | None,
 ) -> None:
     """Cancel ``tasks`` and wait for them, optionally bounded by ``timeout_seconds``."""
-    pending: list[asyncio.Task[Any]] = []
-    for task in tasks:
-        if task.done():
-            _consume(task, name)
-        else:
-            pending.append(task)
-    for task in pending:
-        task.cancel()
-    if not pending:
-        return
-    if timeout_seconds is None:
-        await asyncio.gather(*pending, return_exceptions=True)
-        return
+    component = _component(name)
+    started = time.monotonic()
+    try:
+        pending: list[asyncio.Task[Any]] = []
+        for task in tasks:
+            if task.done():
+                _consume(task, name)
+            else:
+                pending.append(task)
+        for task in pending:
+            task.cancel()
+        if not pending:
+            return
+        if timeout_seconds is None:
+            await asyncio.gather(*pending, return_exceptions=True)
+            return
 
-    done, still_pending = await asyncio.wait(set(pending), timeout=max(0.0, timeout_seconds))
-    for task in done:
-        _consume(task, name)
-    for task in still_pending:
-        _abandon(task, name)
-    if still_pending:
-        logger.warning(
-            "%s: %d task(s) did not stop within %.1fs",
-            name,
-            len(still_pending),
-            timeout_seconds,
-        )
+        done, still_pending = await asyncio.wait(set(pending), timeout=max(0.0, timeout_seconds))
+        for task in done:
+            _consume(task, name)
+        for task in still_pending:
+            _abandon(task, name)
+        if still_pending:
+            metrics.SHUTDOWN_ABANDONED_TASKS.labels(component=component).inc(len(still_pending))
+            if timeout_seconds > 0:
+                metrics.SHUTDOWN_PHASES_TIMED_OUT.labels(component=component).inc()
+            logger.warning(
+                "%s: %d task(s) did not stop within %.1fs",
+                name,
+                len(still_pending),
+                timeout_seconds,
+            )
+    finally:
+        metrics.SHUTDOWN_DURATION.labels(component=component).observe(time.monotonic() - started)
 
 
 def _consume(task: asyncio.Task[Any], name: str) -> None:

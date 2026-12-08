@@ -184,6 +184,11 @@ class Settings(BaseSettings):
     # Graceful shutdown budget for the lifespan finally block
     shutdown_timeout_seconds: float = Field(default=10.0, ge=0)
 
+    # Instance identity guard (detects two live processes sharing instance_id)
+    instance_guard_enabled: bool = True
+    instance_guard_ttl_seconds: int = Field(default=60, gt=0)
+    instance_guard_interval_seconds: int = Field(default=20, gt=0)
+
     # Video agent (async ffmpeg rendering)
     video_enabled: bool = True
     video_reconcile_on_startup: bool = True
@@ -284,6 +289,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "STONE_SLOT_LEASE_HEARTBEAT_SECONDS must be smaller than "
                 "STONE_SLOT_LEASE_TTL_SECONDS"
+            )
+        if self.instance_guard_interval_seconds >= self.instance_guard_ttl_seconds:
+            raise ValueError(
+                "STONE_INSTANCE_GUARD_INTERVAL_SECONDS must be smaller than "
+                "STONE_INSTANCE_GUARD_TTL_SECONDS"
             )
         return self
 

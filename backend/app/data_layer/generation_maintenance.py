@@ -22,6 +22,7 @@ async def reconcile_stale_generation_tasks(uow_factory: UowFactory) -> int:
     async with uow_factory() as uow:
         result = await uow.session.execute(
             text(
+                "WITH updated AS ("
                 "UPDATE agent_task "
                 "SET status = 'failed', updated_at = now(), "
                 "result = " + _RESULT_OBJECT + " || "
@@ -29,12 +30,16 @@ async def reconcile_stale_generation_tasks(uow_factory: UowFactory) -> int:
                 "'message', CASE WHEN lease_expires_at IS NULL "
                 "THEN 'Server restarted' ELSE 'Task owner lease expired' END) "
                 "WHERE type IN ('research', 'copywriting') "
-                "AND status IN ('queued', 'running') AND " + _STALE_LEASE
+                "AND status IN ('queued', 'running') AND " + _STALE_LEASE + " "
+                "RETURNING result->>'error' AS reason"
+                ") SELECT reason, count(*)::int AS recovered FROM updated GROUP BY reason"
             )
         )
+        counts = {str(row.reason): int(row.recovered) for row in result.fetchall()}
         await uow.commit()
-    count = int(getattr(result, "rowcount", 0) or 0)
-    if count:
-        metrics.TASK_RECONCILE_RECOVERED.labels(kind="generation").inc(count)
-        logger.warning("marked %s stale generation tasks as failed", count)
-    return count
+    total = sum(counts.values())
+    for reason, count in counts.items():
+        metrics.TASK_RECONCILE_RECOVERED.labels(kind="generation", reason=reason).inc(count)
+    if total:
+        logger.warning("marked %s stale generation tasks as failed", total)
+    return total

@@ -11,17 +11,28 @@ from app.main import create_app
 _STATIC_FAMILIES = (
     "stone_task_lease_renewed_total",
     "stone_task_lease_heartbeat_failures_total",
+    "stone_task_lease_heartbeat_duration_seconds",
+    "stone_task_lease_heartbeat_last_success_timestamp_seconds",
     "stone_task_lease_lost_total",
     "stone_task_reconcile_recovered_total",
+    "stone_task_reconcile_failures_total",
     "stone_task_reconcile_cycles_total",
     "stone_task_reconcile_duration_seconds",
     "stone_slot_leases_active",
     "stone_slot_acquire_total",
     "stone_slot_heartbeat_failures_total",
+    "stone_slot_heartbeat_duration_seconds",
+    "stone_slot_heartbeat_last_success_timestamp_seconds",
     "stone_task_cancel_requests_total",
     "stone_task_cancel_outcomes_total",
     "stone_task_cancel_observed_total",
     "stone_task_cancel_wait_seconds",
+    "stone_shutdown_duration_seconds",
+    "stone_shutdown_phases_timed_out_total",
+    "stone_shutdown_abandoned_tasks_total",
+    "stone_instance_same_id_count",
+    "stone_instance_duplicate_id_total",
+    "stone_instance_guard_failures_total",
 )
 
 

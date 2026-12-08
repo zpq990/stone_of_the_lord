@@ -110,3 +110,37 @@ async def test_reconcile_cycle_fails_open_when_lock_errors(env: Any, monkeypatch
     assert result == 5
     assert calls == 1
     assert _sample("lock_error") == lock_error_before + 1
+
+
+async def test_reconcile_stale_tasks_isolates_and_counts_failures(
+    monkeypatch: Any,
+) -> None:
+    calls: list[str] = []
+
+    async def failing_video(uow_factory: Any) -> int:
+        calls.append("video")
+        raise RuntimeError("video reconciler down")
+
+    async def ok_orchestration(uow_factory: Any) -> int:
+        calls.append("orchestration")
+        return 2
+
+    async def ok_generation(uow_factory: Any) -> int:
+        calls.append("generation")
+        return 3
+
+    monkeypatch.setattr(task_maintenance, "reconcile_stale_video_jobs", failing_video)
+    monkeypatch.setattr(task_maintenance, "reconcile_stale_orchestration_runs", ok_orchestration)
+    monkeypatch.setattr(task_maintenance, "reconcile_stale_generation_tasks", ok_generation)
+    failures_before = (
+        metrics.REGISTRY.get_sample_value("stone_task_reconcile_failures_total", {"kind": "video"})
+        or 0.0
+    )
+
+    assert await task_maintenance.reconcile_stale_tasks(object()) == 5  # type: ignore[arg-type]
+
+    assert calls == ["video", "orchestration", "generation"]
+    assert (
+        metrics.REGISTRY.get_sample_value("stone_task_reconcile_failures_total", {"kind": "video"})
+        == failures_before + 1
+    )

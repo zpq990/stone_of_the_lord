@@ -1,6 +1,6 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.33（视频 / 生成任务跨 worker 取消传播：Redis 取消信号 `task:cancel:v1:{task_id}`、owner watcher、视频与 research/copywriting 取消端点、Web 视频取消与“取消后台生成”；无迁移，OpenAPI 新增两个取消端点）
+> 版本：v1.35（P1 可靠性指标：心跳延迟/最后成功时间、回收原因与失败计数、shutdown 阶段指标、`STONE_INSTANCE_ID` 冲突检测；无迁移，无路由变化）
 > 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图（LangGraph）已落地**；默认仍单 worker，多 worker 压测与跨 Agent LangGraph 编排后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
@@ -607,12 +607,16 @@ def route(user_input: str) -> Intent:
 | `gateway_circuit_breaker_state{agent}` | 熔断状态（待补） |
 | `gateway_sse_active_connections` | 活跃 SSE 连接数（待补） |
 | `stone_task_lease_renewed_total{entity}` / `_heartbeat_failures_total` / `_lost_total{entity}` | v1.34 租约续期/心跳失败/fencing 拒绝 |
-| `stone_task_reconcile_cycles_total{result}` / `_duration_seconds` / `_recovered_total{kind}` | v1.34 回收轮次/耗时/恢复行数 |
+| `stone_task_lease_heartbeat_duration_seconds` / `_last_success_timestamp_seconds` | v1.35 任务租约心跳耗时/最后成功时间 |
+| `stone_task_reconcile_cycles_total{result}` / `_duration_seconds` / `_recovered_total{kind,reason}` / `_failures_total{kind}` | v1.34 回收轮次/耗时/恢复行数；v1.35 恢复原因（`lease_expired`/`server_restarted`）与 reconciler 失败 |
 | `stone_slot_leases_active{resource}` / `stone_slot_acquire_total{resource,result}` / `stone_slot_heartbeat_failures_total` | v1.34 并发槽活跃/获取请求结果/续租失败 |
+| `stone_slot_heartbeat_duration_seconds` / `_last_success_timestamp_seconds` | v1.35 槽位心跳耗时/最后成功时间 |
 | `stone_task_cancel_requests_total{type,result}` / `_outcomes_total{type,outcome}` / `_observed_total{type}` / `_wait_seconds{type}` | v1.34 取消请求/终态/跨 worker 消费/等待耗时 |
+| `stone_shutdown_duration_seconds{component}` / `_phases_timed_out_total{component}` / `_abandoned_tasks_total{component}` | v1.35 shutdown 阶段耗时/超时/放弃任务（测试与事后核对；监听已停时不可抓取） |
+| `stone_instance_same_id_count` / `_duplicate_id_total` / `_guard_failures_total` | v1.35 同 ID 存活进程数/冲突周期/guard Redis 失败 |
 | `stone_db_pool_connections{state}` / `stone_app_info{instance}` | v1.34 DB 连接池状态/实例标识 |
 
-> **分阶段**：M0 落地 trace_id 贯穿 + 结构化日志；v1.34 已先落地多 worker 可靠性指标与 `GET /metrics`（进程内、逐实例抓取，`--workers N` 下不支持聚合）；完整 Prometheus/Grafana/Loki 指标栈与网关指标仍在 M2。
+> **分阶段**：M0 落地 trace_id 贯穿 + 结构化日志；v1.34 已先落地多 worker 可靠性指标与 `GET /metrics`（进程内、逐实例抓取，`--workers N` 下不支持聚合），v1.35 补齐心跳延迟/最后成功、回收原因与失败、shutdown 阶段与实例冲突检测；完整 Prometheus/Grafana/Loki 指标栈、告警规则与网关指标仍在 M2。
 
 ### 5.10 无状态与水平扩展
 
@@ -625,7 +629,8 @@ def route(user_input: str) -> Intent:
 - **有界 shutdown（v1.28）**：lifespan `finally` 使用 `ShutdownBudget`（`STONE_SHUTDOWN_TIMEOUT_SECONDS`，默认 10s）。reconcile/warmup、pipeline、orchestration、video 各有小阶段上限；generation 用剩余预算的 75% 自然收尾，超时后 `GenerationRunner.shutdown(timeout)` 强制取消；心跳、event bus、Redis、engine 关闭均用 `wait_bounded` 包裹。`cancel_tasks` 超时后放弃任务并保留强引用消费迟到异常。runner 增加 `_shutting_down` 门禁，关闭期间新任务返回 503。心跳仍在 runner 收尾之后关闭，避免等待期间租约提前过期。
 - **周期回收互斥（v1.29）**：启动回收与 `task_reconcile_loop` 每轮先执行 `pg_try_advisory_xact_lock(0x53544F4E)`（事务级、非阻塞）；获锁 worker 执行三个 reconciler，其余跳过。锁随事务提交/回滚或连接断开自动释放，不需要 TTL/续租；循环在间隔上叠加 ±20% 抖动。取锁本身异常时 fail-open，执行未加锁回收（reconciler 幂等）。没有持久 leader，每轮临时选主。
 - **NATS 事件总线（v1.30，可选）**：`STONE_EVENT_BUS_BACKEND=nats` 时 `NatsEventBus` 按 `events.{domain}.{entity}.{action}.v1` 发布到 JetStream stream `STONE_EVENTS`；每个订阅过滤创建 durable pull consumer（同一部署 worker 共享，事件只被一个 worker 处理），`Nats-Msg-Id=event_id`、显式 ack、失败 `nak`、达到 `max_deliver` 后 `term`。连接断开自动重连，`/ready` 增加 `event_bus` 检查。默认 inprocess；无索引能力的 worker 不订阅索引事件，避免抢走并 ack。
-- **仍未解决**：LangGraph 编排、worker 崩溃后的执行恢复、多 worker 压测与取消指标。直连视频/生成任务的取消已在 v1.33 支持（Redis 信号 + owner watcher）。编排跨 worker 取消已在 v1.24 支持，共享熔断已在 v1.27 支持，shutdown 已在 v1.28 加总预算，周期回收互斥已在 v1.29 支持，NATS 事件总线已在 v1.30 支持，aggregate 流级回放已在 v1.32 支持。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
+- **实例 ID 冲突检测（v1.35）**：每个进程在 Redis ZSET `instance:live:v1:{STONE_INSTANCE_ID}` 写入随机 `boot_id`（score 为 Redis `TIME` + TTL），周期 `ZREMRANGEBYSCORE` 清理过期成员并 `ZCARD` 统计存活数。存活数 > 1 时设置 `stone_instance_same_id_count`、累加 `stone_instance_duplicate_id_total` 并在状态切换时 warning；Redis 异常只累加 `stone_instance_guard_failures_total`，不阻塞启动/关闭。guard 仅检测：共享 ID 时进程仍启动，避免崩溃残留成员（TTL 内）阻塞合法重启。
+- **仍未解决**：LangGraph 编排（深研图已落地，编排图未做）、worker 崩溃后的执行恢复。直连视频/生成任务的取消已在 v1.33 支持（Redis 信号 + owner watcher）、编排跨 worker 取消在 v1.24、共享熔断在 v1.27、shutdown 总预算在 v1.28、周期回收互斥在 v1.29、NATS 事件总线在 v1.30、aggregate 流级回放在 v1.32、Prometheus 指标与多 worker 压测在 v1.34、P1 可观测性与实例冲突检测在 v1.35。默认仍要求 `--workers 1`；这些项与风险见 `docs/风险与已知问题.md`。
 - 配置（规则表、阈值）走配置中心，多实例一致热更新。
 
 ---
@@ -2083,9 +2088,10 @@ stone-agent/
 2.20 **v1.32 aggregate SSE 跨 worker 回放 ✅ 已完成（2026-12-07）**：aggregate 生成稳定 `aggregate_id`，Redis owner registry（`aggregate:stream:meta:v1:{id}`）保存 tenant/user/intents/meta/终态；合并 producer 脱离 HTTP 响应，客户端断连后继续消费子流并把非 ping 帧写入 `task:stream:v1:{aggregate_id}`；`GET /api/v1/stream/aggregate/{id}` 支持 `after`/`Last-Event-ID` 回放与 tail，缺失终态可由 registry 合成；Web aggregate hook 自动续传。无迁移；OpenAPI 仅新增聚合流端点。执行级恢复、页刷新恢复与 aggregate 指标仍未做。
 2.21 **v1.33 视频 / 生成任务跨 worker 取消 ✅ 已完成（2026-12-07）**：`CancellationStore` 以 `agent_task.id` 写 Redis 信号；视频/生成 runner 的 owner watcher 轮询并取消本地 producer/ffmpeg；新增视频与 research/copywriting 取消端点（写信号 + 最多等待 2s）；Web 视频取消按钮与“取消后台生成”。无迁移；OpenAPI 新增两个取消端点。Redis 故障、owner 崩溃、aggregate 取消与取消指标仍未做。
 2.22 **v1.34 Prometheus 指标与多 worker 压测 ✅ 已完成（2026-12-08）**：新增 `app/common/metrics.py`（独立 `CollectorRegistry`，import 时创建，重复 `create_app` 安全）、`GET /metrics`（`include_in_schema=False`，不鉴权，`STONE_METRICS_ENABLED` 可关）、DB 池自定义 collector 与 `stone_app_info{instance}`；覆盖租约续期/心跳失败/`LeaseLost`、回收 cycle/耗时/恢复行数、槽位活跃/获取结果/续租失败、取消请求/终态/跨 worker 消费/等待耗时。新增 `scripts/loadtest_multiworker.py`（双实例任务/跨实例取消/指标采样/实例 ID 校验/回收演练 `--allow-unreachable`）与 `STONE_LLM_MOCK_DELAY_SECONDS`。无迁移；OpenAPI 快照不变。指标为进程内、逐实例抓取，不支持 `uvicorn --workers N` 聚合；剩余 Redis Cluster/主从演练与 P1/P2 指标见风险文档 §2.8。
+2.23 **v1.35 P1 可靠性指标与实例冲突检测 ✅ 已完成（2026-12-08）**：新增任务租约/槽位心跳耗时直方图与最后成功时间；三个 reconciler 改为带 `RETURNING` 的数据修改 CTE，按 `reason=lease_expired|server_restarted` 聚合恢复行数，`stone_task_reconcile_recovered_total{kind,reason}`；`reconcile_stale_tasks` 按 `(kind, reconciler)` 隔离失败并累加 `stone_task_reconcile_failures_total{kind}`（启动回收路径同样计数）。`common/shutdown.py` 增加 `stone_shutdown_duration_seconds{component}`、`_phases_timed_out_total`（仅非零预算真正超时）、`_abandoned_tasks_total`，component 统一 snake_case。新增 `common/instance_guard.py`：Redis ZSET `instance:live:v1:{instance_id}`（随机 `boot_id`、Redis `TIME` + TTL、过期清理、`transaction=True` 管道），存活数 > 1 时告警并计数；启动不等待首次 touch，关闭在 Redis 之前 best-effort `ZREM`，Redis 异常只计数不阻塞。新增 `STONE_INSTANCE_GUARD_ENABLED/TTL_SECONDS/INTERVAL_SECONDS`（interval < ttl 校验），测试 fixture 关闭 guard；loadtest 脚本恢复统计改为 `kind/reason`。验证：全仓 pytest **485 passed, 4 skipped**（NATS 未配置跳过；新增 guard/心跳/shutdown/回收 reason/失败隔离断言）；ruff check/format、mypy 175 files、import-linter、alembic check、OpenAPI 契约全绿；无迁移/路由变化。真实双 worker（9560/9561，真实 DB/Redis + mock LLM）：不同 ID 时两侧 `same_id_count=1`；把 9561 改为与 9560 相同 ID 后两侧 `same_id_count=2`、`duplicate_id_total` 持续增长并出现共享 ID warning；硬 kill 后以唯一 ID 重启，TTL 到期后恢复 1。任务心跳 duration/last_success 正常增长；无任务时槽位心跳只增长 duration。向 DB 插入一条过期租约与一条 NULL 租约任务，周期回收后 `reason=lease_expired` 与 `reason=server_restarted` 各 1，行状态 failed 且 `result.error` 一致。未覆盖：真实优雅关闭的 `ZREM`（由单测覆盖；真实场景用硬 kill + TTL 验证）、告警规则（无 Prometheus/Alertmanager）、Redis Cluster/主从。
 3. **M2 ⏳ 部分开始**：research 深研图已引入 LangGraph；跨 Agent LangGraph 编排、OpenTelemetry 可观测栈、多实例水平扩展仍后置。
 
-> 当前下一步：Redis Cluster/主从故障演练；P1/P2 指标（心跳延迟与最后成功时间、熔断/NATS/深研/缓存命中与上游失败、网关 HTTP 指标）；LangGraph checkpoint 与跨 Agent 图按需评估。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：Redis Cluster/主从故障演练；P2 指标（熔断/NATS/深研/缓存命中与上游失败、网关 HTTP 指标）与告警规则；LangGraph checkpoint 与跨 Agent 图按需评估。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2470,4 +2476,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.34）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图、Prometheus 指标与多 worker 压测已实现并验收，下一步为 Redis 集群/主从演练、剩余 P1/P2 指标与按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`。*
+*本文档为整合版架构与详细设计稿（v1.35）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图、Prometheus 指标与多 worker 压测、P1 可靠性指标与实例冲突检测已实现并验收，下一步为 Redis 集群/主从演练、剩余 P2 指标/告警规则与按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`。*

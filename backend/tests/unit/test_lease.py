@@ -50,3 +50,8 @@ def test_blank_instance_id_falls_back_to_default() -> None:
 def test_heartbeat_must_be_shorter_than_ttl() -> None:
     with pytest.raises(ValidationError):
         Settings(task_lease_ttl_seconds=10, task_lease_heartbeat_seconds=10)
+
+
+def test_instance_guard_interval_must_be_shorter_than_ttl() -> None:
+    with pytest.raises(ValidationError):
+        Settings(instance_guard_ttl_seconds=20, instance_guard_interval_seconds=20)

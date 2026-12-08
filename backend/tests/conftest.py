@@ -65,6 +65,7 @@ def settings(tmp_path) -> Settings:
             "task_lease_ttl_seconds": 3600,
             "slot_lease_maintenance_enabled": False,
             "slot_lease_ttl_seconds": 3600,
+            "instance_guard_enabled": False,
             "task_stream_read_block_ms": 50,
             "task_stream_status_check_seconds": 0.05,
             "cancellation_poll_seconds": 0.02,

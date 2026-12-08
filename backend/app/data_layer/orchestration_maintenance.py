@@ -22,6 +22,7 @@ async def reconcile_stale_orchestration_runs(uow_factory: UowFactory) -> int:
     async with uow_factory() as uow:
         step_result = await uow.session.execute(
             text(
+                "WITH updated AS ("
                 "UPDATE orchestration_step "
                 "SET status = 'failed', "
                 "error = CASE WHEN EXISTS ("
@@ -31,22 +32,28 @@ async def reconcile_stale_orchestration_runs(uow_factory: UowFactory) -> int:
                 "updated_at = now(), "
                 "finished_at = COALESCE(finished_at, now()) "
                 "WHERE status IN ('queued', 'running') AND run_id IN ("
-                "SELECT id FROM orchestration_run WHERE " + _STALE_LEASE + ")"
+                "SELECT id FROM orchestration_run WHERE " + _STALE_LEASE + ") "
+                "RETURNING error AS reason"
+                ") SELECT reason, count(*)::int AS recovered FROM updated GROUP BY reason"
             )
         )
         run_result = await uow.session.execute(
             text(
+                "WITH updated AS ("
                 "UPDATE orchestration_run "
                 "SET status = 'failed', error = " + _ERROR + ", updated_at = now(), "
                 "result = " + _RESULT_OBJECT + " || "
                 "jsonb_build_object('error', " + _ERROR + ", "
                 "'message', CASE WHEN lease_expires_at IS NULL "
                 "THEN 'Server restarted' ELSE 'Task owner lease expired' END) "
-                "WHERE status IN ('queued', 'running') AND " + _STALE_LEASE
+                "WHERE status IN ('queued', 'running') AND " + _STALE_LEASE + " "
+                "RETURNING error AS reason"
+                ") SELECT reason, count(*)::int AS recovered FROM updated GROUP BY reason"
             )
         )
         task_result = await uow.session.execute(
             text(
+                "WITH updated AS ("
                 "UPDATE agent_task "
                 "SET status = 'failed', updated_at = now(), "
                 "result = " + _RESULT_OBJECT + " || "
@@ -54,16 +61,19 @@ async def reconcile_stale_orchestration_runs(uow_factory: UowFactory) -> int:
                 "'message', CASE WHEN lease_expires_at IS NULL "
                 "THEN 'Server restarted' ELSE 'Task owner lease expired' END) "
                 "WHERE type = 'orchestration' AND status IN ('queued', 'running') "
-                "AND " + _STALE_LEASE
+                "AND " + _STALE_LEASE + " "
+                "RETURNING result->>'error' AS reason"
+                ") SELECT reason, count(*)::int AS recovered FROM updated GROUP BY reason"
             )
         )
+        counts: dict[str, int] = {}
+        for row in (*step_result.fetchall(), *run_result.fetchall(), *task_result.fetchall()):
+            reason = str(row.reason)
+            counts[reason] = counts.get(reason, 0) + int(row.recovered)
         await uow.commit()
-    count = (
-        int(getattr(step_result, "rowcount", 0) or 0)
-        + int(getattr(run_result, "rowcount", 0) or 0)
-        + int(getattr(task_result, "rowcount", 0) or 0)
-    )
+    count = sum(counts.values())
+    for reason, recovered in counts.items():
+        metrics.TASK_RECONCILE_RECOVERED.labels(kind="orchestration", reason=reason).inc(recovered)
     if count:
-        metrics.TASK_RECONCILE_RECOVERED.labels(kind="orchestration").inc(count)
         logger.warning("marked %s stale orchestration rows as failed", count)
     return count

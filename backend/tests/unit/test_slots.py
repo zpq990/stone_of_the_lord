@@ -115,8 +115,12 @@ async def test_heartbeat_renews_member_and_ttl() -> None:
             heartbeat=heartbeat,
         )
         before = float(await redis.zscore("gen:test", slots[0].member))
+        beats = _sample("stone_slot_heartbeat_duration_seconds_count")
+        last_success = _sample("stone_slot_heartbeat_last_success_timestamp_seconds")
         await asyncio.sleep(0.01)
         assert await heartbeat.beat() == 1
+        assert _sample("stone_slot_heartbeat_duration_seconds_count") == beats + 1
+        assert _sample("stone_slot_heartbeat_last_success_timestamp_seconds") > last_success
         after = float(await redis.zscore("gen:test", slots[0].member))
         assert after > before
         assert await redis.pttl("gen:test") > 0
@@ -140,14 +144,33 @@ async def test_heartbeat_does_not_revive_removed_member() -> None:
             heartbeat=heartbeat,
         )
         await redis.zrem("gen:test", slots[0].member)
+        beats = _sample("stone_slot_heartbeat_duration_seconds_count")
+        last_success = _sample("stone_slot_heartbeat_last_success_timestamp_seconds")
         await heartbeat.beat()
         assert await redis.zcard("gen:test") == 0
+        assert _sample("stone_slot_heartbeat_duration_seconds_count") == beats + 1
+        # The local slot set is non-empty, so the cycle still succeeds; only the
+        # Redis ZADD is a no-op for the removed member.
+        assert _sample("stone_slot_heartbeat_last_success_timestamp_seconds") > last_success
     finally:
         await redis.aclose()
 
 
 def _sample(name: str, **labels: str) -> float:
     return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+async def test_heartbeat_without_slots_records_duration_but_not_success() -> None:
+    redis = await _redis()
+    try:
+        heartbeat = SlotLeaseHeartbeat(redis, ttl_seconds=30, interval_seconds=5)
+        beats = _sample("stone_slot_heartbeat_duration_seconds_count")
+        last_success = _sample("stone_slot_heartbeat_last_success_timestamp_seconds")
+        assert await heartbeat.beat() == 0
+        assert _sample("stone_slot_heartbeat_duration_seconds_count") == beats + 1
+        assert _sample("stone_slot_heartbeat_last_success_timestamp_seconds") == last_success
+    finally:
+        await redis.aclose()
 
 
 async def test_slot_metrics_track_acquire_limit_and_release() -> None:

@@ -164,7 +164,7 @@ cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
 |---|---|---|
 | 1 | `GET /health` | `200 {"status":"ok","version":"0.1.0"}` |
 | 2 | `GET /ready` | `200 {"status":"ok","checks":{"db":true,"redis":true,"storage":true,"event_bus":true}}` |
-| 3 | `GET /metrics` | `200 text/plain`，含 `stone_app_info`、`stone_db_pool_connections`、槽位/租约/回收/取消指标；`STONE_METRICS_ENABLED=false` 时 404 |
+| 3 | `GET /metrics` | `200 text/plain`，含 `stone_app_info`、`stone_db_pool_connections`、槽位/租约/回收/取消/心跳/实例 guard 指标；`STONE_METRICS_ENABLED=false` 时 404 |
 | 4 | 未知路径 | `404 {"code":"not_found","trace_id":"..."}`，响应头有 `X-Trace-Id` |
 
 ### 2.3 认证链路
@@ -1380,6 +1380,50 @@ uv run python -m scripts.loadtest_multiworker \
 - 端点：`GET /metrics` 与 `/health` 一样不鉴权、`include_in_schema=False`（不进 OpenAPI/前端契约）；`STONE_METRICS_ENABLED=false` 时 404。
 - 边界：指标为**进程内**，部署须一端口一 uvicorn 进程并逐实例抓取；`uvicorn --workers N` 共享端口时抓取会随机命中不同 worker，计数器抖动，不支持聚合。压测依赖同一套 JWT 密钥、共享 DB/Redis、唯一 `STONE_INSTANCE_ID`；脚本不负责启动/杀 worker。`STONE_LLM_MOCK_DELAY_SECONDS` 仅用于 mock provider 的节奏控制（默认 0）。
 
+### 2.38 P1 可靠性指标与实例冲突检测（v1.35）
+
+> 前置：同 §2.37 的真实 PostgreSQL/Redis。实例 guard 默认开启（`STONE_INSTANCE_GUARD_ENABLED=true`，TTL 60s、interval 20s）；测试 fixture 已关闭，避免单测写真实 Redis。
+
+```bash
+# 1. 单测 + 集成（心跳耗时/最后成功、回收 reason/失败计数、shutdown 指标、实例 guard）
+cd backend
+uv run pytest tests/unit/test_metrics.py tests/unit/test_instance_guard.py \
+  tests/unit/test_shutdown.py tests/unit/test_slots.py tests/unit/test_lease.py \
+  tests/integration/test_task_leases.py tests/integration/test_reconcile_lock.py -q
+# 预期：全部通过（NATS 未配置时另有 4 skipped 不属于本组）
+
+# 2. 启动两个不同实例 ID 的 worker（真实 DB/Redis，mock LLM，guard interval 缩短便于观察）
+cd backend
+STONE_INSTANCE_ID=guard-a STONE_INSTANCE_GUARD_INTERVAL_SECONDS=5 \
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+  uv run uvicorn app.main:app --port 9560 --workers 1 &
+STONE_INSTANCE_ID=guard-b STONE_INSTANCE_GUARD_INTERVAL_SECONDS=5 \
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none \
+STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+  uv run uvicorn app.main:app --port 9561 --workers 1 &
+# 预期：两侧 stone_instance_same_id_count 1，无 duplicate/guard_failures 增量；
+#       stone_task_lease_heartbeat_duration_seconds_count 随心跳增长，
+#       last_success_timestamp_seconds 接近当前时间；无任务时 slot 心跳只增长 duration，last_success 为 0。
+
+# 3. 冲突检测：kill 9561，用与 9560 相同的 ID 重启
+#    两侧 /metrics 预期：
+#    stone_instance_same_id_count 2
+#    stone_instance_duplicate_id_total > 0
+#    日志出现 "STONE_INSTANCE_ID 'guard-a' is shared by 2 live processes"
+#    再 kill 并以唯一 ID 重启；硬 kill 的旧成员保留至 TTL(60s)，到期后 9560 恢复 same_id_count 1
+
+# 4. 回收原因：复用 §2.37 第 4 步的 kill 演练，9561 的 /metrics 预期出现
+#    stone_task_reconcile_recovered_total{kind="generation",reason="lease_expired"} > 0；
+#    NULL 租约（旧版本/无主）路径由集成测试断言 reason="server_restarted"。
+
+# 5. shutdown 指标只在单测断言（进程退出后监听已停，无法再 scrape）：
+#    stone_shutdown_duration_seconds_count{component} / phases_timed_out_total / abandoned_tasks_total 有预期增量。
+```
+
+- 指标范围：新增 `stone_task_lease_heartbeat_duration_seconds` / `_last_success_timestamp_seconds`、`stone_slot_heartbeat_duration_seconds` / `_last_success_timestamp_seconds`、`stone_task_reconcile_recovered_total{kind,reason}`、`stone_task_reconcile_failures_total{kind}`、`stone_shutdown_duration_seconds{component}` / `_phases_timed_out_total` / `_abandoned_tasks_total`、`stone_instance_same_id_count` / `_duplicate_id_total` / `_guard_failures_total`。
+- 边界：实例 guard **只检测不阻止启动**；同 ID 快速重启在 TTL 内可能误报；Redis 不可用时只计数不阻塞。`reason=server_restarted` 表示租约列为 NULL（旧版本/无主），`lease_expired` 表示租约超时。shutdown 指标为事后/测试用途。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1502,6 +1546,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 前置：`.env` 指向独立库，密钥文件未入库
 - [ ] 服务启动：`/health`、`/ready`（db/redis/storage/event_bus）正常，`/metrics` 可抓取
 - [ ] Prometheus 指标与多 worker 压测：`/metrics` 指标族、双实例压测 `verdict OK`、跨实例取消 observed、kill 后回收 `lease_expired`（第 2.37 部分）通过
+- [ ] P1 可靠性指标与实例冲突检测：心跳 duration/last_success、回收 `reason` 拆分、shutdown 指标、同 ID 冲突告警与 TTL 恢复（第 2.38 部分）通过
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧

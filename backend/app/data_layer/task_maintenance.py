@@ -38,15 +38,16 @@ def _next_delay(interval_seconds: float, rng: _RandomSource = random) -> float:
 async def reconcile_stale_tasks(uow_factory: UowFactory) -> int:
     """Run all reconcilers; one failure must not block the others."""
     total = 0
-    for reconcile in (
-        reconcile_stale_video_jobs,
-        reconcile_stale_orchestration_runs,
-        reconcile_stale_generation_tasks,
+    for kind, reconcile in (
+        ("video", reconcile_stale_video_jobs),
+        ("orchestration", reconcile_stale_orchestration_runs),
+        ("generation", reconcile_stale_generation_tasks),
     ):
         try:
             total += await reconcile(uow_factory)
         except Exception:
-            logger.warning("task reconciliation failed", exc_info=True)
+            logger.warning("%s task reconciliation failed", kind, exc_info=True)
+            metrics.TASK_RECONCILE_FAILURES.labels(kind=kind).inc()
     return total
 
 

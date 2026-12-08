@@ -116,18 +116,18 @@ def _label_delta(
     before: dict[str, float],
     after: dict[str, float],
     name: str,
-    label: str,
+    *labels: str,
 ) -> dict[str, float]:
     keys = {key for key in (*before, *after) if key.startswith(f"{name}{{")}
     deltas: dict[str, float] = {}
     for key in keys:
         inner = key[len(name) + 1 : -1]
-        labels = {m.group(1): m.group(2) for m in _LABEL.finditer(inner)}
-        if label not in labels:
+        parsed = {m.group(1): m.group(2) for m in _LABEL.finditer(inner)}
+        if any(label not in parsed for label in labels):
             continue
         delta = after.get(key, 0.0) - before.get(key, 0.0)
         if delta:
-            deltas[labels[label]] = round(delta, 3)
+            deltas["/".join(parsed[label] for label in labels)] = round(delta, 3)
     return deltas
 
 
@@ -363,7 +363,7 @@ def _build_report(
         before, after, "stone_task_reconcile_cycles_total", "result"
     )
     report.reconcile_recovered = _label_delta(
-        before, after, "stone_task_reconcile_recovered_total", "kind"
+        before, after, "stone_task_reconcile_recovered_total", "kind", "reason"
     )
     report.cancel_requests = {
         f"{typ}/{result}": value

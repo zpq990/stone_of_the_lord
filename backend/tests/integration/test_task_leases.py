@@ -165,7 +165,11 @@ async def test_heartbeat_renews_only_owned_active_rows(env, create_user):
         entity: _sample("stone_task_lease_renewed_total", entity=entity)
         for entity in ("agent_task", "video_task", "orchestration_run")
     }
+    beats = _sample("stone_task_lease_heartbeat_duration_seconds_count")
+    last_success = _sample("stone_task_lease_heartbeat_last_success_timestamp_seconds")
     assert await heartbeat.beat() == 5
+    assert _sample("stone_task_lease_heartbeat_duration_seconds_count") == beats + 1
+    assert _sample("stone_task_lease_heartbeat_last_success_timestamp_seconds") > last_success
     assert _sample("stone_task_lease_renewed_total", entity="agent_task") == (
         renewed["agent_task"] + 3
     )
@@ -237,10 +241,22 @@ async def test_video_reconcile_respects_leases(env, create_user):
         env, user, lease_expires_at=_lease(expired=True)
     )
     legacy_task, legacy_video = await _add_video_task(env, user, lease_expires_at=None)
+    expired_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="video", reason="lease_expired"
+    )
+    restarted_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="video", reason="server_restarted"
+    )
 
     count = await reconcile_stale_video_jobs(env.app.state.uow_factory)
 
     assert count == 4
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="video", reason="lease_expired"
+    ) == (expired_before + 2)
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="video", reason="server_restarted"
+    ) == (restarted_before + 2)
     assert (await _get(env, AgentTask, live_task)).status == "running"
     assert (await _get(env, VideoTask, live_video)).status == "running"
 
@@ -276,10 +292,22 @@ async def test_generation_reconcile_handles_only_agent_tasks(env, create_user):
     live = await _add_agent_task(
         env, user, task_type="research", lease_expires_at=_lease(expired=False)
     )
+    expired_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="generation", reason="lease_expired"
+    )
+    restarted_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="generation", reason="server_restarted"
+    )
 
     count = await reconcile_stale_generation_tasks(env.app.state.uow_factory)
 
     assert count == 2
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="generation", reason="lease_expired"
+    ) == (expired_before + 1)
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="generation", reason="server_restarted"
+    ) == (restarted_before + 1)
     expired_row = await _get(env, AgentTask, expired)
     assert expired_row is not None
     assert expired_row.status == "failed"
@@ -307,10 +335,22 @@ async def test_orchestration_reconcile_follows_run_lease(env, create_user):
     legacy_task, legacy_run, legacy_step = await _add_orchestration_run(
         env, user, lease_expires_at=None
     )
+    expired_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="orchestration", reason="lease_expired"
+    )
+    restarted_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="orchestration", reason="server_restarted"
+    )
 
     count = await reconcile_stale_orchestration_runs(env.app.state.uow_factory)
 
     assert count == 6
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="orchestration", reason="lease_expired"
+    ) == (expired_before + 3)
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="orchestration", reason="server_restarted"
+    ) == (restarted_before + 3)
     live = await _get(env, OrchestrationRun, live_run)
     assert live is not None
     assert live.status == "running"
@@ -342,11 +382,13 @@ async def test_fenced_update_rejects_reconciled_task(env, create_user):
     task_id = await _add_agent_task(
         env, user, task_type="research", lease_expires_at=_lease(expired=True)
     )
-    recovered_before = _sample("stone_task_reconcile_recovered_total", kind="generation")
-    await reconcile_stale_generation_tasks(env.app.state.uow_factory)
-    assert _sample("stone_task_reconcile_recovered_total", kind="generation") == (
-        recovered_before + 1
+    recovered_before = _sample(
+        "stone_task_reconcile_recovered_total", kind="generation", reason="lease_expired"
     )
+    await reconcile_stale_generation_tasks(env.app.state.uow_factory)
+    assert _sample(
+        "stone_task_reconcile_recovered_total", kind="generation", reason="lease_expired"
+    ) == (recovered_before + 1)
 
     with pytest.raises(LeaseLost):
         await env.app.state.data_layer.update(

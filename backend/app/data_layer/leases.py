@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 
 from sqlalchemy import update
@@ -69,24 +70,29 @@ class TaskLeaseHeartbeat:
             await asyncio.sleep(self.interval_seconds)
 
     async def beat(self) -> int:
+        started = time.monotonic()
         now = self.clock.now()
         expires_at = now + timedelta(seconds=self.ttl_seconds)
         renewed: dict[str, int] = {}
-        async with self.uow_factory() as uow:
-            for model in (AgentTask, VideoTask, OrchestrationRun):
-                conditions = [
-                    model.owner_id == self.owner_id,
-                    model.status.in_(_ACTIVE_STATUSES),
-                ]
-                if self.not_before is not None:
-                    conditions.append(model.heartbeat_at >= self.not_before)
-                result = await uow.session.execute(
-                    update(model)
-                    .where(*conditions)
-                    .values(lease_expires_at=expires_at, heartbeat_at=now)
-                )
-                renewed[_ENTITY_LABELS[model]] = int(getattr(result, "rowcount", 0) or 0)
-            await uow.commit()
+        try:
+            async with self.uow_factory() as uow:
+                for model in (AgentTask, VideoTask, OrchestrationRun):
+                    conditions = [
+                        model.owner_id == self.owner_id,
+                        model.status.in_(_ACTIVE_STATUSES),
+                    ]
+                    if self.not_before is not None:
+                        conditions.append(model.heartbeat_at >= self.not_before)
+                    result = await uow.session.execute(
+                        update(model)
+                        .where(*conditions)
+                        .values(lease_expires_at=expires_at, heartbeat_at=now)
+                    )
+                    renewed[_ENTITY_LABELS[model]] = int(getattr(result, "rowcount", 0) or 0)
+                await uow.commit()
+        finally:
+            metrics.TASK_LEASE_HEARTBEAT_DURATION.observe(time.monotonic() - started)
+        metrics.TASK_LEASE_HEARTBEAT_LAST_SUCCESS.set(time.time())
         for entity, count in renewed.items():
             if count:
                 metrics.TASK_LEASE_RENEWED.labels(entity=entity).inc(count)

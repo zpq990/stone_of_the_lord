@@ -60,11 +60,28 @@ TASK_LEASE_LOST = Counter(
     ["entity"],
     registry=REGISTRY,
 )
+TASK_LEASE_HEARTBEAT_DURATION = Histogram(
+    "stone_task_lease_heartbeat_duration_seconds",
+    "Wall time of one task-lease heartbeat cycle.",
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
+    registry=REGISTRY,
+)
+TASK_LEASE_HEARTBEAT_LAST_SUCCESS = Gauge(
+    "stone_task_lease_heartbeat_last_success_timestamp_seconds",
+    "Unix time of the last successful task-lease heartbeat.",
+    registry=REGISTRY,
+)
 
 # Lease-aware reconciliation (data_layer/task_maintenance.py).
 TASK_RECONCILE_RECOVERED = Counter(
     "stone_task_reconcile_recovered_total",
     "Stale task rows marked failed by reconciliation.",
+    ["kind", "reason"],
+    registry=REGISTRY,
+)
+TASK_RECONCILE_FAILURES = Counter(
+    "stone_task_reconcile_failures_total",
+    "Reconciler invocations that raised.",
     ["kind"],
     registry=REGISTRY,
 )
@@ -99,6 +116,17 @@ SLOT_HEARTBEAT_FAILURES = Counter(
     "Slot lease heartbeat cycles that raised.",
     registry=REGISTRY,
 )
+SLOT_HEARTBEAT_DURATION = Histogram(
+    "stone_slot_heartbeat_duration_seconds",
+    "Wall time of one slot-lease heartbeat cycle.",
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5),
+    registry=REGISTRY,
+)
+SLOT_HEARTBEAT_LAST_SUCCESS = Gauge(
+    "stone_slot_heartbeat_last_success_timestamp_seconds",
+    "Unix time of the last successful slot renewal; no-slot cycles do not update it.",
+    registry=REGISTRY,
+)
 
 # Cooperative cancellation (common/cancellation.py callers).
 TASK_CANCEL_REQUESTS = Counter(
@@ -124,6 +152,47 @@ TASK_CANCEL_WAIT = Histogram(
     "Seconds the cancel endpoint waited for the owning worker.",
     ["type"],
     buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0),
+    registry=REGISTRY,
+)
+
+# Graceful shutdown (common/shutdown.py). These are forensic/test metrics: the
+# HTTP listener is normally closed before lifespan shutdown, so Prometheus may
+# not be able to scrape them in production.
+SHUTDOWN_DURATION = Histogram(
+    "stone_shutdown_duration_seconds",
+    "Wall time of one bounded shutdown step.",
+    ["component"],
+    buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    registry=REGISTRY,
+)
+SHUTDOWN_PHASES_TIMED_OUT = Counter(
+    "stone_shutdown_phases_timed_out_total",
+    "Shutdown steps that exceeded their non-zero budget.",
+    ["component"],
+    registry=REGISTRY,
+)
+SHUTDOWN_ABANDONED_TASKS = Counter(
+    "stone_shutdown_abandoned_tasks_total",
+    "Tasks abandoned after their bounded shutdown wait.",
+    ["component"],
+    registry=REGISTRY,
+)
+
+# Instance identity guard (common/instance_guard.py). The ZSET is scoped to one
+# instance id; a value above 1 means two live processes share STONE_INSTANCE_ID.
+INSTANCE_SAME_ID_COUNT = Gauge(
+    "stone_instance_same_id_count",
+    "Live processes currently sharing this process's STONE_INSTANCE_ID.",
+    registry=REGISTRY,
+)
+INSTANCE_DUPLICATE_ID = Counter(
+    "stone_instance_duplicate_id_total",
+    "Instance-guard cycles that observed another live process with the same id.",
+    registry=REGISTRY,
+)
+INSTANCE_GUARD_FAILURES = Counter(
+    "stone_instance_guard_failures_total",
+    "Instance-guard cycles that raised while talking to Redis.",
     registry=REGISTRY,
 )
 

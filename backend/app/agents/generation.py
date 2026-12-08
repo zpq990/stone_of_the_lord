@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -155,16 +156,22 @@ class SlotLeaseHeartbeat:
             await asyncio.sleep(self.interval_seconds)
 
     async def beat(self) -> int:
+        started = time.monotonic()
         slots = list(self._slots.values())
         if not slots:
+            metrics.SLOT_HEARTBEAT_DURATION.observe(time.monotonic() - started)
             return 0
-        seconds, micros = await self.redis.time()
-        expires_at = float(seconds) + float(micros) / 1_000_000 + self.ttl_seconds
-        async with self.redis.pipeline(transaction=False) as pipe:
-            for slot in slots:
-                pipe.zadd(slot.key, {slot.member: expires_at}, xx=True)
-                pipe.pexpire(slot.key, self.ttl_seconds * 2000)
-            await pipe.execute()
+        try:
+            seconds, micros = await self.redis.time()
+            expires_at = float(seconds) + float(micros) / 1_000_000 + self.ttl_seconds
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for slot in slots:
+                    pipe.zadd(slot.key, {slot.member: expires_at}, xx=True)
+                    pipe.pexpire(slot.key, self.ttl_seconds * 2000)
+                await pipe.execute()
+        finally:
+            metrics.SLOT_HEARTBEAT_DURATION.observe(time.monotonic() - started)
+        metrics.SLOT_HEARTBEAT_LAST_SUCCESS.set(time.time())
         return len(slots)
 
 
