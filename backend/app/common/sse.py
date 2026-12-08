@@ -10,6 +10,8 @@ from typing import Any
 
 from fastapi.responses import StreamingResponse
 
+from app.common import metrics
+
 SSE_MEDIA_TYPE = "text/event-stream; charset=utf-8"
 
 
@@ -66,9 +68,22 @@ async def heartbeat(interval: float = 15.0) -> AsyncIterator[str]:
         await asyncio.sleep(interval)
 
 
-def sse_response(source: AsyncIterator[str]) -> StreamingResponse:
+async def _tracked(
+    source: AsyncIterator[str],
+    kind: str,
+) -> AsyncIterator[str]:
+    # Only count a connection once the client starts consuming the response.
+    metrics.SSE_ACTIVE_CONNECTIONS.labels(kind=kind).inc()
+    try:
+        async for chunk in source:
+            yield chunk
+    finally:
+        metrics.SSE_ACTIVE_CONNECTIONS.labels(kind=kind).dec()
+
+
+def sse_response(source: AsyncIterator[str], *, kind: str) -> StreamingResponse:
     return StreamingResponse(
-        source,
+        _tracked(source, kind),
         media_type=SSE_MEDIA_TYPE,
         headers={
             "Cache-Control": "no-cache",

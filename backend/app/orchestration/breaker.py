@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from redis.exceptions import WatchError
 
+from app.common import metrics
 from app.core.config import Settings
 
 if TYPE_CHECKING:
@@ -36,7 +37,21 @@ class BreakerState(StrEnum):
     HALF_OPEN = "half_open"
 
 
+_STATE_VALUES = {
+    BreakerState.CLOSED: 0.0,
+    BreakerState.HALF_OPEN: 1.0,
+    BreakerState.OPEN: 2.0,
+}
+
+
+def _set_state_gauge(intent: str, state: BreakerState) -> None:
+    metrics.GATEWAY_BREAKER_STATE.labels(intent=intent).set(_STATE_VALUES[state])
+
+
 class Breaker(Protocol):
+    @property
+    def state(self) -> BreakerState: ...
+
     async def allow(self) -> tuple[bool, float]:
         """Return ``(allowed, retry_after_seconds)``."""
 
@@ -59,6 +74,7 @@ class CircuitBreaker:
     def __init__(
         self,
         *,
+        intent: str,
         failure_threshold: int = 5,
         cooldown_seconds: float = 30.0,
         half_open_probes: int = 1,
@@ -66,6 +82,7 @@ class CircuitBreaker:
         enabled: bool = True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.intent = intent
         self.failure_threshold = failure_threshold
         self.cooldown_seconds = cooldown_seconds
         self.half_open_probes = half_open_probes
@@ -77,10 +94,12 @@ class CircuitBreaker:
         self._probes = 0
         self._opened_at = 0.0
         self._probe_expires_at = 0.0
+        self._set_state(BreakerState.CLOSED)
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> CircuitBreaker:
+    def from_settings(cls, settings: Settings, *, intent: str) -> CircuitBreaker:
         return cls(
+            intent=intent,
             failure_threshold=settings.gateway_breaker_failure_threshold,
             cooldown_seconds=settings.gateway_breaker_cooldown_seconds,
             half_open_probes=settings.gateway_breaker_half_open_probes,
@@ -106,7 +125,7 @@ class CircuitBreaker:
             elapsed = now - self._opened_at
             if elapsed < self.cooldown_seconds:
                 return False, self.cooldown_seconds - elapsed
-            self._state = BreakerState.HALF_OPEN
+            self._set_state(BreakerState.HALF_OPEN)
             self._probes = 0
             self._probe_expires_at = now + self.probe_lease_seconds
 
@@ -131,7 +150,7 @@ class CircuitBreaker:
         if self._state is BreakerState.HALF_OPEN and self._clock() >= self._probe_expires_at:
             # The probe lease expired and was already treated as a failure.
             return
-        self._state = BreakerState.CLOSED
+        self._set_state(BreakerState.CLOSED)
         self._failures = 0
         self._probes = 0
         self._opened_at = 0.0
@@ -147,10 +166,14 @@ class CircuitBreaker:
             self._open()
 
     def _open(self, now: float | None = None) -> None:
-        self._state = BreakerState.OPEN
+        self._set_state(BreakerState.OPEN)
         self._opened_at = self._clock() if now is None else now
         self._probes = 0
         self._probe_expires_at = 0.0
+
+    def _set_state(self, state: BreakerState) -> None:
+        self._state = state
+        _set_state_gauge(self.intent, state)
 
 
 class RedisCircuitBreaker:
@@ -191,6 +214,8 @@ class RedisCircuitBreaker:
             math.ceil(cooldown_seconds + probe_lease_seconds + _STATE_TTL_GRACE_SECONDS),
         )
         self._last_warning = 0.0
+        self._last_state = BreakerState.CLOSED
+        _set_state_gauge(self.intent, self._last_state)
 
     @classmethod
     def from_settings(cls, settings: Settings, *, intent: str, redis: Redis) -> RedisCircuitBreaker:
@@ -206,12 +231,22 @@ class RedisCircuitBreaker:
             enabled=settings.gateway_breaker_enabled,
         )
 
+    @property
+    def state(self) -> BreakerState:
+        """Last state observed by this process (not a live Redis read)."""
+        return self._last_state
+
+    def _observe_state(self, state: BreakerState) -> None:
+        self._last_state = state
+        _set_state_gauge(self.intent, state)
+
     async def allow(self) -> tuple[bool, float]:
         if not self.enabled:
             return True, 0.0
         try:
             return await asyncio.wait_for(self._allow(), timeout=self.redis_timeout_seconds)
         except Exception:
+            metrics.GATEWAY_BREAKER_FAIL_OPEN.labels(intent=self.intent, op="allow").inc()
             self._warn("gateway breaker unavailable; allowing request")
             return True, 0.0
 
@@ -221,6 +256,7 @@ class RedisCircuitBreaker:
         try:
             await asyncio.wait_for(self._record_success(), timeout=self.redis_timeout_seconds)
         except Exception:
+            metrics.GATEWAY_BREAKER_FAIL_OPEN.labels(intent=self.intent, op="record_success").inc()
             self._warn("gateway breaker unavailable; dropping success")
 
     async def record_failure(self) -> None:
@@ -229,11 +265,13 @@ class RedisCircuitBreaker:
         try:
             await asyncio.wait_for(self._record_failure(), timeout=self.redis_timeout_seconds)
         except Exception:
+            metrics.GATEWAY_BREAKER_FAIL_OPEN.labels(intent=self.intent, op="record_failure").inc()
             self._warn("gateway breaker unavailable; dropping failure")
 
     async def _allow(self) -> tuple[bool, float]:
         raw = await self.redis.hgetall(self.key)
         state, _, _, _, _ = _decode(raw)
+        self._observe_state(state)
         if state is BreakerState.CLOSED:
             return True, 0.0
 
@@ -243,6 +281,7 @@ class RedisCircuitBreaker:
                     await pipe.watch(self.key)
                     raw = await pipe.hgetall(self.key)
                     state, failures, opened_at, probes, probe_expires_at = _decode(raw)
+                    self._observe_state(state)
                     if state is BreakerState.CLOSED:
                         return True, 0.0
 
@@ -255,6 +294,7 @@ class RedisCircuitBreaker:
                         probes = self.half_open_probes
                         probe_expires_at = now + self.probe_lease_seconds
                         opened_at = 0.0
+                        self._observe_state(state)
                         logger.info("gateway circuit half-open (intent=%s)", self.intent)
 
                     if probes <= 0:
@@ -262,6 +302,7 @@ class RedisCircuitBreaker:
                             return False, max(1.0, probe_expires_at - now)
                         self._queue_open(pipe, now, failures)
                         await pipe.execute()
+                        self._observe_state(BreakerState.OPEN)
                         logger.info("gateway circuit probe expired (intent=%s)", self.intent)
                         return False, self.cooldown_seconds
 
@@ -274,6 +315,7 @@ class RedisCircuitBreaker:
                         probe_expires_at=probe_expires_at,
                     )
                     await pipe.execute()
+                    self._observe_state(BreakerState.HALF_OPEN)
                     return True, 0.0
             except WatchError:
                 await self._backoff(attempt)
@@ -286,6 +328,7 @@ class RedisCircuitBreaker:
         if not raw:
             return
         state, failures, _, _, probe_expires_at = _decode(raw)
+        self._observe_state(state)
         if state is BreakerState.OPEN:
             return
         if state is BreakerState.CLOSED and failures == 0:
@@ -301,6 +344,7 @@ class RedisCircuitBreaker:
                     if not raw:
                         return
                     state, failures, _, _, probe_expires_at = _decode(raw)
+                    self._observe_state(state)
                     if state is BreakerState.OPEN:
                         return
                     if state is BreakerState.HALF_OPEN and await self._now() >= probe_expires_at:
@@ -308,6 +352,7 @@ class RedisCircuitBreaker:
                     pipe.multi()  # type: ignore[no-untyped-call]
                     pipe.delete(self.key)
                     await pipe.execute()
+                    self._observe_state(BreakerState.CLOSED)
                     logger.info("gateway circuit closed (intent=%s)", self.intent)
                     return
             except WatchError:
@@ -318,6 +363,7 @@ class RedisCircuitBreaker:
     async def _record_failure(self) -> None:
         raw = await self.redis.hgetall(self.key)
         state, _, _, _, _ = _decode(raw)
+        self._observe_state(state)
         if state is BreakerState.OPEN:
             return
 
@@ -327,6 +373,7 @@ class RedisCircuitBreaker:
                     await pipe.watch(self.key)
                     raw = await pipe.hgetall(self.key)
                     state, failures, _, _, _ = _decode(raw)
+                    self._observe_state(state)
                     if state is BreakerState.OPEN:
                         return
 
@@ -335,6 +382,7 @@ class RedisCircuitBreaker:
                         now = await self._now()
                         self._queue_open(pipe, now, failures)
                         await pipe.execute()
+                        self._observe_state(BreakerState.OPEN)
                         logger.info("gateway circuit opened (intent=%s)", self.intent)
                         return
 
@@ -347,6 +395,7 @@ class RedisCircuitBreaker:
                         probe_expires_at=0.0,
                     )
                     await pipe.execute()
+                    self._observe_state(BreakerState.CLOSED)
                     return
             except WatchError:
                 await self._backoff(attempt)
@@ -412,7 +461,7 @@ def build_breaker(
 ) -> Breaker:
     """Build the configured breaker for one intent."""
     if not settings.gateway_breaker_enabled:
-        return CircuitBreaker(enabled=False)
+        return CircuitBreaker(intent=intent, enabled=False)
     if settings.gateway_breaker_backend == "redis":
         if redis is None:
             logger.warning(
@@ -422,7 +471,7 @@ def build_breaker(
             )
         else:
             return RedisCircuitBreaker.from_settings(settings, intent=intent, redis=redis)
-    return CircuitBreaker.from_settings(settings)
+    return CircuitBreaker.from_settings(settings, intent=intent)
 
 
 def _decode(raw: Mapping[Any, Any]) -> tuple[BreakerState, int, float, int, float]:

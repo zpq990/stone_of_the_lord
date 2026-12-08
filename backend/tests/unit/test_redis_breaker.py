@@ -7,6 +7,7 @@ from typing import Any
 import fakeredis.aioredis
 import pytest
 
+from app.common import metrics
 from app.core.config import Settings
 from app.orchestration.breaker import (
     CircuitBreaker,
@@ -196,11 +197,23 @@ async def test_redis_error_fails_open() -> None:
         async def time(self) -> list[int]:
             raise RuntimeError("redis down")
 
-    breaker = RedisCircuitBreaker(redis=BrokenRedis(), intent="research")  # type: ignore[arg-type]
+    breaker = RedisCircuitBreaker(redis=BrokenRedis(), intent="fail-open-error")  # type: ignore[arg-type]
+
+    def failed(op: str) -> float:
+        return (
+            metrics.REGISTRY.get_sample_value(
+                "stone_gateway_breaker_fail_open_total",
+                {"intent": "fail-open-error", "op": op},
+            )
+            or 0.0
+        )
 
     assert await breaker.allow() == (True, 0.0)
     await breaker.record_failure()
     await breaker.record_success()
+    assert failed("allow") == 1.0
+    assert failed("record_failure") == 1.0
+    assert failed("record_success") == 1.0
 
 
 async def test_redis_timeout_fails_open() -> None:

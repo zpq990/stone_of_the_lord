@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,7 @@ from app.agents.research.service import ResearchService
 from app.agents.video.runner import VideoJobRunner
 from app.agents.video.schemas import VideoJobCreate
 from app.agents.video.service import VideoService
+from app.common import metrics
 from app.common.aggregate_stream import AggregateStreamRegistry
 from app.common.casing import camelize
 from app.common.errors import (
@@ -187,66 +189,103 @@ class GatewayPipeline:
                 details={"responseMode": request.response_mode},
             )
         if request.response_mode == "aggregate":
-            return await self._dispatch_aggregate(
-                request=request,
-                principal=principal,
-                trace_id=trace_id,
-                data_layer=data_layer,
-                runner=runner,
-                search=search,
-                retrieval=retrieval,
-                on_complete=on_complete,
-            )
+            started = time.monotonic()
+            result = "ok"
+            try:
+                return await self._dispatch_aggregate(
+                    request=request,
+                    principal=principal,
+                    trace_id=trace_id,
+                    data_layer=data_layer,
+                    runner=runner,
+                    search=search,
+                    retrieval=retrieval,
+                    on_complete=on_complete,
+                )
+            except BaseException:
+                result = "error"
+                raise
+            finally:
+                metrics.GATEWAY_REQUESTS.labels(
+                    intent="aggregate",
+                    layer="aggregate",
+                    mode="aggregate",
+                    result=result,
+                ).inc()
+                metrics.GATEWAY_REQUEST_DURATION.labels(
+                    intent="aggregate", mode="aggregate"
+                ).observe(time.monotonic() - started)
 
         decision = await self._decide(request)
         mode = self._resolve_mode(decision.intent, request.response_mode)
-        breaker = self.breaker_for(decision.intent)
-        if decision.intent in _EXECUTABLE:
-            allowed, retry_after = await breaker.allow()
-            if not allowed:
-                raise ServiceUnavailable(
-                    "Gateway circuit is open for this intent",
-                    details={"intent": decision.intent},
-                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
-                )
-
+        started = time.monotonic()
+        result = "ok"
         try:
-            outcome = await self._run(
-                decision=decision,
-                mode=mode,
-                request=request,
-                principal=principal,
-                trace_id=trace_id,
-                data_layer=data_layer,
-                runner=runner,
-                search=search,
-                retrieval=retrieval,
-                video_runner=video_runner,
-                orchestration_service=orchestration_service,
-                breaker=breaker,
-                on_complete=on_complete,
-            )
-        except AppError as exc:
-            if decision.intent in _EXECUTABLE and isinstance(exc, (UpstreamError, UpstreamTimeout)):
-                await breaker.record_failure()
-            raise
-        except Exception:
+            breaker = self.breaker_for(decision.intent)
             if decision.intent in _EXECUTABLE:
-                await breaker.record_failure()
+                allowed, retry_after = await breaker.allow()
+                if not allowed:
+                    metrics.GATEWAY_BREAKER_REJECTED.labels(intent=decision.intent).inc()
+                    raise ServiceUnavailable(
+                        "Gateway circuit is open for this intent",
+                        details={"intent": decision.intent},
+                        headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                    )
+
+            try:
+                outcome = await self._run(
+                    decision=decision,
+                    mode=mode,
+                    request=request,
+                    principal=principal,
+                    trace_id=trace_id,
+                    data_layer=data_layer,
+                    runner=runner,
+                    search=search,
+                    retrieval=retrieval,
+                    video_runner=video_runner,
+                    orchestration_service=orchestration_service,
+                    breaker=breaker,
+                    on_complete=on_complete,
+                )
+            except AppError as exc:
+                if decision.intent in _EXECUTABLE and isinstance(
+                    exc, (UpstreamError, UpstreamTimeout)
+                ):
+                    await breaker.record_failure()
+                raise
+            except Exception:
+                if decision.intent in _EXECUTABLE:
+                    await breaker.record_failure()
+                raise
+
+            if decision.intent in _EXECUTABLE:
+                if outcome.stream is not None:
+                    outcome.stream = self._monitor(outcome.stream, breaker, decision.intent)
+                elif outcome.mode != "async" and outcome.status_code < 400:
+                    await breaker.record_success()
+
+            if on_complete is not None:
+                if outcome.stream is not None:
+                    outcome.stream = self._finalize(outcome.stream, outcome, on_complete)
+                elif outcome.mode != "async":
+                    await on_complete(outcome)
+            if outcome.status_code >= 400:
+                result = "error"
+            return outcome
+        except BaseException:
+            result = "error"
             raise
-
-        if decision.intent in _EXECUTABLE:
-            if outcome.stream is not None:
-                outcome.stream = self._monitor(outcome.stream, breaker)
-            elif outcome.mode != "async" and outcome.status_code < 400:
-                await breaker.record_success()
-
-        if on_complete is not None:
-            if outcome.stream is not None:
-                outcome.stream = self._finalize(outcome.stream, outcome, on_complete)
-            elif outcome.mode != "async":
-                await on_complete(outcome)
-        return outcome
+        finally:
+            metrics.GATEWAY_REQUESTS.labels(
+                intent=decision.intent,
+                layer=decision.layer,
+                mode=mode,
+                result=result,
+            ).inc()
+            metrics.GATEWAY_REQUEST_DURATION.labels(intent=decision.intent, mode=mode).observe(
+                time.monotonic() - started
+            )
 
     async def _dispatch_aggregate(
         self,
@@ -291,6 +330,7 @@ class GatewayPipeline:
             breaker = self.breaker_for(intent)
             allowed, retry_after = await breaker.allow()
             if not allowed:
+                metrics.GATEWAY_BREAKER_REJECTED.labels(intent=intent).inc()
                 for slot in slots:
                     await slot.release()
                 raise ServiceUnavailable(
@@ -405,7 +445,7 @@ class GatewayPipeline:
                     agent=intent,
                     task_id=outcome.task_id,
                     model=models[intent],
-                    stream=self._monitor(outcome.stream, breakers[intent]),
+                    stream=self._monitor(outcome.stream, breakers[intent], intent),
                 )
             )
 
@@ -1033,7 +1073,7 @@ class GatewayPipeline:
         on_complete: CompleteCallback | None,
     ) -> None:
         async def _drain() -> None:
-            monitored = self._monitor(stream, breaker)
+            monitored = self._monitor(stream, breaker, outcome.intent)
             try:
                 async for _ in monitored:
                     pass
@@ -1072,13 +1112,38 @@ class GatewayPipeline:
         self,
         stream: AsyncIterator[str],
         breaker: Breaker,
+        intent: str,
     ) -> AsyncIterator[str]:
+        started = time.monotonic()
+        saw_done = False
+        saw_error = False
+        cancelled = False
         try:
             async for chunk in stream:
+                parsed = parse_sse_frame(chunk)
+                if parsed is not None:
+                    event, _ = parsed
+                    saw_done = saw_done or event == "done"
+                    saw_error = saw_error or event == "error"
                 await self._observe(chunk, breaker)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            cancelled = not (saw_done or saw_error)
+            raise
         finally:
             await close_stream(stream)
+            if cancelled:
+                result = "cancelled"
+            elif saw_error:
+                result = "error"
+            elif saw_done:
+                result = "completed"
+            else:
+                result = "incomplete"
+            metrics.GATEWAY_STREAM_TERMINAL.labels(intent=intent, result=result).inc()
+            metrics.GATEWAY_STREAM_DURATION.labels(intent=intent).observe(
+                time.monotonic() - started
+            )
 
     @staticmethod
     async def _observe(chunk: str, breaker: Breaker) -> None:

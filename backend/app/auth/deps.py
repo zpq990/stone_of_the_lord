@@ -51,6 +51,7 @@ async def get_principal(
             redis,
             key=f"rl:auth:{principal.user_id}",
             limit=settings.rate_limit_auth_per_min,
+            scope="auth",
         )
     return principal
 

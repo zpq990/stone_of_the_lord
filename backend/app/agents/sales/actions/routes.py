@@ -95,6 +95,7 @@ async def plan_action(
         redis,
         key=f"rl:sales_action:{principal.user_id}",
         limit=request.app.state.settings.sales_action_rate_limit_per_min,
+        scope="sales_action",
     )
     result = await service.plan(principal, payload)
     await _audit(

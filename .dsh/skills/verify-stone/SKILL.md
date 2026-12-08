@@ -164,7 +164,7 @@ cd backend && uv run uvicorn app.main:app --port 9560 --workers 1
 |---|---|---|
 | 1 | `GET /health` | `200 {"status":"ok","version":"0.1.0"}` |
 | 2 | `GET /ready` | `200 {"status":"ok","checks":{"db":true,"redis":true,"storage":true,"event_bus":true}}` |
-| 3 | `GET /metrics` | `200 text/plain`，含 `stone_app_info`、`stone_db_pool_connections`、槽位/租约/回收/取消/心跳/实例 guard 指标；`STONE_METRICS_ENABLED=false` 时 404 |
+| 3 | `GET /metrics` | `200 text/plain`，含 `stone_app_info`、`stone_db_pool_connections`、槽位/租约/回收/取消/心跳/实例 guard/网关/NATS/深研/搜索指标；`STONE_METRICS_ENABLED=false` 时 404 |
 | 4 | 未知路径 | `404 {"code":"not_found","trace_id":"..."}`，响应头有 `X-Trace-Id` |
 
 ### 2.3 认证链路
@@ -1424,6 +1424,61 @@ STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
 - 指标范围：新增 `stone_task_lease_heartbeat_duration_seconds` / `_last_success_timestamp_seconds`、`stone_slot_heartbeat_duration_seconds` / `_last_success_timestamp_seconds`、`stone_task_reconcile_recovered_total{kind,reason}`、`stone_task_reconcile_failures_total{kind}`、`stone_shutdown_duration_seconds{component}` / `_phases_timed_out_total` / `_abandoned_tasks_total`、`stone_instance_same_id_count` / `_duplicate_id_total` / `_guard_failures_total`。
 - 边界：实例 guard **只检测不阻止启动**；同 ID 快速重启在 TTL 内可能误报；Redis 不可用时只计数不阻塞。`reason=server_restarted` 表示租约列为 NULL（旧版本/无主），`lease_expired` 表示租约超时。shutdown 指标为事后/测试用途。
 
+### 2.39 P2 可观测指标（v1.36）
+
+> 前置：真实 PostgreSQL/Redis；mock LLM/search 足以触发网关、深研、缓存指标。NATS 指标需要 `nats-server` 或 docker；本机两者都没有时，真实 NATS 冒烟按跳过记录，靠 fake 单测覆盖。
+
+```bash
+# 1. 单测 + 集成（指标族、限流、熔断 gauge/fail-open、SSE 活跃数、NATS、深研、缓存、网关/聚合）
+cd backend
+uv run pytest tests/unit/test_metrics.py tests/unit/test_rate_limit.py \
+  tests/unit/test_gateway_breaker.py tests/unit/test_redis_breaker.py \
+  tests/unit/test_nats_event_bus.py tests/unit/test_event_subjects.py \
+  tests/unit/test_research_graph.py tests/unit/test_search_tool.py tests/unit/test_sse.py \
+  tests/integration/test_gateway_dispatch.py tests/integration/test_gateway_aggregate.py \
+  tests/integration/test_generation.py tests/integration/test_search_cache.py -q
+# 预期：全部通过（NATS 集成 4 个用例在未设置 STONE_TEST_NATS_URL 时 skip）
+
+# 2. 启动两个实例（真实 DB/Redis + mock LLM/search）
+cd backend
+STONE_INSTANCE_ID=p2-a STONE_LLM_PROVIDER=mock STONE_LLM_MOCK_DELAY_SECONDS=0.1 \
+STONE_SEARCH_PROVIDER=mock STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+  uv run uvicorn app.main:app --port 9560 --workers 1 &
+STONE_INSTANCE_ID=p2-b STONE_LLM_PROVIDER=mock STONE_LLM_MOCK_DELAY_SECONDS=0.1 \
+STONE_SEARCH_PROVIDER=mock STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
+  uv run uvicorn app.main:app --port 9561 --workers 1 &
+
+# 3. 网关 stream / deep / aggregate（带 Bearer token）；同主题 research 连跑两次
+#    预期：/metrics 出现
+#    stone_gateway_requests_total{intent="research",layer="explicit",mode="stream",result="ok"}
+#    stone_gateway_request_duration_seconds_count{intent="research",mode="stream"}
+#    stone_gateway_stream_terminal_total{intent="research",result="completed"}
+#    stone_gateway_requests_total{intent="aggregate",layer="aggregate",mode="aggregate",result="ok"}
+#    stone_sse_active_connections{kind="gateway"} 为 0
+#    第二次同主题：stone_search_cache_requests_total{result="hit"} 增量，
+#    stone_search_upstream_requests_total{result="ok"} 不再增量
+#    deep：stone_research_deep_runs_total{result="ok|degraded"}、
+#    duration_count、rounds_count、queries_total{phase="plan"} 有样本
+
+# 4. 熔断：向 Redis 写入 OPEN 状态后 dispatch
+#    redis-cli HSET gateway:breaker:v1:research state open failures 5 opened_at <redis_now> \
+#      probes_remaining 0 probe_expires_at 0
+#    预期：503 service_unavailable；stone_gateway_breaker_state{intent="research"}=2；
+#    breaker_rejected_total +1；requests_total{result="error"} +1
+#    验证后 DEL gateway:breaker:v1:research
+
+# 5. 限流：STONE_RATE_LIMIT_LOGIN_PER_MIN=1 连续登录两次
+#    预期：第二次 429；stone_rate_limit_rejected_total{scope="login"} +1
+
+# 6. NATS（可选）：本机有 nats-server 时用 STONE_EVENT_BUS_BACKEND=nats 启动，
+#    发布事件后检查 stone_event_publish_total{domain="research",result="published"} 与
+#    stone_event_consume_total{domain="research",result="success"}；无 NATS 则明确跳过。
+```
+
+- 指标范围：网关请求/路由层级/响应建立耗时、流终态/流时长、熔断状态/拒绝/fail-open、限流拒绝、SSE 活跃连接、NATS 发布/消费/重投/fetch/ack/metadata、深研结果/耗时/轮数/查询数、搜索缓存命中/错误/上游调用。
+- 边界：请求耗时不含流消费；流时长/终态只覆盖经 `_monitor` 的网关流（含 aggregate 子流与 async drain），不含 aggregate 合并流本身；熔断 state 是本进程最近观测值；NATS 发布成功只代表 PubAck，超时可能已送达；缓存里的 empty/degraded 结果也算 hit。
+- 行为修复：NATS fetch 短暂失败不再让消费者永久退出；metadata 读取失败不再直接 term。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1547,6 +1602,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 服务启动：`/health`、`/ready`（db/redis/storage/event_bus）正常，`/metrics` 可抓取
 - [ ] Prometheus 指标与多 worker 压测：`/metrics` 指标族、双实例压测 `verdict OK`、跨实例取消 observed、kill 后回收 `lease_expired`（第 2.37 部分）通过
 - [ ] P1 可靠性指标与实例冲突检测：心跳 duration/last_success、回收 `reason` 拆分、shutdown 指标、同 ID 冲突告警与 TTL 恢复（第 2.38 部分）通过
+- [ ] P2 可观测指标：网关请求/层级/流终态、熔断 gauge/拒绝/fail-open、限流拒绝、SSE 活跃数、NATS 发布/消费/重投、深研回退/轮数/查询数、搜索缓存与上游（第 2.39 部分）通过
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧

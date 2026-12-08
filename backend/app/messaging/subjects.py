@@ -21,6 +21,12 @@ _SUBJECT_MAP: dict[str, tuple[str, str]] = {
 }
 
 
+def domain_for_type(event_type: str) -> str:
+    """Return the bounded domain label for an event type."""
+    aggregate_type = event_type.split(".", 1)[0]
+    return _SUBJECT_MAP.get(aggregate_type, ("other", aggregate_type))[0]
+
+
 def subject_for_type(event_type: str, *, prefix: str = "events") -> str:
     """Return the NATS subject for an event or subscription type.
 
@@ -35,4 +41,4 @@ def subject_for_type(event_type: str, *, prefix: str = "events") -> str:
     return f"{prefix}.{domain}.{entity}.{action}.v1"
 
 
-__all__ = ["subject_for_type"]
+__all__ = ["domain_for_type", "subject_for_type"]

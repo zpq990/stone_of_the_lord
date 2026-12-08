@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -16,6 +17,7 @@ from app.agents.generation import (
 from app.agents.research.graph import DeepResearchGraph, DeepResearchOutcome
 from app.agents.research.prompts import build_messages
 from app.agents.research.schemas import ResearchRequest
+from app.common import metrics
 from app.common.errors import ValidationError
 from app.common.principal import Principal
 from app.core.config import Settings
@@ -116,16 +118,39 @@ class ResearchService:
                         search=self.search,
                         llm=llm,
                     )
+                    started = time.monotonic()
                     try:
-                        return await asyncio.wait_for(
+                        deep_outcome = await asyncio.wait_for(
                             graph.collect(request.topic, scope=scope, model=model),
                             timeout=self.settings.research_deep_timeout_seconds,
                         )
+                    except TimeoutError:
+                        metrics.RESEARCH_DEEP_RUNS.labels(result="fallback_timeout").inc()
+                        metrics.RESEARCH_DEEP_DURATION.labels(result="fallback_timeout").observe(
+                            time.monotonic() - started
+                        )
+                        logger.warning("deep research timed out; falling back to standard search")
                     except Exception:
+                        metrics.RESEARCH_DEEP_RUNS.labels(result="fallback_error").inc()
+                        metrics.RESEARCH_DEEP_DURATION.labels(result="fallback_error").observe(
+                            time.monotonic() - started
+                        )
                         logger.warning(
                             "deep research failed; falling back to standard search",
                             exc_info=True,
                         )
+                    else:
+                        result = (
+                            "degraded"
+                            if deep_outcome.degraded
+                            else ("empty" if not deep_outcome.results else "ok")
+                        )
+                        metrics.RESEARCH_DEEP_RUNS.labels(result=result).inc()
+                        metrics.RESEARCH_DEEP_DURATION.labels(result=result).observe(
+                            time.monotonic() - started
+                        )
+                        metrics.RESEARCH_DEEP_ROUNDS.observe(deep_outcome.rounds)
+                        return deep_outcome
                 outcome = await search_web()
                 return DeepResearchOutcome(
                     results=outcome.results,

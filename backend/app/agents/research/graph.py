@@ -15,6 +15,7 @@ from typing import Any, TypedDict, cast
 from langgraph.graph import END, START, StateGraph
 
 from app.agents.research.prompts import build_plan_messages, build_reflect_messages
+from app.common import metrics
 from app.common.json_extract import extract_json_object
 from app.core.config import Settings
 from app.llm.base import ChatMessage, LLMClient, ModelInfo
@@ -111,6 +112,8 @@ class DeepResearchGraph:
             all_cached = bool(state.get("all_cached", True)) and bool(queries)
 
             if queries:
+                phase = "plan" if int(state.get("rounds", 0)) == 0 else "reflect"
+                metrics.RESEARCH_DEEP_QUERIES.labels(phase=phase).inc(len(queries))
                 outcomes = await asyncio.gather(
                     *(self._search_one(query, scope=scope) for query in queries)
                 )

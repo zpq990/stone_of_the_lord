@@ -50,7 +50,7 @@ async def generate_research(
     service: Annotated[ResearchService, Depends(get_research_service)],
 ) -> StreamingResponse:
     stream = await service.start(principal, payload, get_trace_id(request))
-    return sse_response(stream)
+    return sse_response(stream, kind="research")
 
 
 @router.get("/research", response_model=ResearchReportPage)

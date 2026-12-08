@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -8,6 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from nats.js.errors import NotFoundError
 
+from app.common import metrics
 from app.messaging import nats_bus
 from app.messaging.events import Event
 from app.messaging.nats_bus import NatsEventBus
@@ -220,3 +222,172 @@ async def test_start_creates_stream_and_is_idempotent(
 
     await bus.close()
     assert client.drained is True
+
+
+def _sample(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+async def test_publish_metrics_cover_success_and_drops() -> None:
+    bus = _bus()
+    bus._nc = _NatsClient()  # type: ignore[assignment]
+    bus._js = _JetStream()  # type: ignore[assignment]
+
+    published = _sample("stone_event_publish_total", domain="research", result="published")
+    durations = _sample("stone_event_publish_duration_seconds_count", domain="research")
+    await bus.publish(_event())
+    assert (
+        _sample("stone_event_publish_total", domain="research", result="published") == published + 1
+    )
+    assert _sample("stone_event_publish_duration_seconds_count", domain="research") == durations + 1
+
+    not_started = _sample(
+        "stone_event_publish_total", domain="research", result="dropped_not_started"
+    )
+    await _bus().publish(_event())
+    assert (
+        _sample(
+            "stone_event_publish_total",
+            domain="research",
+            result="dropped_not_started",
+        )
+        == not_started + 1
+    )
+
+    small = _bus()
+    small._nc = _NatsClient()  # type: ignore[assignment]
+    small._nc.max_payload = 1
+    small._js = _JetStream()  # type: ignore[assignment]
+    oversized = _sample("stone_event_publish_total", domain="research", result="dropped_oversized")
+    await small.publish(_event())
+    assert (
+        _sample(
+            "stone_event_publish_total",
+            domain="research",
+            result="dropped_oversized",
+        )
+        == oversized + 1
+    )
+
+
+async def test_publish_metrics_record_timeout() -> None:
+    class SlowJetStream(_JetStream):
+        async def publish(self, subject: str, payload: bytes, **kwargs: Any) -> object:
+            await asyncio.sleep(0.05)
+            return object()
+
+    bus = _bus(publish_timeout_seconds=0.01)
+    bus._nc = _NatsClient()  # type: ignore[assignment]
+    bus._js = SlowJetStream()  # type: ignore[assignment]
+    before = _sample("stone_event_publish_total", domain="research", result="timeout")
+    await bus.publish(_event())
+    assert _sample("stone_event_publish_total", domain="research", result="timeout") == before + 1
+
+
+async def test_dispatch_metrics_track_terminal_results() -> None:
+    bus = _bus()
+    event = _event()
+    payload = json.dumps(event.to_dict()).encode()
+
+    success = _sample("stone_event_consume_total", domain="research", result="success")
+    message = _Msg(payload)
+    await bus._dispatch(message, ())
+    assert _sample("stone_event_consume_total", domain="research", result="success") == success + 1
+
+    duplicate = _sample("stone_event_consume_total", domain="research", result="duplicate")
+    await bus._dispatch(_Msg(payload), ())
+    assert (
+        _sample("stone_event_consume_total", domain="research", result="duplicate") == duplicate + 1
+    )
+
+    invalid = _sample("stone_event_consume_total", domain="other", result="invalid_payload")
+    await bus._dispatch(_Msg(b"not-json"), ())
+    assert (
+        _sample("stone_event_consume_total", domain="other", result="invalid_payload")
+        == invalid + 1
+    )
+
+
+async def test_dispatch_metrics_track_nak_term_and_redelivery() -> None:
+    bus = _bus(max_deliver=2)
+
+    async def failing(_: Event) -> None:
+        raise RuntimeError("index down")
+
+    payload = json.dumps(_event().to_dict()).encode()
+    nak = _sample("stone_event_consume_total", domain="research", result="handler_error_nak")
+    redeliveries = _sample("stone_event_redeliveries_total", domain="research")
+    await bus._dispatch(_Msg(payload, num_delivered=1), (failing,))
+    assert (
+        _sample("stone_event_consume_total", domain="research", result="handler_error_nak")
+        == nak + 1
+    )
+
+    term = _sample("stone_event_consume_total", domain="research", result="handler_error_term")
+    await bus._dispatch(_Msg(payload, num_delivered=2), (failing,))
+    assert (
+        _sample("stone_event_consume_total", domain="research", result="handler_error_term")
+        == term + 1
+    )
+    assert _sample("stone_event_redeliveries_total", domain="research") == redeliveries + 1
+
+
+async def test_metadata_failure_naks_instead_of_terminating() -> None:
+    class BrokenMetadataMsg(_Msg):
+        @property
+        def metadata(self) -> Any:
+            raise RuntimeError("metadata unavailable")
+
+        @metadata.setter
+        def metadata(self, value: Any) -> None:
+            return None
+
+    bus = _bus(max_deliver=5)
+
+    async def failing(_: Event) -> None:
+        raise RuntimeError("index down")
+
+    errors = _sample("stone_event_delivery_metadata_errors_total")
+    message = BrokenMetadataMsg(json.dumps(_event().to_dict()).encode())
+    await bus._dispatch(message, (failing,))
+    assert _sample("stone_event_delivery_metadata_errors_total") == errors + 1
+    assert message.naked is True
+    assert message.termed is False
+
+
+async def test_ack_failure_is_counted_without_failing_dispatch() -> None:
+    class FailingAckMsg(_Msg):
+        async def ack(self) -> None:
+            raise RuntimeError("ack failed")
+
+    bus = _bus()
+    failures = _sample("stone_event_ack_failures_total", op="ack")
+    await bus._dispatch(FailingAckMsg(json.dumps(_event().to_dict()).encode()), ())
+    assert _sample("stone_event_ack_failures_total", op="ack") == failures + 1
+
+
+async def test_fetch_failure_keeps_consumer_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FlakySubscription:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch(self, batch: int, **kwargs: Any) -> list[Any]:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("connection reset")
+            raise asyncio.CancelledError
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(nats_bus.asyncio, "sleep", no_sleep)
+    bus = _bus()
+    bus._nc = _NatsClient()  # type: ignore[assignment]
+    failures = _sample("stone_event_fetch_failures_total")
+
+    with pytest.raises(asyncio.CancelledError):
+        await bus._consume(FlakySubscription(), "events.research.report.created.v1")  # type: ignore[arg-type]
+
+    assert _sample("stone_event_fetch_failures_total") == failures + 1

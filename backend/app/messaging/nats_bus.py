@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from uuid import UUID
@@ -22,9 +23,10 @@ from nats.js import api
 from nats.js import errors as js_errors
 from nats.js.client import JetStreamContext
 
+from app.common import metrics
 from app.messaging.bus import EventHandler
 from app.messaging.events import Event
-from app.messaging.subjects import subject_for_type
+from app.messaging.subjects import domain_for_type, subject_for_type
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +115,9 @@ class NatsEventBus:
         self._started = True
 
     async def publish(self, event: Event) -> None:
+        domain = domain_for_type(event.event_type)
         if self._js is None or self._nc is None:
+            metrics.EVENT_PUBLISH.labels(domain=domain, result="dropped_not_started").inc()
             logger.warning(
                 "event bus not started; dropping event",
                 extra={"event_id": str(event.event_id), "event_type": event.event_type},
@@ -128,6 +132,7 @@ class NatsEventBus:
         ).encode()
         max_payload = getattr(self._nc, "max_payload", 0)
         if max_payload and len(payload) > max_payload:
+            metrics.EVENT_PUBLISH.labels(domain=domain, result="dropped_oversized").inc()
             logger.warning(
                 "event payload exceeds NATS max payload; dropping",
                 extra={
@@ -139,6 +144,7 @@ class NatsEventBus:
             )
             return
 
+        started = time.monotonic()
         try:
             await asyncio.wait_for(
                 self._js.publish(
@@ -149,16 +155,23 @@ class NatsEventBus:
                 timeout=self._publish_timeout,
             )
         except TimeoutError:
+            result = "timeout"
             logger.warning(
                 "event publish timed out",
                 extra={"event_id": str(event.event_id), "event_type": event.event_type},
             )
         except Exception:
+            result = "error"
             logger.warning(
                 "event publish failed",
                 extra={"event_id": str(event.event_id), "event_type": event.event_type},
                 exc_info=True,
             )
+        else:
+            result = "published"
+        finally:
+            metrics.EVENT_PUBLISH_DURATION.labels(domain=domain).observe(time.monotonic() - started)
+        metrics.EVENT_PUBLISH.labels(domain=domain, result=result).inc()
 
     def ready(self) -> bool:
         return self._nc is not None and self._nc.is_connected and not self._closed
@@ -270,9 +283,10 @@ class NatsEventBus:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                if self._closed or not self.ready():
+                if self._closed:
                     logger.debug("nats consumer stopped", exc_info=True)
                     return
+                metrics.EVENT_FETCH_FAILURES.inc()
                 logger.warning("event fetch failed", exc_info=True)
                 await asyncio.sleep(1.0)
                 continue
@@ -284,11 +298,18 @@ class NatsEventBus:
         try:
             event = Event.from_dict(json.loads(message.data))
         except Exception:
+            metrics.EVENT_CONSUME.labels(domain="other", result="invalid_payload").inc()
             logger.warning("invalid event payload; terminating message")
             await self._term(message)
             return
 
+        domain = domain_for_type(event.event_type)
+        deliveries = self._delivery_count(message)
+        if deliveries > 1:
+            metrics.EVENT_REDELIVERIES.labels(domain=domain).inc()
+
         if event.event_id in self._seen:
+            metrics.EVENT_CONSUME.labels(domain=domain, result="duplicate").inc()
             await self._ack(message)
             return
 
@@ -300,7 +321,8 @@ class NatsEventBus:
         except asyncio.CancelledError:
             raise
         except Exception:
-            if self._delivery_count(message) >= self._max_deliver:
+            if deliveries >= self._max_deliver:
+                metrics.EVENT_CONSUME.labels(domain=domain, result="handler_error_term").inc()
                 logger.warning(
                     "event handler failed after max deliveries",
                     extra={
@@ -311,6 +333,7 @@ class NatsEventBus:
                 )
                 await self._term(message)
             else:
+                metrics.EVENT_CONSUME.labels(domain=domain, result="handler_error_nak").inc()
                 await self._nak(message)
             return
         finally:
@@ -320,14 +343,16 @@ class NatsEventBus:
 
         self._remember(event.event_id)
         await self._ack(message)
+        metrics.EVENT_CONSUME.labels(domain=domain, result="success").inc()
 
     def _delivery_count(self, message: Msg) -> int:
         try:
             metadata = message.metadata
         except Exception:
-            return self._max_deliver
+            metadata = None
         if metadata is None:
-            return self._max_deliver
+            metrics.EVENT_DELIVERY_METADATA_ERRORS.inc()
+            return 1
         return int(metadata.num_delivered)
 
     def _remember(self, event_id: UUID) -> None:
@@ -339,18 +364,21 @@ class NatsEventBus:
         try:
             await message.ack()
         except Exception:
+            metrics.EVENT_ACK_FAILURES.labels(op="ack").inc()
             logger.debug("nats ack failed", exc_info=True)
 
     async def _nak(self, message: Msg) -> None:
         try:
             await message.nak()
         except Exception:
+            metrics.EVENT_ACK_FAILURES.labels(op="nak").inc()
             logger.debug("nats nak failed", exc_info=True)
 
     async def _term(self, message: Msg) -> None:
         try:
             await message.term()
         except Exception:
+            metrics.EVENT_ACK_FAILURES.labels(op="term").inc()
             logger.debug("nats term failed", exc_info=True)
 
     @staticmethod

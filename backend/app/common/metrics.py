@@ -196,6 +196,166 @@ INSTANCE_GUARD_FAILURES = Counter(
     registry=REGISTRY,
 )
 
+# Gateway dispatch (orchestration/pipeline.py). Request duration stops when the
+# response is ready; stream lifetime is tracked separately.
+GATEWAY_REQUESTS = Counter(
+    "stone_gateway_requests_total",
+    "Gateway dispatch requests by resolved intent, route layer, mode and result.",
+    ["intent", "layer", "mode", "result"],
+    registry=REGISTRY,
+)
+GATEWAY_REQUEST_DURATION = Histogram(
+    "stone_gateway_request_duration_seconds",
+    "Wall time from routing decision to dispatch response (stream body excluded).",
+    ["intent", "mode"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    registry=REGISTRY,
+)
+GATEWAY_STREAM_TERMINAL = Counter(
+    "stone_gateway_stream_terminal_total",
+    "Gateway single-intent SSE streams by terminal outcome.",
+    ["intent", "result"],
+    registry=REGISTRY,
+)
+GATEWAY_STREAM_DURATION = Histogram(
+    "stone_gateway_stream_duration_seconds",
+    "Wall time from first to last chunk of a gateway SSE stream.",
+    ["intent"],
+    buckets=(0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0),
+    registry=REGISTRY,
+)
+GATEWAY_BREAKER_STATE = Gauge(
+    "stone_gateway_breaker_state",
+    "Last observed breaker state (0=closed, 1=half_open, 2=open).",
+    ["intent"],
+    registry=REGISTRY,
+)
+GATEWAY_BREAKER_REJECTED = Counter(
+    "stone_gateway_breaker_rejected_total",
+    "Dispatch attempts rejected by an open breaker or exhausted probe.",
+    ["intent"],
+    registry=REGISTRY,
+)
+GATEWAY_BREAKER_FAIL_OPEN = Counter(
+    "stone_gateway_breaker_fail_open_total",
+    "Redis breaker operations that failed open or dropped their update.",
+    ["intent", "op"],
+    registry=REGISTRY,
+)
+
+# Fixed-window rate limiting (common/rate_limit.py callers).
+RATE_LIMIT_REJECTED = Counter(
+    "stone_rate_limit_rejected_total",
+    "Requests rejected by the fixed-window rate limiter.",
+    ["scope"],
+    registry=REGISTRY,
+)
+
+# SSE connections (common/sse.py). Counts HTTP consumers only; detached
+# aggregate producers are not connections.
+SSE_ACTIVE_CONNECTIONS = Gauge(
+    "stone_sse_active_connections",
+    "SSE responses currently being consumed by an HTTP client.",
+    ["kind"],
+    registry=REGISTRY,
+)
+
+# NATS JetStream event bus (messaging/nats_bus.py).
+EVENT_PUBLISH = Counter(
+    "stone_event_publish_total",
+    "Event publish attempts by domain and result.",
+    ["domain", "result"],
+    registry=REGISTRY,
+)
+EVENT_PUBLISH_DURATION = Histogram(
+    "stone_event_publish_duration_seconds",
+    "Wall time of a JetStream publish call.",
+    ["domain"],
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0),
+    registry=REGISTRY,
+)
+EVENT_CONSUME = Counter(
+    "stone_event_consume_total",
+    "Consumed event messages by domain and terminal result.",
+    ["domain", "result"],
+    registry=REGISTRY,
+)
+EVENT_REDELIVERIES = Counter(
+    "stone_event_redeliveries_total",
+    "Event dispatches with num_delivered greater than one.",
+    ["domain"],
+    registry=REGISTRY,
+)
+EVENT_FETCH_FAILURES = Counter(
+    "stone_event_fetch_failures_total",
+    "Consumer fetch attempts that raised while the bus was not closing.",
+    registry=REGISTRY,
+)
+EVENT_ACK_FAILURES = Counter(
+    "stone_event_ack_failures_total",
+    "Ack/nak/term calls that raised.",
+    ["op"],
+    registry=REGISTRY,
+)
+EVENT_DELIVERY_METADATA_ERRORS = Counter(
+    "stone_event_delivery_metadata_errors_total",
+    "Deliveries whose JetStream metadata could not be read.",
+    registry=REGISTRY,
+)
+
+# Deep research graph (agents/research/service.py, graph.py).
+RESEARCH_DEEP_RUNS = Counter(
+    "stone_research_deep_runs_total",
+    "Deep research attempts by terminal result.",
+    ["result"],
+    registry=REGISTRY,
+)
+RESEARCH_DEEP_DURATION = Histogram(
+    "stone_research_deep_duration_seconds",
+    "Wall time of the deep research graph.",
+    ["result"],
+    buckets=(0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0),
+    registry=REGISTRY,
+)
+RESEARCH_DEEP_ROUNDS = Histogram(
+    "stone_research_deep_rounds",
+    "Search rounds completed by the deep research graph.",
+    buckets=(0.5, 1.0, 2.0, 3.0),
+    registry=REGISTRY,
+)
+RESEARCH_DEEP_QUERIES = Counter(
+    "stone_research_deep_queries_total",
+    "Search queries issued by deep research, split by planning phase.",
+    ["phase"],
+    registry=REGISTRY,
+)
+
+# Search tool cache and upstream (tools/search/cache.py, tool.py).
+SEARCH_CACHE_REQUESTS = Counter(
+    "stone_search_cache_requests_total",
+    "Search tool invocations by cache result.",
+    ["result"],
+    registry=REGISTRY,
+)
+SEARCH_CACHE_ERRORS = Counter(
+    "stone_search_cache_errors_total",
+    "Search cache operations that raised or found an undecodable entry.",
+    ["op"],
+    registry=REGISTRY,
+)
+SEARCH_UPSTREAM_REQUESTS = Counter(
+    "stone_search_upstream_requests_total",
+    "Search provider calls by result (cache hits are excluded).",
+    ["result"],
+    registry=REGISTRY,
+)
+SEARCH_UPSTREAM_DURATION = Histogram(
+    "stone_search_upstream_duration_seconds",
+    "Wall time of a search provider call.",
+    buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    registry=REGISTRY,
+)
+
 _db_engine: AsyncEngine | None = None
 
 

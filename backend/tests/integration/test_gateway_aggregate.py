@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from app.agents.generation import GenerationRunner, generation_slot_key
 from app.auth.models import AuditLog
+from app.common import metrics
 from app.common.errors import ServiceUnavailable, UpstreamError
 from app.common.principal import Principal
 from app.data_layer.models.generation import AgentTask
@@ -115,6 +116,39 @@ async def test_aggregate_streams_two_agents_and_audits_once(
 ) -> None:
     user = await create_user("agg-stream")
     headers = await _headers(login, "agg-stream")
+    requests = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_requests_total",
+            {
+                "intent": "aggregate",
+                "layer": "aggregate",
+                "mode": "aggregate",
+                "result": "ok",
+            },
+        )
+        or 0.0
+    )
+    durations = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_request_duration_seconds_count",
+            {"intent": "aggregate", "mode": "aggregate"},
+        )
+        or 0.0
+    )
+    child_completed = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_stream_terminal_total",
+            {"intent": "research", "result": "completed"},
+        )
+        or 0.0
+    )
+    child_cancelled = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_stream_terminal_total",
+            {"intent": "research", "result": "cancelled"},
+        )
+        or 0.0
+    )
 
     response = await _aggregate(env, headers)
     assert response.status_code == 200, response.text
@@ -165,6 +199,40 @@ async def test_aggregate_streams_two_agents_and_audits_once(
     assert audits[0].meta["mode"] == "aggregate"
 
     assert await env.redis.zcard(generation_slot_key(user.id)) == 0
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_requests_total",
+            {
+                "intent": "aggregate",
+                "layer": "aggregate",
+                "mode": "aggregate",
+                "result": "ok",
+            },
+        )
+        == requests + 1
+    )
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_request_duration_seconds_count",
+            {"intent": "aggregate", "mode": "aggregate"},
+        )
+        == durations + 1
+    )
+    # Child streams reached `done` before the relay closed them.
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_stream_terminal_total",
+            {"intent": "research", "result": "completed"},
+        )
+        == child_completed + 1
+    )
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_stream_terminal_total",
+            {"intent": "research", "result": "cancelled"},
+        )
+        or 0.0
+    ) == child_cancelled
 
 
 async def test_aggregate_splits_input_per_intent(
@@ -467,6 +535,12 @@ async def test_aggregate_breaker_open_blocks_before_start(env, create_user, logi
     headers = await _headers(login, "agg-breaker")
     settings = env.app.state.settings
     breaker = env.app.state.gateway_pipeline.breaker_for("copywriting")
+    rejected = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_breaker_rejected_total", {"intent": "copywriting"}
+        )
+        or 0.0
+    )
     for _ in range(settings.gateway_breaker_failure_threshold):
         await breaker.record_failure()
     assert breaker.state is BreakerState.OPEN
@@ -474,6 +548,12 @@ async def test_aggregate_breaker_open_blocks_before_start(env, create_user, logi
     response = await _aggregate(env, headers)
     assert response.status_code == 503, response.text
     assert response.json()["details"]["intent"] == "copywriting"
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_breaker_rejected_total", {"intent": "copywriting"}
+        )
+        == rejected + 1
+    )
     assert await _tasks(env) == []
     assert await _gateway_audits(env) == []
 

@@ -6,7 +6,19 @@ from typing import Any
 from sqlalchemy import select
 
 from app.auth.models import AuditLog
+from app.common import metrics
 from app.orchestration.breaker import BreakerState
+
+
+def _gateway_requests(intent: str, mode: str, result: str) -> float:
+    return sum(
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_requests_total",
+            {"intent": intent, "layer": layer, "mode": mode, "result": result},
+        )
+        or 0.0
+        for layer in ("explicit", "rule", "llm", "fallback", "aggregate")
+    )
 
 
 def parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -32,6 +44,21 @@ async def _dispatch(env, headers: dict[str, str], **payload: Any):
 async def test_dispatch_research_stream_and_audit(env, create_user, login):
     await create_user("dispatch_stream")
     headers = await _headers(login, "dispatch_stream")
+    requests = _gateway_requests("research", "stream", "ok")
+    durations = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_request_duration_seconds_count",
+            {"intent": "research", "mode": "stream"},
+        )
+        or 0.0
+    )
+    terminals = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_stream_terminal_total",
+            {"intent": "research", "result": "completed"},
+        )
+        or 0.0
+    )
 
     response = await _dispatch(env, headers, input="帮我调研 2026 AI Agent 趋势")
     assert response.status_code == 200, response.text
@@ -57,6 +84,25 @@ async def test_dispatch_research_stream_and_audit(env, create_user, login):
     assert audits
     assert audits[-1].meta["intent"] == "research"
     assert audits[-1].meta["mode"] == "stream"
+    assert _gateway_requests("research", "stream", "ok") == requests + 1
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_request_duration_seconds_count",
+            {"intent": "research", "mode": "stream"},
+        )
+        == durations + 1
+    )
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_stream_terminal_total",
+            {"intent": "research", "result": "completed"},
+        )
+        == terminals + 1
+    )
+    assert (
+        metrics.REGISTRY.get_sample_value("stone_sse_active_connections", {"kind": "gateway"})
+        or 0.0
+    ) == 0.0
 
 
 async def test_dispatch_research_deep_passes_depth(env, create_user, login):
@@ -265,10 +311,28 @@ async def test_dispatch_breaker_open_returns_503(env, create_user, login):
 
     settings = env.app.state.settings
     breaker = env.app.state.gateway_pipeline.breaker_for("research")
+    rejected = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_breaker_rejected_total", {"intent": "research"}
+        )
+        or 0.0
+    )
+    errors = _gateway_requests("research", "stream", "error")
     for _ in range(settings.gateway_breaker_failure_threshold):
         await breaker.record_failure()
     assert breaker.state is BreakerState.OPEN
+    assert (
+        metrics.REGISTRY.get_sample_value("stone_gateway_breaker_state", {"intent": "research"})
+        == 2.0
+    )
 
     response = await _dispatch(env, headers, input="调研一下", intent="research")
     assert response.status_code == 503, response.text
     assert int(response.headers["retry-after"]) >= 1
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_gateway_breaker_rejected_total", {"intent": "research"}
+        )
+        == rejected + 1
+    )
+    assert _gateway_requests("research", "stream", "error") == errors + 1

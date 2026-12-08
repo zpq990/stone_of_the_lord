@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.agents.generation import GenerationRunner, GenerationSpec
 from app.agents.research.graph import DeepResearchGraph
+from app.common import metrics
 from app.common.errors import RateLimited, UpstreamError
 from app.common.principal import Principal
 from app.data_layer.models.generation import AgentTask
@@ -109,6 +110,25 @@ async def test_research_deep_mode_streams_and_records_depth(env, create_user, lo
     await create_user("deep")
     token = (await login("deep"))["accessToken"]
     headers = {"Authorization": f"Bearer {token}"}
+    runs = sum(
+        metrics.REGISTRY.get_sample_value("stone_research_deep_runs_total", {"result": result})
+        or 0.0
+        for result in ("ok", "degraded", "empty")
+    )
+    durations = sum(
+        metrics.REGISTRY.get_sample_value(
+            "stone_research_deep_duration_seconds_count", {"result": result}
+        )
+        or 0.0
+        for result in (
+            "ok",
+            "degraded",
+            "empty",
+            "fallback_timeout",
+            "fallback_error",
+        )
+    )
+    rounds = metrics.REGISTRY.get_sample_value("stone_research_deep_rounds_count") or 0.0
 
     response = await env.client.post(
         "/api/v1/agents/research",
@@ -132,6 +152,31 @@ async def test_research_deep_mode_streams_and_records_depth(env, create_user, lo
         task = await session.scalar(select(AgentTask).where(AgentTask.id == UUID(done["task_id"])))
     assert task is not None and task.status == "completed"
     assert task.input["depth"] == "deep"
+    assert (
+        sum(
+            metrics.REGISTRY.get_sample_value("stone_research_deep_runs_total", {"result": result})
+            or 0.0
+            for result in ("ok", "degraded", "empty")
+        )
+        == runs + 1
+    )
+    assert (
+        sum(
+            metrics.REGISTRY.get_sample_value(
+                "stone_research_deep_duration_seconds_count", {"result": result}
+            )
+            or 0.0
+            for result in (
+                "ok",
+                "degraded",
+                "empty",
+                "fallback_timeout",
+                "fallback_error",
+            )
+        )
+        == durations + 1
+    )
+    assert metrics.REGISTRY.get_sample_value("stone_research_deep_rounds_count") == rounds + 1
 
 
 async def test_research_deep_requires_search(env, create_user, login):
@@ -172,6 +217,12 @@ async def test_research_deep_falls_back_when_graph_fails(env, create_user, login
         raise RuntimeError("graph exploded")
 
     monkeypatch.setattr(DeepResearchGraph, "collect", boom)
+    fallbacks = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_research_deep_runs_total", {"result": "fallback_error"}
+        )
+        or 0.0
+    )
 
     response = await env.client.post(
         "/api/v1/agents/research",
@@ -187,6 +238,12 @@ async def test_research_deep_falls_back_when_graph_fails(env, create_user, login
     fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
     assert fetched.status_code == 200, fetched.text
     assert "Mock" in fetched.json()["contentMd"]
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_research_deep_runs_total", {"result": "fallback_error"}
+        )
+        == fallbacks + 1
+    )
 
 
 async def test_research_deep_timeout_falls_back(env, create_user, login, monkeypatch):
@@ -199,6 +256,12 @@ async def test_research_deep_timeout_falls_back(env, create_user, login, monkeyp
         await asyncio.sleep(5)
 
     monkeypatch.setattr(DeepResearchGraph, "collect", slow)
+    fallbacks = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_research_deep_runs_total", {"result": "fallback_timeout"}
+        )
+        or 0.0
+    )
 
     response = await env.client.post(
         "/api/v1/agents/research",
@@ -213,6 +276,12 @@ async def test_research_deep_timeout_falls_back(env, create_user, login, monkeyp
     fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
     assert fetched.status_code == 200, fetched.text
     assert "Mock" in fetched.json()["contentMd"]
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_research_deep_runs_total", {"result": "fallback_timeout"}
+        )
+        == fallbacks + 1
+    )
 
 
 async def test_copywriting_sse_persists(env, create_user, login):

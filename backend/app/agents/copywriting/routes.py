@@ -50,7 +50,7 @@ async def generate_copywriting(
     service: Annotated[CopywritingService, Depends(get_copywriting_service)],
 ) -> StreamingResponse:
     stream = await service.start(principal, payload, get_trace_id(request))
-    return sse_response(stream)
+    return sse_response(stream, kind="copywriting")
 
 
 @router.get("/copywriting", response_model=CopywritingPage)

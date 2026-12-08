@@ -10,6 +10,7 @@ from dataclasses import replace
 
 from redis.asyncio import Redis
 
+from app.common import metrics
 from app.tools.search.base import SearchResult
 from app.tools.search.tool import SearchArgs, SearchOutcome, SearchScope, SearchTool
 
@@ -131,13 +132,16 @@ class CachedSearchTool:
 
     async def ainvoke(self, args: SearchArgs, *, scope: SearchScope) -> SearchOutcome:
         if not self.enabled:
+            metrics.SEARCH_CACHE_REQUESTS.labels(result="disabled").inc()
             return await self.inner.ainvoke(args, scope=scope)
 
         key = build_cache_key(namespace=self.namespace, args=args, scope=scope)
         cached = await self._read(key, limit=args.limit)
         if cached is not None:
+            metrics.SEARCH_CACHE_REQUESTS.labels(result="hit").inc()
             return replace(cached, cache_hit=True)
 
+        metrics.SEARCH_CACHE_REQUESTS.labels(result="miss").inc()
         outcome = await self.inner.ainvoke(args, scope=scope)
         await self._write(key, outcome)
         return outcome
@@ -153,12 +157,14 @@ class CachedSearchTool:
         try:
             raw = await self.redis.get(key)
         except Exception:
+            metrics.SEARCH_CACHE_ERRORS.labels(op="read").inc()
             logger.warning("search cache read failed", exc_info=True)
             return None
         if raw is None:
             return None
         outcome = _decode(raw, limit=limit)
         if outcome is None:
+            metrics.SEARCH_CACHE_ERRORS.labels(op="decode").inc()
             logger.warning("search cache entry invalid; dropping it")
             await self._delete(key)
         return outcome
@@ -167,10 +173,12 @@ class CachedSearchTool:
         try:
             await self.redis.set(key, _encode(outcome), ex=self._ttl(outcome))
         except Exception:
+            metrics.SEARCH_CACHE_ERRORS.labels(op="write").inc()
             logger.warning("search cache write failed", exc_info=True)
 
     async def _delete(self, key: str) -> None:
         try:
             await self.redis.delete(key)
         except Exception:
+            metrics.SEARCH_CACHE_ERRORS.labels(op="delete").inc()
             logger.warning("search cache delete failed", exc_info=True)

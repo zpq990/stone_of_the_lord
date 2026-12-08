@@ -89,7 +89,7 @@ async def dispatch(
         on_complete=on_complete,
     )
     if outcome.stream is not None:
-        return sse_response(outcome.stream)
+        return sse_response(outcome.stream, kind="gateway")
     return JSONResponse(
         status_code=outcome.status_code,
         content=outcome.body or {},

@@ -124,6 +124,7 @@ async def login(
         redis,
         key=f"rl:login:{ip}:{payload.username}",
         limit=settings.rate_limit_login_per_min,
+        scope="login",
     )
     result = await service.login(
         payload.username,

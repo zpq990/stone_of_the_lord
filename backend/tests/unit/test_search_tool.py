@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import fakeredis.aioredis
 import pytest
 
+from app.common import metrics
 from app.tools.search.base import SearchResult, SearchUnavailable
 from app.tools.search.cache import CachedSearchTool, build_cache_key
 from app.tools.search.tool import ProviderSearchTool, SearchArgs, SearchScope
@@ -253,3 +254,83 @@ async def test_disabled_cache_calls_provider_every_time(fake_redis):
     assert provider.calls == 2
     keys = [key async for key in fake_redis.scan_iter("search:cache:v1:*")]
     assert keys == []
+
+
+def _sample(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+async def test_metrics_track_cache_hits_and_upstream_calls(fake_redis):
+    provider = CountingProvider()
+    tool = make_tool(fake_redis, provider)
+    args = make_args()
+    scope = make_scope()
+
+    miss = _sample("stone_search_cache_requests_total", result="miss")
+    hit = _sample("stone_search_cache_requests_total", result="hit")
+    upstream = _sample("stone_search_upstream_requests_total", result="ok")
+    durations = _sample("stone_search_upstream_duration_seconds_count")
+
+    await tool.ainvoke(args, scope=scope)
+    assert _sample("stone_search_cache_requests_total", result="miss") == miss + 1
+    assert _sample("stone_search_upstream_requests_total", result="ok") == upstream + 1
+    assert _sample("stone_search_upstream_duration_seconds_count") == durations + 1
+
+    await tool.ainvoke(args, scope=scope)
+    assert _sample("stone_search_cache_requests_total", result="hit") == hit + 1
+    assert _sample("stone_search_upstream_requests_total", result="ok") == upstream + 1
+
+
+async def test_metrics_track_disabled_cache_and_cache_errors(fake_redis):
+    disabled = _sample("stone_search_cache_requests_total", result="disabled")
+    disabled_tool = make_tool(fake_redis, CountingProvider(), enabled=False)
+    await disabled_tool.ainvoke(make_args(), scope=make_scope())
+    assert _sample("stone_search_cache_requests_total", result="disabled") == disabled + 1
+
+    read_errors = _sample("stone_search_cache_errors_total", op="read")
+    write_errors = _sample("stone_search_cache_errors_total", op="write")
+    broken = CachedSearchTool(
+        ProviderSearchTool(CountingProvider()),
+        BrokenRedis(),  # type: ignore[arg-type]
+        namespace=NAMESPACE,
+    )
+    await broken.ainvoke(make_args(), scope=make_scope())
+    assert _sample("stone_search_cache_errors_total", op="read") == read_errors + 1
+    assert _sample("stone_search_cache_errors_total", op="write") == write_errors + 1
+
+
+async def test_metrics_track_decode_errors(fake_redis):
+    provider = CountingProvider()
+    tool = make_tool(fake_redis, provider)
+    args = make_args()
+    scope = make_scope()
+    key = build_cache_key(namespace=NAMESPACE, args=args, scope=scope)
+    await fake_redis.set(key, "{not-json", ex=60)
+    decode_errors = _sample("stone_search_cache_errors_total", op="decode")
+
+    await tool.ainvoke(args, scope=scope)
+
+    assert _sample("stone_search_cache_errors_total", op="decode") == decode_errors + 1
+
+
+async def test_metrics_track_upstream_failures_and_empty_results(fake_redis):
+    failing = CachedSearchTool(
+        ProviderSearchTool(CountingProvider(error=SearchUnavailable("down"))),
+        fake_redis,
+        namespace=NAMESPACE,
+        ttl_seconds=3600,
+        empty_ttl_seconds=300,
+        error_ttl_seconds=1,
+    )
+    errors = _sample("stone_search_upstream_requests_total", result="error")
+    await failing.ainvoke(make_args(query="failure"), scope=make_scope())
+    assert _sample("stone_search_upstream_requests_total", result="error") == errors + 1
+
+    empty = CachedSearchTool(
+        ProviderSearchTool(CountingProvider(results=[])),
+        fake_redis,
+        namespace=NAMESPACE,
+    )
+    empties = _sample("stone_search_upstream_requests_total", result="empty")
+    await empty.ainvoke(make_args(query="empty"), scope=make_scope())
+    assert _sample("stone_search_upstream_requests_total", result="empty") == empties + 1

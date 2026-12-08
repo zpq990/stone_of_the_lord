@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.agents.research.graph import DeepResearchGraph, parse_queries
+from app.common import metrics
 from app.common.json_extract import extract_json_object
 from app.core.config import Settings
 from app.llm.base import ChatMessage, ModelInfo
@@ -97,6 +98,14 @@ async def test_graph_plans_parallel_searches_and_reflects() -> None:
         }
     )
     graph = DeepResearchGraph(settings=_settings(), search=search, llm=llm)
+    plan_queries = (
+        metrics.REGISTRY.get_sample_value("stone_research_deep_queries_total", {"phase": "plan"})
+        or 0.0
+    )
+    reflect_queries = (
+        metrics.REGISTRY.get_sample_value("stone_research_deep_queries_total", {"phase": "reflect"})
+        or 0.0
+    )
 
     outcome = await graph.collect("topic", scope=_scope(), model=MODEL)
 
@@ -110,6 +119,14 @@ async def test_graph_plans_parallel_searches_and_reflects() -> None:
     assert outcome.rounds == 2
     assert outcome.degraded is False
     assert outcome.cache_hit is False
+    assert (
+        metrics.REGISTRY.get_sample_value("stone_research_deep_queries_total", {"phase": "plan"})
+        == plan_queries + 2
+    )
+    assert (
+        metrics.REGISTRY.get_sample_value("stone_research_deep_queries_total", {"phase": "reflect"})
+        == reflect_queries + 1
+    )
 
 
 async def test_invalid_plan_falls_back_to_topic() -> None:

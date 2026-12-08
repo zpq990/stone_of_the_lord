@@ -490,9 +490,13 @@ async def stream_task(
                 store,
                 settings,
                 cursor,
-            )
+            ),
+            kind="task_replay",
         )
-    return sse_response(_task_events(task_id, task, request, principal, data_layer))
+    return sse_response(
+        _task_events(task_id, task, request, principal, data_layer),
+        kind="task_stream",
+    )
 
 
 async def _aggregate_stored_events(
@@ -648,5 +652,6 @@ async def stream_aggregate(
             store,
             settings,
             cursor,
-        )
+        ),
+        kind="aggregate_replay",
     )

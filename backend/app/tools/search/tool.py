@@ -8,10 +8,12 @@ lands; business code only depends on this protocol.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
+from app.common import metrics
 from app.tools.search.base import SearchProvider, SearchResult, SearchUnavailable
 
 
@@ -62,6 +64,7 @@ class ProviderSearchTool:
 
     async def ainvoke(self, args: SearchArgs, *, scope: SearchScope) -> SearchOutcome:
         del scope  # Search results are public; the cache wrapper uses the scope.
+        started = time.monotonic()
         try:
             results = await self._provider.search(
                 args.query,
@@ -69,5 +72,15 @@ class ProviderSearchTool:
                 engines=args.engines,
             )
         except SearchUnavailable:
+            self._record("error", started)
             return SearchOutcome(degraded=True, error="search_unavailable")
+        except Exception:
+            self._record("error", started)
+            raise
+        self._record("empty" if not results else "ok", started)
         return SearchOutcome(results=tuple(results))
+
+    @staticmethod
+    def _record(result: str, started: float) -> None:
+        metrics.SEARCH_UPSTREAM_REQUESTS.labels(result=result).inc()
+        metrics.SEARCH_UPSTREAM_DURATION.observe(time.monotonic() - started)
