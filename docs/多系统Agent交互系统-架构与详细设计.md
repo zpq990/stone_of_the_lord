@@ -1,6 +1,6 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.40（限流降级与 service token 隔离：F1/F2/F5/F6；auth 限流 fail-open、login/sales_action 503、API Key 缓存回退、限流原子化；无迁移/路由/OpenAPI 变化）
+> 版本：v1.41（剩余 Redis 强依赖降级与 F7；幂等/鉴权/取消/槽位/待确认动作 503 或 best-effort；任务流与刷新轮换原子化；无迁移/路由/OpenAPI 变化）
 > 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图（LangGraph）已落地**；默认仍单 worker，多 worker 压测与跨 Agent LangGraph 编排后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
@@ -604,7 +604,7 @@ def route(user_input: str) -> Intent:
 | `stone_gateway_requests_total{intent,layer,mode,result}` / `_request_duration_seconds{intent,mode}` | v1.36 网关请求/路由层级/响应建立耗时 |
 | `stone_gateway_stream_terminal_total{intent,result}` / `_stream_duration_seconds{intent}` | v1.36 网关管理的 SSE 流终态/流时长（含 aggregate 子流与 async drain） |
 | `stone_gateway_breaker_state{intent}` / `_breaker_rejected_total{intent}` / `_breaker_fail_open_total{intent,op}` | v1.36 熔断状态/拒绝/Redis fail-open |
-| `stone_rate_limit_rejected_total{scope}` / `stone_rate_limit_fail_open_total{scope,op}` / `stone_sse_active_connections{kind}` | v1.36/v1.40 限流拒绝/auth 限流 Redis 失败放行/HTTP SSE 活跃连接 |
+| `stone_rate_limit_rejected_total{scope}` / `stone_rate_limit_fail_open_total{scope,op}` / `stone_redis_degraded_total{component,op}` / `stone_sse_active_connections{kind}` | v1.36/v1.40/v1.41 限流拒绝/auth 限流 Redis 失败放行/幂等与鉴权等 Redis 连接超时降级/HTTP SSE 活跃连接 |
 | `stone_event_publish_total{domain,result}` / `_publish_duration_seconds{domain}` / `_consume_total{domain,result}` / `_redeliveries_total{domain}` / `_fetch_failures_total` / `_ack_failures_total{op}` / `_delivery_metadata_errors_total` | v1.36 NATS 发布/消费/重投/fetch/ack/metadata |
 | `stone_research_deep_runs_total{result}` / `_duration_seconds{result}` / `_rounds` / `_queries_total{phase}` | v1.36 深研结果/耗时/轮数/查询数 |
 | `stone_search_cache_requests_total{result}` / `_cache_errors_total{op}` / `_upstream_requests_total{result}` / `_upstream_duration_seconds` | v1.36 搜索缓存命中/错误/上游调用 |
@@ -1036,7 +1036,7 @@ erDiagram
 
 #### refresh_token（默认存 Redis，不建表）
 
-Refresh Token 默认存 Redis：`refresh:{jti} → {user_id, status, expires_at}`，TTL=7d，便于即时撤销与水平扩展。
+Refresh Token 默认存 Redis：`rt:{sha256(raw)} → {user_id, tenant_id, created_at, expires_at, ip, user_agent}`，用户索引 `rt:u:{user_id}`（Set），TTL=7d，便于即时撤销与水平扩展。v1.41 起刷新轮换用 `WATCH/MULTI` 原子删除旧 token、写入新 token 并更新索引；Redis 故障时返回 503 `auth_unavailable`，不消费旧 token。
 
 若后续确需关系型存储，再启用下表（备选，一期不建表）：
 
@@ -1685,6 +1685,11 @@ paths:
 | 502 | `upstream_error` | 下游 Agent/LLM 错误 |
 | 503 | `service_unavailable` | 熔断/降级 |
 | 503 | `rate_limit_unavailable` | 限流 Redis 不可用（login/sales_action；`details.retryable=true`，`Retry-After: 1`） |
+| 503 | `idempotency_unavailable` | 幂等 guard 的 Redis 不可用（带 `Idempotency-Key`；retryable，`Retry-After: 1`） |
+| 503 | `auth_unavailable` | 登录/刷新令牌 Redis 存储不可用（retryable，`Retry-After: 1`） |
+| 503 | `slot_unavailable` | 并发槽 Redis 不可用（research/copywriting/video 创建；retryable，`Retry-After: 1`） |
+| 503 | `action_store_unavailable` | 待确认动作 Redis 存储不可用（plan/confirm/cancel；retryable，`Retry-After: 1`） |
+| 503 | `cancellation_unavailable` | 取消信号 Redis 不可用（视频远程取消；retryable，`Retry-After: 1`） |
 | 504 | `upstream_timeout` | 下游超时 |
 
 ### 13.6 SSE 协议
@@ -2097,9 +2102,11 @@ stone-agent/
 2.26 **v1.38 Prometheus 告警规则与结构校验 ✅ 已完成（2026-12-08）**：新增 `infra/prometheus/rules/stone-alerts.yml`（4 组 25 条：进程/HTTP/DB 池、网关、鉴权/搜索/深研、NATS/回收/租约/心跳/实例）、`infra/prometheus/prometheus.example.yml`（逐实例抓取、`honor_labels: false`、无 alerting/remote_write）、`docs/告警规则.md`（部署边界、聚合原则、特征开关“无序列≠健康”、语义限制、变更流程）与 `backend/tests/unit/test_prometheus_rules.py`（严格 YAML、规则字段、指标存在、标签名/固定枚举、rate/increase 类型、histogram_quantile 使用 `_bucket`、抓取配置一致性）。关键表达式修正：比例两端先 `sum(rate(...))`；p95 用 `sum by (le, route)` 并排除同步 LLM 路由；breaker OPEN 要求同实例/intent 近期确有拒绝；实例冲突用 `max` 且要求 duplicate 计数增长；DB 池按 `checked_out >= size` 表示基础池用满（overflow 容量未暴露）。验证：全仓 pytest **512 passed, 4 skipped**（NATS 未配置跳过；新增 5 个规则校验用例）；ruff check/format、mypy 176 files、import-linter、alembic check、OpenAPI 契约全绿；无迁移/路由/配置变化。本机无 Prometheus/Alertmanager/promtool/Docker：未做真实部署、通知路由与 `promtool check rules`，阈值质量未评估；文档给出部署后命令与调优建议。
 2.27 **v1.39 Redis 主从手动故障演练 ✅ 已完成（2026-12-08）**：使用隔离的 9575 master / 9574 replica 与 app A（9560→9575）/ app B（9576→9574），真实执行 `SHUTDOWN NOSAVE`、`REPLICAOF NO ONE`、硬杀 owner 与跨实例回放，全程未触碰开发 Redis 6379。验证：刷新令牌、任务流、并发槽、共享熔断可复制（API Key 缓存与限流键切换后功能正常，未逐键断言）；20/20 durable（`WAIT 1`）与 200/200 at-risk 标记保留；`/ready` 正确 503，`/health`/`/metrics` 与 service token 内部路由存活；普通用户请求在限流阶段 500；live SSE 故障后继续输出但新帧无 `id:`，回放只覆盖故障前帧；B 启动→`/ready` 13.6s，硬杀 owner 后 63.2s 回收为 `lease_expired`，回放收到错误帧，`stone_task_reconcile_recovered_total{reason="lease_expired"}` +1；提升后 refresh/API Key/熔断/槽位/取消均恢复。新增 `docs/Redis故障演练.md`，风险文档拆分 P0 并记录 F1–F12（F1 限流强制 Redis I/O 全站 500、F6 限流非原子永久 429、F5 service token 被用户路由接受）。**无产品代码/迁移/路由/配置变更**；未覆盖 Cluster/Sentinel 自动切换、网络分区、AOF、认证/TLS，RPO=0 仅为 loopback 稳态观测。
 2.28 **v1.40 限流降级与 service token 隔离 ✅ 已完成（2026-12-08）**：修复 F1/F2/F5/F6。`check_rate_limit` 改为 `MULTI` 管道 `INCR + EXPIRE NX + TTL`，无 TTL 旧键在下一次请求修复且不延长已有窗口；新增 `failure_policy`（`fail_open`/`fail_closed`）与 `STONE_RATE_LIMIT_REDIS_TIMEOUT_SECONDS=0.5`，auth 限流在 Redis 异常/超时时 fail-open 并记 `stone_rate_limit_fail_open_total{scope,op}`，login/sales_action 返回 503 `rate_limit_unavailable`（`retryable=true`、`Retry-After: 1`）。`get_principal` 验签后中央拒绝 service JWT（403 `details.reason=service_principal`），删除不可达的逐路由检查；`/internal/**` 继续使用 `require_service_jwt`。API Key 缓存读失败记 `stone_auth_api_key_cache_total{result="error"}` 并回退 DB，删除/最后使用/写入 best-effort，缓存操作上限 `STONE_AUTH_API_KEY_CACHE_TIMEOUT_SECONDS=0.5`。新增告警 `StoneRateLimitFailOpen`（规则 25→26）。验证：全仓 pytest **527 passed, 4 skipped**（新增 9 个限流单测、8 个降级集成用例）；ruff、mypy 160、import-linter 2 kept、alembic check、OpenAPI 契约全绿；真实隔离 Redis（9577）冒烟：JWT `/auth/me` 200、API Key `/auth/me` 200、登录 503、service `/auth/me` 403、内部 introspect 200、无 TTL 键修复后 `TTL=60`/`Retry-After=60`。**F1 仅部分修复**：login/sales_action 仍 503，幂等/刷新令牌/取消信号等强依赖 Redis 路径未改；service token 仍保留 `admin:*`，scope 清理留后续。
+2.29 **v1.41 剩余 Redis 强依赖降级 ✅ 已完成（2026-12-08）**：审计并处理 v1.39 的 F7/F8/F9 与其余请求路径。幂等 guard 带 `Idempotency-Key` 且 acquire 失败 → 503 `idempotency_unavailable`；complete/abort 改 best-effort + owner token/WATCH fencing，损坏状态 409，409 带 `Retry-After`。登录/刷新令牌 Redis 失败 → 503 `auth_unavailable`；刷新轮换改 `WATCH/MULTI` 原子删除旧 token、写新 token、更新 `rt:u` 索引；logout 与改密撤销 best-effort。取消信号、并发槽、待确认动作分别返回 503 `cancellation_unavailable`/`slot_unavailable`/`action_store_unavailable`。F7：`TaskStreamStore.append` 改 `transaction=True`，`XADD + EXPIRE NX` 原子，aggregate registry 写事务化。新增 `STONE_REDIS_OPERATION_TIMEOUT_SECONDS=0.5`、Redis 连接超时、`/ready` ping 上限、`stone_redis_degraded_total{component,op}` 与 `StoneRedisDegraded` 告警（规则 26→27）。验证：全仓 pytest **569 passed, 4 skipped**（后端 555 + CLI 14）；ruff、mypy 161、import-linter 2 kept、alembic check、OpenAPI 契约全绿；真实隔离 Redis（9577）冒烟：正常登录/refresh/幂等回放/research 200；停机后 `/health` 200、`/ready` 503、JWT `/auth/me` 200、refresh 503、带 key 创建 503、不带 key 201、research 503、待确认动作 503、logout 204 且清 cookie；重启快照后原 refresh cookie 200；`task:stream:*` TTL=3600；6379 `DBSIZE` 保持 93。残留：F8 主从异步复制丢写、F9 DB 唯一约束、refresh 端点限流、access token 撤销。无迁移/路由/OpenAPI 变化。
+
 3. **M2 ⏳ 部分开始**：research 深研图已引入 LangGraph；Prometheus 指标与告警规则已提供，Redis 主从手动演练已完成；跨 Agent LangGraph 编排、OpenTelemetry 可观测栈、真实告警部署/通知、Cluster/Sentinel 自动切换与多实例水平扩展仍后置。
 
-> 当前下一步：审计其他 Redis 强依赖路径（幂等 guard/刷新令牌/取消信号）并按需降级；`orchestration_step` 级 fencing；部署 Prometheus/Alertmanager 与告警通知路由；评估 Redis Cluster/Sentinel 自动切换（6 节点）与 LangGraph checkpoint/跨 Agent 图。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：`orchestration_step` 级 fencing；部署 Prometheus/Alertmanager 与告警通知路由；评估 Redis Cluster/Sentinel 自动切换（6 节点）与 LangGraph checkpoint/跨 Agent 图；Redis 强依赖剩余项（refresh token 落库 + token family、F9 DB 唯一约束、refresh 端点限流）。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。

@@ -35,6 +35,7 @@ _COMPONENTS = {
     "event",
     "task",
     "instance",
+    "redis",
 }
 _FUNCTIONS = {
     "sum",
@@ -108,6 +109,7 @@ _REQUIRED_ALERTS = {
     "StoneTaskLeaseHeartbeatStale",
     "StoneInstanceDuplicateId",
     "StoneRateLimitFailOpen",
+    "StoneRedisDegraded",
 }
 
 

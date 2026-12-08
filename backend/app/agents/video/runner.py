@@ -118,6 +118,7 @@ class VideoJobRunner:
         self.cancellation = CancellationStore(
             redis,
             ttl_seconds=settings.cancellation_ttl_seconds,
+            timeout_seconds=settings.redis_operation_timeout_seconds,
         )
         self.settings.video_temp_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task[None]] = set()
@@ -172,6 +173,7 @@ class VideoJobRunner:
             ttl_seconds=self.settings.slot_lease_ttl_seconds,
             heartbeat=self.slot_heartbeat,
             resource="video",
+            timeout_seconds=self.settings.redis_operation_timeout_seconds,
         )
         if self._shutting_down:
             await slot.release()

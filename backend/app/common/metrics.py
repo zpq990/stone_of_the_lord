@@ -256,6 +256,12 @@ RATE_LIMIT_FAIL_OPEN = Counter(
     ["scope", "op"],
     registry=REGISTRY,
 )
+REDIS_DEGRADED = Counter(
+    "stone_redis_degraded_total",
+    "Redis connectivity/timeout failures handled by a degradation path.",
+    ["component", "op"],
+    registry=REGISTRY,
+)
 
 # HTTP surface (common/http_metrics.py). Duration stops at http.response.start,
 # so stream bodies are excluded; route is the Starlette path template.

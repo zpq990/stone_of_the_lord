@@ -157,11 +157,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session_factory = create_session_factory(engine)
         from redis.asyncio import Redis
 
-        redis = Redis.from_url(settings.redis_url, decode_responses=True)
+        redis = Redis.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_connect_timeout=settings.redis_operation_timeout_seconds,
+        )
         task_stream = TaskStreamStore(
             redis,
             ttl_seconds=settings.task_stream_ttl_seconds,
             max_events=settings.task_stream_max_events,
+            timeout_seconds=settings.redis_operation_timeout_seconds,
         )
         storage = build_storage(settings)
         if isinstance(storage, MinioStorage):
@@ -268,7 +273,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 max_tokens=settings.sales_action_max_tokens,
                 confidence_threshold=settings.sales_action_confidence_threshold,
             ),
-            pending=PendingActionStore(redis, settings.sales_action_pending_ttl_seconds),
+            pending=PendingActionStore(
+                redis,
+                settings.sales_action_pending_ttl_seconds,
+                timeout_seconds=settings.redis_operation_timeout_seconds,
+            ),
             sales=SalesAgentService(data_layer),
         )
         classifier = None
@@ -524,7 +533,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks["db"] = False
 
         try:
-            checks["redis"] = bool(await request.app.state.redis.ping())
+            checks["redis"] = bool(
+                await asyncio.wait_for(
+                    request.app.state.redis.ping(),
+                    timeout=settings.redis_operation_timeout_seconds,
+                )
+            )
         except Exception:
             checks["redis"] = False
 

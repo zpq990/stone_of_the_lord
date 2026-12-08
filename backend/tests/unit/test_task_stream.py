@@ -130,3 +130,33 @@ async def test_non_positive_block_is_non_blocking(block_ms: int | None) -> None:
     started = time.monotonic()
     assert await store.read(uuid4(), block_ms=block_ms) == []
     assert time.monotonic() - started < 0.5
+
+
+class _RecordingRedis:
+    def __init__(self, inner: object) -> None:
+        self.inner = inner
+        self.transactions: list[bool] = []
+
+    def pipeline(self, transaction: bool = True) -> object:
+        self.transactions.append(transaction)
+        return self.inner.pipeline(transaction=transaction)  # type: ignore[attr-defined]
+
+
+async def test_append_always_sets_ttl_even_without_refresh() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    store = _store(redis, ttl=60)
+    task_id = uuid4()
+
+    await store.append(task_id, "meta", {"task_id": str(task_id)}, refresh_ttl=False)
+
+    assert await redis.ttl(TaskStreamStore.key(task_id)) > 0
+
+
+async def test_append_uses_a_transaction() -> None:
+    inner = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    redis = _RecordingRedis(inner)
+    store = _store(redis, ttl=60)  # type: ignore[arg-type]
+
+    await store.append(uuid4(), "meta", {}, refresh_ttl=True)
+
+    assert redis.transactions == [True]

@@ -112,3 +112,33 @@ async def test_bytes_redis_values_are_supported() -> None:
     assert await registry.authorize(aggregate_id, tenant_id=tenant_id, user_id=user_id) == meta
     await registry.mark_terminal(aggregate_id, "done", {"status": "completed"})
     assert await registry.terminal(aggregate_id) == ("done", {"status": "completed"})
+
+
+class _RecordingRedis:
+    def __init__(self, inner: object) -> None:
+        self.inner = inner
+        self.transactions: list[bool] = []
+
+    def pipeline(self, transaction: bool = True) -> object:
+        self.transactions.append(transaction)
+        return self.inner.pipeline(transaction=transaction)  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
+async def test_registry_writes_use_transactions() -> None:
+    redis = _RecordingRedis(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    registry = _registry(redis)
+    aggregate_id = uuid4()
+
+    await registry.register(
+        aggregate_id,
+        tenant_id=uuid4(),
+        user_id=uuid4(),
+        intents=["research"],
+        meta={"aggregate_id": str(aggregate_id)},
+    )
+    await registry.mark_terminal(aggregate_id, "done", {"status": "completed"})
+
+    assert redis.transactions == [True, True]

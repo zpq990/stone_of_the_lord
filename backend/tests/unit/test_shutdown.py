@@ -144,7 +144,10 @@ async def test_cancel_tasks_counts_tasks_that_outlive_the_budget() -> None:
 
 def _runner() -> GenerationRunner:
     return GenerationRunner(
-        settings=SimpleNamespace(cancellation_ttl_seconds=3600),  # type: ignore[arg-type]
+        settings=SimpleNamespace(  # type: ignore[arg-type]
+            cancellation_ttl_seconds=3600,
+            redis_operation_timeout_seconds=0.5,
+        ),
         redis=object(),  # type: ignore[arg-type]
         data_layer=object(),  # type: ignore[arg-type]
         registry=object(),  # type: ignore[arg-type]

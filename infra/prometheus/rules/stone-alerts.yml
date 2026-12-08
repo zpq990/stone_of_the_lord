@@ -240,6 +240,20 @@ groups:
             检查 Redis 连通性、STONE_RATE_LIMIT_REDIS_TIMEOUT_SECONDS 与网络；login/sales_action
             此时会返回 503 rate_limit_unavailable。该规则不代表 429 拒绝增加。
 
+      - alert: StoneRedisDegraded
+        expr: >-
+          sum by (component) (increase(stone_redis_degraded_total[10m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          component: redis
+        annotations:
+          summary: "Redis 操作失败导致降级/503（component={{ $labels.component }}）"
+          description: >-
+            最近 10 分钟同一组件至少 3 次 Redis 连接/超时失败（幂等、鉴权令牌、
+            槽位、待确认动作或取消）。检查 Redis 连通性、主从切换与
+            STONE_REDIS_OPERATION_TIMEOUT_SECONDS；对应端点通常返回 503 retryable。
+
       - alert: StoneSearchUpstreamErrorRate
         expr: >-
           (

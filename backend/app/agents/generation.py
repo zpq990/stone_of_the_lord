@@ -24,6 +24,7 @@ from app.common.errors import (
 )
 from app.common.lease import lease_fields
 from app.common.principal import Principal
+from app.common.redis_errors import REDIS_IO_ERRORS
 from app.common.shutdown import cancel_tasks
 from app.common.sse import encode_sse
 from app.common.task_stream import TaskStreamStore
@@ -184,6 +185,7 @@ async def acquire_generation_slots(
     ttl_seconds: int = 90,
     heartbeat: SlotLeaseHeartbeat | None = None,
     resource: str = "generation",
+    timeout_seconds: float | None = None,
 ) -> list[GenerationSlot]:
     """Reserve ``count`` leased slots atomically.
 
@@ -193,38 +195,54 @@ async def acquire_generation_slots(
     if count < 1:
         return []
     members = [uuid4().hex for _ in range(count)]
-    for attempt in range(_SLOT_ACQUIRE_ATTEMPTS):
+
+    async def _attempt() -> list[Any]:
         async with redis.pipeline(transaction=True) as pipe:
-            try:
-                await pipe.watch(key)
-                seconds, micros = await pipe.time()
-                now = float(seconds) + float(micros) / 1_000_000
-                await pipe.zremrangebyscore(key, "-inf", now)
-                active = int(await pipe.zcard(key))
-                if active + count > limit:
-                    await pipe.unwatch()  # type: ignore[no-untyped-call]
-                    metrics.SLOT_ACQUIRE.labels(resource=resource, result="limited").inc()
-                    raise RateLimited(
-                        "Too many concurrent generations",
-                        details={
-                            "required": count,
-                            "active": active,
-                            "limit": limit,
-                        },
-                        headers={"Retry-After": "30"},
-                    )
-                pipe.multi()  # type: ignore[no-untyped-call]
-                pipe.zadd(
-                    key,
-                    {member: now + ttl_seconds for member in members},
+            await pipe.watch(key)
+            seconds, micros = await pipe.time()
+            now = float(seconds) + float(micros) / 1_000_000
+            await pipe.zremrangebyscore(key, "-inf", now)
+            active = int(await pipe.zcard(key))
+            if active + count > limit:
+                await pipe.unwatch()  # type: ignore[no-untyped-call]
+                metrics.SLOT_ACQUIRE.labels(resource=resource, result="limited").inc()
+                raise RateLimited(
+                    "Too many concurrent generations",
+                    details={
+                        "required": count,
+                        "active": active,
+                        "limit": limit,
+                    },
+                    headers={"Retry-After": "30"},
                 )
-                pipe.pexpire(key, ttl_seconds * 2000)
-                result = await pipe.execute()
-                if result is not None:
-                    break
-            except WatchError:
-                await asyncio.sleep(0.01 * (attempt + 1))
-                continue
+            pipe.multi()  # type: ignore[no-untyped-call]
+            pipe.zadd(
+                key,
+                {member: now + ttl_seconds for member in members},
+            )
+            pipe.pexpire(key, ttl_seconds * 2000)
+            return await pipe.execute()
+
+    for attempt in range(_SLOT_ACQUIRE_ATTEMPTS):
+        try:
+            if timeout_seconds is not None:
+                result = await asyncio.wait_for(_attempt(), timeout=timeout_seconds)
+            else:
+                result = await _attempt()
+            if result is not None:
+                break
+        except WatchError:
+            await asyncio.sleep(0.01 * (attempt + 1))
+            continue
+        except REDIS_IO_ERRORS:
+            metrics.SLOT_ACQUIRE.labels(resource=resource, result="unavailable").inc()
+            metrics.REDIS_DEGRADED.labels(component="slots", op="acquire").inc()
+            raise ServiceUnavailable(
+                "Concurrency slot service is unavailable",
+                code="slot_unavailable",
+                details={"retryable": True},
+                headers={"Retry-After": "1"},
+            ) from None
     else:
         metrics.SLOT_ACQUIRE.labels(resource=resource, result="contention").inc()
         raise ServiceUnavailable(
@@ -258,6 +276,7 @@ async def acquire_generation_slot(
     ttl_seconds: int = 90,
     heartbeat: SlotLeaseHeartbeat | None = None,
     resource: str = "generation",
+    timeout_seconds: float | None = None,
 ) -> GenerationSlot:
     """Reserve one leased slot and return a release-once handle."""
     slots = await acquire_generation_slots(
@@ -268,6 +287,7 @@ async def acquire_generation_slot(
         ttl_seconds=ttl_seconds,
         heartbeat=heartbeat,
         resource=resource,
+        timeout_seconds=timeout_seconds,
     )
     return slots[0]
 
@@ -303,6 +323,7 @@ class GenerationRunner:
         self.cancellation = CancellationStore(
             redis,
             ttl_seconds=settings.cancellation_ttl_seconds,
+            timeout_seconds=settings.redis_operation_timeout_seconds,
         )
         self.slot_heartbeat = slot_heartbeat
         self._tasks: set[asyncio.Task[None]] = set()
@@ -331,6 +352,7 @@ class GenerationRunner:
             limit=self.settings.generation_max_concurrent,
             ttl_seconds=self.settings.slot_lease_ttl_seconds,
             heartbeat=self.slot_heartbeat,
+            timeout_seconds=self.settings.redis_operation_timeout_seconds,
         )
 
     async def acquire_slots(self, principal: Principal, count: int) -> list[GenerationSlot]:
@@ -341,6 +363,7 @@ class GenerationRunner:
             count=count,
             ttl_seconds=self.settings.slot_lease_ttl_seconds,
             heartbeat=self.slot_heartbeat,
+            timeout_seconds=self.settings.redis_operation_timeout_seconds,
         )
 
     async def create_task(

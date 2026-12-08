@@ -77,7 +77,7 @@ class AggregateStreamRegistry:
             _FIELD_STATUS: "running",
             _FIELD_UPDATED_AT: str(int(time.time())),
         }
-        async with self.redis.pipeline(transaction=False) as pipe:
+        async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(key, mapping=fields)
             pipe.expire(key, self.ttl_seconds)
             await pipe.execute()
@@ -121,7 +121,7 @@ class AggregateStreamRegistry:
             _FIELD_TERMINAL_DATA: json.dumps(dict(data), ensure_ascii=False),
             _FIELD_UPDATED_AT: str(int(time.time())),
         }
-        async with self.redis.pipeline(transaction=False) as pipe:
+        async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(self.key(aggregate_id), mapping=fields)
             pipe.expire(self.key(aggregate_id), self.ttl_seconds)
             await pipe.execute()

@@ -151,6 +151,7 @@ class GatewayPipeline:
                 redis,
                 ttl_seconds=settings.task_stream_ttl_seconds,
                 max_events=settings.task_stream_max_events,
+                timeout_seconds=settings.redis_operation_timeout_seconds,
             )
         self.task_stream = task_stream
         self.breakers: dict[str, Breaker] = {}

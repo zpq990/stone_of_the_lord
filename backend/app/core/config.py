@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     rate_limit_redis_timeout_seconds: float = Field(default=0.5, gt=0)
     # API Key 缓存读写上限；超时按缓存不可用回退数据库，不阻塞鉴权
     auth_api_key_cache_timeout_seconds: float = Field(default=0.5, gt=0)
+    # 其余请求/后台路径的 Redis 操作上限（幂等/刷新令牌/取消/槽位/待确认动作/任务流）
+    redis_operation_timeout_seconds: float = Field(default=0.5, gt=0)
 
     # Gateway LLM fallback (rules miss only)
     gateway_llm_fallback_enabled: bool = True

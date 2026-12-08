@@ -3,6 +3,8 @@
 > 更新日期：2026-12-08  
 > 对应版本：v1.39（P0 收尾：Redis 主从手动故障演练）  
 > 基线提交：`92b150c`（v1.38）；本轮只新增/更新文档，**无产品代码、迁移、路由或配置变更**。  
+> v1.41 状态更新：本文件保留 v1.39 演练证据，各发现项已追加 v1.40/v1.41 修复状态。
+
 > 相关文档：`docs/风险与已知问题.md` §2.9、`docs/告警规则.md`、`docs/端口分配.md`。
 
 ## 1. 范围与结论
@@ -250,16 +252,24 @@ stone_task_lease_heartbeat_last_success_timestamp_seconds 1796716565（持续增
 **本轮未触发**；live SSE 故障后新帧直接不落流（fail-open），没有观察到无 TTL 流键。  
 **建议**：用 pipeline/Lua 原子化，或依赖 `MAXLEN` 与定期清理。
 
+**v1.41 状态（已修复）**：`TaskStreamStore.append` 改为 `transaction=True`，命令为 `XADD → EXPIRE NX →（refresh_ttl 时）EXPIRE`；首次写入无论是否显式刷新都会获得 TTL，旧的无 TTL 流键在下一次 append 时自愈。aggregate registry 的 `register/mark_terminal` 也改为事务管道。真实冒烟 `task:stream:*` TTL=3600，无 `TTL=-1` 键。
+
 ### F8（P1）刷新令牌轮换可能丢失
 
 刷新流程“消费旧 jti + 写新 token”跨多个 Redis 操作；切换落在中间可能导致旧令牌仍可用（重放窗口）或新令牌丢失。  
 **本轮未触发**：cookie1 在切换后刷新 200，说明已复制的令牌可用；这不能证明轮换原子性。  
 **建议**：评估用 Lua/MULTI 原子轮换，或接受短窗口并在安全文档中说明。
 
+**v1.41 状态（本地已原子化，复制丢写仍残留）**：`refresh` 改为 `WATCH rt:{jti} → 确认存在 → MULTI DEL 旧 + SET 新 + SREM/SADD 索引 + EXPIRE → EXEC`；并发刷新只有一个成功，另一个 401；写新 token 失败时旧 token 不会被删除。真实冒烟：Redis 停机时 refresh 503，重启快照后原 cookie 仍可 refresh 200。Redis 主从异步复制的丢写/旧令牌复活无法由 MULTI 解决，refresh token 仍以 Redis 为权威源。
+
 ### F9（P1）幂等完成写入丢失
 
 幂等锁与完成标记都在 Redis；故障窗口内完成写入丢失，30s 锁内重试可能产生重复执行。  
 **本轮未触发**；建议把幂等完成与业务终态绑定到数据库唯一约束/事务，Redis 只做加速。
+
+**v1.41 状态（已降级，未接 DB 约束）**：acquire 失败返回 503 `idempotency_unavailable`；complete/abort 改为 best-effort + 超时 + owner fencing，业务已成功不会再被缓存写失败变成 500；损坏状态 409 而非 500。`agent_task.idempotency_key` 唯一约束仍未接线，30s 锁过期后的重复执行风险写入风险文档。
+
+**v1.41 其他强依赖**：登录/刷新令牌 Redis 失败统一 503 `auth_unavailable`；logout/改密撤销 best-effort；视频远程取消 503 `cancellation_unavailable`；并发槽 503 `slot_unavailable`；待确认动作 503 `action_store_unavailable`。新增 `stone_redis_degraded_total{component,op}` 与 `StoneRedisDegraded` 告警。
 
 ### F10（正向）执行与租约在 PostgreSQL，Redis 丢失不会过早回收
 
@@ -322,16 +332,16 @@ Redis 全挂 6 分钟内，A 的任务心跳 `last_success` 持续增长；B 启
 - 原始日志、SSE 输出、指标快照保留在 `D:/tmp/stone-redis-drill/`（未纳入 git）；如需长期归档，复制到受控存储后再删除临时目录。
 - 演练 API Key 已撤销；`audit_log` 中的 `apikey.*` 与任务审计行按既有保留策略保留，不手工删除。
 
-## 11. 后续建议（v1.40 已处理 F1/F2/F5/F6，其余待办）
+## 11. 后续建议（v1.40 已处理 F1/F2/F5/F6，v1.41 处理 F7 与其余强依赖）
 
 | 优先级 | 项 | 说明 |
 |---|---|---|
-| P0 | F1 限流 fail-open/降级 | **v1.40 部分修复**：auth fail-open；login/sales_action 503；其他 Redis 强依赖路径仍待审计 |
+| P0 | F1 限流 fail-open/降级 | **v1.40 部分修复**：auth fail-open；login/sales_action 503；**v1.41 已覆盖槽位/待确认动作/幂等/刷新令牌/取消等其余请求路径** |
 | P0 | F6 限流原子化 | **v1.40 已修复**：`INCR + EXPIRE NX + TTL` 事务管道，旧无 TTL 键自动修复 |
 | P1 | F5 service token 隔离 | **v1.40 已修复用户路由**：`get_principal` 中央拒绝；`admin:*` scope 清理待后续 |
 | P1 | F2 API Key 缓存错误回退 | **v1.40 已修复**：读失败回退 DB，写/删除 best-effort |
-| P1 | F7 流键原子化 | `XADD+EXPIRE` 事务/Lua，或巡检无 TTL 键 |
-| P1 | F8 刷新轮换原子化 | 评估 Lua/MULTI 与重放窗口 |
-| P1 | F9 幂等落库约束 | 数据库唯一约束兜底，Redis 仅加速 |
+| P1 | F7 流键原子化 | **v1.41 已修复**：`XADD + EXPIRE NX` 事务；aggregate registry 写事务化 |
+| P1 | F8 刷新轮换原子化 | **v1.41 本地已修复**：WATCH/MULTI 原子轮换；主从异步复制丢写仍残留 |
+| P1 | F9 幂等落库约束 | **v1.41 已降级**：503 + best-effort + owner fencing；DB 唯一约束兜底仍待后续 |
 | 后续 | Sentinel/Cluster 自动切换 | 6 节点、客户端拓扑刷新、RTO/RPO 重新测量 |
 | 后续 | 滚动升级宽限期/时钟偏差 | 见风险文档 §3 |

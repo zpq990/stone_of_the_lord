@@ -6,12 +6,14 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from uuid import UUID
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 from sqlalchemy import select, tuple_
 
 from app.auth.apikeys import (
@@ -40,12 +42,14 @@ from app.common.errors import (
     Forbidden,
     InvalidCredentials,
     NotFound,
+    ServiceUnavailable,
     Unauthorized,
     ValidationError,
 )
 from app.common.ids import zero_uuid
 from app.common.pagination import PageParams, decode_cursor, encode_cursor
 from app.common.principal import Principal
+from app.common.redis_errors import REDIS_IO_ERRORS
 from app.common.scopes import (
     grantable_scopes_for_role,
     jwt_scopes_for_role,
@@ -56,6 +60,7 @@ from app.core.keys import JwtKeys
 from app.db.uow import UowFactory
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 _WARNING_INTERVAL_SECONDS = 60.0
 _last_warning: dict[str, float] = {}
@@ -67,6 +72,15 @@ def _warn_throttled(key: str, message: str) -> None:
         return
     _last_warning[key] = now
     logger.warning(message, exc_info=True)
+
+
+def _auth_unavailable() -> ServiceUnavailable:
+    return ServiceUnavailable(
+        "Authentication store is unavailable",
+        code="auth_unavailable",
+        details={"retryable": True},
+        headers={"Retry-After": "1"},
+    )
 
 
 DEFAULT_SCOPES = ("sales:rw", "research:rw", "copywriting:rw", "video:rw")
@@ -229,6 +243,15 @@ class AuthService:
                 now=now,
             )
             view = _user_view(user, scopes)
+            refresh_raw, refresh_jti_value = new_refresh_token()
+            await self._store_refresh(
+                user_id=view.id,
+                tenant_id=view.tenant_id,
+                jti=refresh_jti_value,
+                now=now,
+                ip=ip,
+                user_agent=user_agent,
+            )
             write_audit(
                 uow.session,
                 tenant_id=user.tenant_id,
@@ -240,15 +263,6 @@ class AuthService:
             )
             await uow.commit()
 
-        refresh_raw, refresh_jti_value = new_refresh_token()
-        await self._store_refresh(
-            user_id=view.id,
-            tenant_id=view.tenant_id,
-            jti=refresh_jti_value,
-            now=now,
-            ip=ip,
-            user_agent=user_agent,
-        )
         return LoginResult(
             access_token=access_token,
             expires_in=self.settings.access_token_ttl_seconds,
@@ -266,7 +280,7 @@ class AuthService:
     ) -> LoginResult:
         now = self._clock.now()
         jti = refresh_jti(refresh_token)
-        raw_value = await self.redis.get(f"rt:{jti}")
+        raw_value = await self._redis_required("refresh", self.redis.get(f"rt:{jti}"))
         if raw_value is None:
             raise Unauthorized("Refresh token is invalid", code=REASON_INVALID)
 
@@ -274,24 +288,19 @@ class AuthService:
             stored = json.loads(raw_value)
             user_id = UUID(stored["user_id"])
             tenant_id = UUID(stored["tenant_id"])
-        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise Unauthorized("Refresh token is invalid", code=REASON_INVALID) from exc
-
-        # Consume the old token atomically so a replay cannot create a second session.
-        consumed = await self.redis.delete(f"rt:{jti}")
-        if consumed == 0:
-            raise Unauthorized("Refresh token is invalid", code=REASON_INVALID)
-        await self.redis.srem(f"rt:u:{user_id}", jti)
 
         async with self._uow_factory() as uow:
             user = (
                 await uow.session.execute(select(User).where(User.id == user_id))
             ).scalar_one_or_none()
             if user is None or user.status != "active":
-                await uow.commit()
+                await self._delete_refresh(user_id, jti)
                 raise Forbidden("Account is disabled", code=REASON_ACCOUNT_DISABLED)
 
             scopes = jwt_scopes_for_role(user.role)
+            audit_tenant_id = user.tenant_id
             access_token = encode_access_token(
                 self._keys,
                 user_id=user.id,
@@ -304,27 +313,38 @@ class AuthService:
                 now=now,
             )
             view = _user_view(user, scopes)
-            write_audit(
-                uow.session,
-                tenant_id=user.tenant_id,
-                user_id=user.id,
-                action="refresh.rotated",
-                trace_id=trace_id,
+
+        new_raw, new_jti = new_refresh_token()
+        rotated = await self._rotate_refresh(
+            user_id=user_id,
+            old_jti=jti,
+            new_jti=new_jti,
+            value=self._refresh_value(
+                user_id=user_id,
+                tenant_id=tenant_id,
+                now=now,
                 ip=ip,
                 user_agent=user_agent,
-            )
-            await uow.commit()
-
-        # Rotate: the old token was consumed above; issue a new pair.
-        new_raw, new_jti = new_refresh_token()
-        await self._store_refresh(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            jti=new_jti,
-            now=now,
-            ip=ip,
-            user_agent=user_agent,
+            ),
         )
+        if not rotated:
+            raise Unauthorized("Refresh token is invalid", code=REASON_INVALID)
+
+        try:
+            async with self._uow_factory() as uow:
+                write_audit(
+                    uow.session,
+                    tenant_id=audit_tenant_id,
+                    user_id=user_id,
+                    action="refresh.rotated",
+                    trace_id=trace_id,
+                    ip=ip,
+                    user_agent=user_agent,
+                )
+                await uow.commit()
+        except Exception:  # pragma: no cover - rotation already succeeded
+            _warn_throttled("refresh_audit", "refresh rotated but audit write failed")
+
         return LoginResult(
             access_token=access_token,
             expires_in=self.settings.access_token_ttl_seconds,
@@ -334,12 +354,12 @@ class AuthService:
 
     async def logout(self, refresh_token: str) -> None:
         jti = refresh_jti(refresh_token)
-        raw_value = await self.redis.get(f"rt:{jti}")
+        raw_value = await self._redis_best_effort("delete", self.redis.get(f"rt:{jti}"))
         if raw_value is None:
             return
         try:
             user_id = UUID(json.loads(raw_value)["user_id"])
-        except (ValueError, KeyError, json.JSONDecodeError):
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             return
         await self._delete_refresh(user_id, jti)
 
@@ -711,6 +731,49 @@ class AuthService:
 
     # ---------- helpers ----------
 
+    async def _redis_required(self, op: str, awaitable: Awaitable[T]) -> T:
+        try:
+            return await asyncio.wait_for(
+                awaitable,
+                timeout=self.settings.redis_operation_timeout_seconds,
+            )
+        except REDIS_IO_ERRORS:
+            metrics.REDIS_DEGRADED.labels(component="auth", op=op).inc()
+            _warn_throttled(f"auth_redis_{op}", f"auth redis {op} failed; returning 503")
+            raise _auth_unavailable() from None
+
+    async def _redis_best_effort(self, op: str, awaitable: Awaitable[T]) -> T | None:
+        try:
+            return await asyncio.wait_for(
+                awaitable,
+                timeout=self.settings.redis_operation_timeout_seconds,
+            )
+        except REDIS_IO_ERRORS:
+            metrics.REDIS_DEGRADED.labels(component="auth", op=op).inc()
+            _warn_throttled(f"auth_redis_{op}", f"auth redis {op} failed; continuing")
+            return None
+
+    def _refresh_value(
+        self,
+        *,
+        user_id: UUID,
+        tenant_id: UUID,
+        now: datetime,
+        ip: str | None,
+        user_agent: str | None,
+    ) -> str:
+        ttl = self.settings.refresh_token_ttl_seconds
+        return json.dumps(
+            {
+                "user_id": str(user_id),
+                "tenant_id": str(tenant_id),
+                "created_at": now.isoformat(),
+                "expires_at": (now + timedelta(seconds=ttl)).isoformat(),
+                "ip": ip,
+                "user_agent": user_agent,
+            }
+        )
+
     async def _store_refresh(
         self,
         *,
@@ -722,38 +785,79 @@ class AuthService:
         user_agent: str | None,
     ) -> None:
         ttl = self.settings.refresh_token_ttl_seconds
-        value = json.dumps(
-            {
-                "user_id": str(user_id),
-                "tenant_id": str(tenant_id),
-                "created_at": now.isoformat(),
-                "expires_at": (now + timedelta(seconds=ttl)).isoformat(),
-                "ip": ip,
-                "user_agent": user_agent,
-            }
+        value = self._refresh_value(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            now=now,
+            ip=ip,
+            user_agent=user_agent,
         )
-        pipe = self.redis.pipeline()
-        pipe.set(f"rt:{jti}", value, ex=ttl)
-        pipe.sadd(f"rt:u:{user_id}", jti)
-        pipe.expire(f"rt:u:{user_id}", ttl)
-        await pipe.execute()
+
+        async def _execute() -> None:
+            pipe = self.redis.pipeline()
+            pipe.set(f"rt:{jti}", value, ex=ttl)
+            pipe.sadd(f"rt:u:{user_id}", jti)
+            pipe.expire(f"rt:u:{user_id}", ttl)
+            await pipe.execute()
+
+        await self._redis_required("store", _execute())
+
+    async def _rotate_refresh(
+        self,
+        *,
+        user_id: UUID,
+        old_jti: str,
+        new_jti: str,
+        value: str,
+    ) -> bool:
+        ttl = self.settings.refresh_token_ttl_seconds
+        old_key = f"rt:{old_jti}"
+        new_key = f"rt:{new_jti}"
+        index = f"rt:u:{user_id}"
+
+        async def _execute() -> bool:
+            async with self.redis.pipeline(transaction=True) as pipe:
+                await pipe.watch(old_key)
+                current = await pipe.get(old_key)
+                if current is None:
+                    await pipe.unwatch()  # type: ignore[no-untyped-call]
+                    return False
+                pipe.multi()  # type: ignore[no-untyped-call]
+                pipe.delete(old_key)
+                pipe.set(new_key, value, ex=ttl)
+                pipe.srem(index, old_jti)
+                pipe.sadd(index, new_jti)
+                pipe.expire(index, ttl)
+                await pipe.execute()
+                return True
+
+        try:
+            return await self._redis_required("refresh", _execute())
+        except WatchError:
+            return False
 
     async def _delete_refresh(self, user_id: UUID, jti: str) -> None:
-        pipe = self.redis.pipeline()
-        pipe.delete(f"rt:{jti}")
-        pipe.srem(f"rt:u:{user_id}", jti)
-        await pipe.execute()
+        async def _execute() -> None:
+            pipe = self.redis.pipeline()
+            pipe.delete(f"rt:{jti}")
+            pipe.srem(f"rt:u:{user_id}", jti)
+            await pipe.execute()
+
+        await self._redis_best_effort("delete", _execute())
 
     async def revoke_all_refresh(self, user_id: UUID) -> None:
-        key = f"rt:u:{user_id}"
-        members = await self.redis.smembers(key)
-        if members:
-            pipe = self.redis.pipeline()
-            for member in members:
-                member_id = member.decode() if isinstance(member, bytes) else str(member)
-                pipe.delete(f"rt:{member_id}")
-            pipe.delete(key)
-            await pipe.execute()
+        async def _execute() -> None:
+            key = f"rt:u:{user_id}"
+            members = await self.redis.smembers(key)
+            if members:
+                pipe = self.redis.pipeline()
+                for member in members:
+                    member_id = member.decode() if isinstance(member, bytes) else str(member)
+                    pipe.delete(f"rt:{member_id}")
+                pipe.delete(key)
+                await pipe.execute()
+
+        await self._redis_best_effort("revoke", _execute())
 
     async def _get_owned_key(self, session: Any, principal: Principal, key_id: UUID) -> ApiKey:
         api_key = (

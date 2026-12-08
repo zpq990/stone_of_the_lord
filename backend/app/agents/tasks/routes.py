@@ -168,9 +168,18 @@ async def cancel_task(
     cancellation = CancellationStore(
         redis,
         ttl_seconds=settings.cancellation_ttl_seconds,
+        timeout_seconds=settings.redis_operation_timeout_seconds,
     )
     try:
         await cancellation.request(task_id)
+    except ServiceUnavailable:
+        metrics.TASK_CANCEL_REQUESTS.labels(type=task_type, result="unavailable").inc()
+        logger.warning(
+            "failed to request task cancellation",
+            extra={"task_id": str(task_id)},
+            exc_info=True,
+        )
+        raise
     except Exception:
         metrics.TASK_CANCEL_REQUESTS.labels(type=task_type, result="unavailable").inc()
         logger.warning(

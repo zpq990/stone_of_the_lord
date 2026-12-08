@@ -15,7 +15,7 @@ from app.agents.generation import (
     video_slot_key,
 )
 from app.common import metrics
-from app.common.errors import RateLimited
+from app.common.errors import RateLimited, ServiceUnavailable
 from app.core.config import Settings
 
 
@@ -239,3 +239,45 @@ async def test_slot_acquire_counter_counts_requests_not_slots() -> None:
         assert _sample("stone_slot_leases_active", resource="generation") == active
     finally:
         await redis.aclose()
+
+
+class _BrokenPipelineRedis:
+    def pipeline(self, transaction: bool = True) -> object:
+        raise ConnectionError("redis unavailable")
+
+
+async def test_acquire_maps_redis_error_to_503() -> None:
+    before_slot = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_slot_acquire_total", {"resource": "generation", "result": "unavailable"}
+        )
+        or 0.0
+    )
+    before_degraded = (
+        metrics.REGISTRY.get_sample_value(
+            "stone_redis_degraded_total", {"component": "slots", "op": "acquire"}
+        )
+        or 0.0
+    )
+    with pytest.raises(ServiceUnavailable) as info:
+        await acquire_generation_slots(
+            _BrokenPipelineRedis(),  # type: ignore[arg-type]
+            key="gen:test",
+            limit=2,
+            count=1,
+        )
+    assert info.value.code == "slot_unavailable"
+    assert info.value.details == {"retryable": True}
+    assert info.value.headers["Retry-After"] == "1"
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_slot_acquire_total", {"resource": "generation", "result": "unavailable"}
+        )
+        or 0.0
+    ) == before_slot + 1
+    assert (
+        metrics.REGISTRY.get_sample_value(
+            "stone_redis_degraded_total", {"component": "slots", "op": "acquire"}
+        )
+        or 0.0
+    ) == before_degraded + 1
