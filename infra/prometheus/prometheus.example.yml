@@ -1,0 +1,45 @@
+# Stone Agent Prometheus 抓取示例。
+#
+# 仅作参考：本文件不被 infra/docker-compose.yml 或 CI 自动加载，也不包含
+# Alertmanager 路由。部署、聚合与阈值说明见 docs/告警规则.md。
+#
+# 端口约定：Prometheus 预留在 9570（见 docs/端口分配.md），本轮不启动。
+# 多实例部署时逐个抓取每个 uvicorn 进程（一端口一进程），不要用
+# uvicorn --workers N 共享端口——counter 会抖动，gauge 会随机跳变。
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: stone-local
+
+rule_files:
+  - rules/stone-alerts.yml
+
+scrape_configs:
+  - job_name: stone-agent
+    metrics_path: /metrics
+    scheme: http
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    # 保持默认 honor_labels=false：指标里的 stone_app_info{instance=...} 会以
+    # exported_instance 保存，目标自身的 instance 仍是 host:port。
+    static_configs:
+      # 示例主机名仅用于说明多实例逐抓取；实际部署替换为真实地址。
+      - targets:
+          - "stone-api-1:9560"
+          - "stone-api-2:9560"
+        labels:
+          service: stone-agent
+
+    # 本机单进程示例（与上面的 targets 二选一）：
+    # - targets: ["127.0.0.1:9560"]
+
+# 通知与路由不在本轮范围。部署 Alertmanager 后取消注释，并先在
+# docs/端口分配.md 登记 Alertmanager 端口（9573-9599 未分配区间）。
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets: ["alertmanager:9093"]
+
+# 不使用 remote_write；指标保留在本机 Prometheus。

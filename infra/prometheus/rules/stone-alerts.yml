@@ -1,0 +1,414 @@
+# Stone Agent Prometheus 告警规则（示例，随仓库维护，不自动部署）
+#
+# 使用前提：
+#   - GET /metrics 已启用（STONE_METRICS_ENABLED=true），且按实例抓取；
+#   - 指标是进程内的：一端口一 uvicorn 进程，不支持 uvicorn --workers N 聚合；
+#   - 阈值是起点，需结合真实流量与 STONE_TASK_LEASE_TTL_SECONDS /
+#     STONE_SLOT_LEASE_TTL_SECONDS / STONE_INSTANCE_GUARD_TTL_SECONDS 调整；
+#   - NATS / 搜索 / 深研 / 实例 guard 规则在对应功能关闭时没有序列，
+#     “没有序列”表示不适用，不代表健康。
+#
+# 部署与聚合说明见 docs/告警规则.md。
+
+groups:
+  - name: stone-availability
+    rules:
+      - alert: StoneWorkerDown
+        expr: 'up{job="stone-agent"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+          component: process
+        annotations:
+          summary: "Stone Agent 抓取目标不可达"
+          description: >-
+            {{ $labels.instance }} 的 /metrics 连续 2 分钟抓取失败。检查进程是否存活、
+            端口是否正确、STONE_METRICS_ENABLED 是否被关闭，以及网络/反代白名单。
+
+      - alert: StoneHttp5xxRateHigh
+        expr: >-
+          (
+            sum(rate(stone_http_requests_total{status=~"5..", route!~"^/(metrics|health|ready)$"}[5m]))
+            /
+            sum(rate(stone_http_requests_total{route!~"^/(metrics|health|ready)$"}[5m]))
+            > 0.05
+          )
+          and
+          (
+            sum(increase(stone_http_requests_total{route!~"^/(metrics|health|ready)$"}[5m])) >= 20
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: http
+        annotations:
+          summary: "HTTP 5xx 比例超过 5%"
+          description: >-
+            最近 5 分钟 5xx 占比超过 5%，且请求量至少 20 次（排除 /metrics、/health、/ready）。
+            结合 stone_http_requests_total 的 route/status 定位具体端点，并查看服务日志与 trace_id。
+
+      - alert: StoneHttp5xxBurst
+        expr: >-
+          sum(increase(stone_http_requests_total{status=~"5..", route!~"^/(metrics|health|ready)$"}[10m])) >= 5
+        for: 2m
+        labels:
+          severity: warning
+          component: http
+        annotations:
+          summary: "10 分钟内出现至少 5 次 HTTP 5xx"
+          description: >-
+            低流量场景下比例告警可能不触发；本规则用绝对次数兜底。检查最近部署、
+            数据库/Redis 连通性与异常日志。
+
+      - alert: StoneHttpLatencyP95High
+        expr: >-
+          (
+            histogram_quantile(
+              0.95,
+              sum by (le, route) (
+                rate(stone_http_request_duration_seconds_bucket{route!~"^(/metrics|/health|/ready|/api/v1/gateway/dispatch|/api/v1/agents/sales/actions/plan)$"}[5m])
+              )
+            )
+            > 2
+          )
+          and on(route)
+          (
+            sum by (route) (
+              increase(stone_http_request_duration_seconds_count{route!~"^(/metrics|/health|/ready|/api/v1/gateway/dispatch|/api/v1/agents/sales/actions/plan)$"}[5m])
+            ) >= 20
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: http
+        annotations:
+          summary: "路由 {{ $labels.route }} 的 HTTP p95 延迟超过 2s"
+          description: >-
+            该路由最近 5 分钟 p95 超过 2s 且样本数至少 20。已排除同步 LLM 路由
+            /api/v1/gateway/dispatch 与 /api/v1/agents/sales/actions/plan（响应建立前需等待生成）；
+            新增同步 LLM 端点时需同步更新排除列表。耗时只到响应建立，不含流式响应体。
+
+      - alert: StoneDbPoolOverflowInUse
+        expr: >-
+          (
+            stone_db_pool_connections{state="checked_out"}
+            / ignoring(state) stone_db_pool_connections{state="size"}
+            >= 1
+          )
+          and on(instance)
+          (
+            stone_db_pool_connections{state="size"} > 0
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: db
+        annotations:
+          summary: "数据库连接池基础容量已用满（开始使用 overflow）"
+          description: >-
+            checked_out 包含 overflow，size 只是 base pool（当前 pool_size=10、max_overflow=20），
+            因此这不是真实容量饱和，而是基础池已用满。持续 10 分钟说明连接占用偏高；
+            检查慢查询、泄漏与并发上限。真实上限暂未暴露，后续可补 overflow 指标。
+
+  - name: stone-gateway
+    rules:
+      - alert: StoneGatewayErrorRateHigh
+        expr: >-
+          (
+            sum(rate(stone_gateway_requests_total{result="error"}[10m]))
+            /
+            sum(rate(stone_gateway_requests_total[10m]))
+            > 0.05
+          )
+          and
+          (
+            sum(increase(stone_gateway_requests_total[10m])) >= 20
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "网关 dispatch 错误比例超过 5%"
+          description: >-
+            注意 result="error" 包含 status_code>=400 的客户端错误，且不包含 SSE 流开始后的错误；
+            流内错误看 stone_gateway_stream_terminal_total。按 intent/layer 拆解定位上游或路由问题。
+
+      - alert: StoneGatewayBreakerOpen
+        expr: >-
+          (stone_gateway_breaker_state == 2)
+          and on(instance, intent)
+          (sum by (instance, intent) (increase(stone_gateway_breaker_rejected_total[2m])) > 0)
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "网关熔断器处于 OPEN 且正在拒绝请求（intent={{ $labels.intent }}）"
+          description: >-
+            breaker_state 是本进程最近一次观测值，可能残留；因此要求同一实例/intent
+            在 2 分钟内确实出现过拒绝。检查上游错误率与熔断配置，恢复后观察半开探针。
+
+      - alert: StoneGatewayBreakerRejected
+        expr: >-
+          sum by (intent) (increase(stone_gateway_breaker_rejected_total[10m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "网关在 10 分钟内至少拒绝 3 次请求（intent={{ $labels.intent }}）"
+          description: >-
+            被拒绝的请求会返回 503 service_unavailable，是直接的用户影响信号；
+            该规则不依赖可能陈旧的 breaker_state gauge。
+
+      - alert: StoneGatewayBreakerFailOpen
+        expr: >-
+          sum by (intent, op) (increase(stone_gateway_breaker_fail_open_total[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "熔断器 Redis 操作失败并 fail-open（intent={{ $labels.intent }}，op={{ $labels.op }}）"
+          description: >-
+            熔断状态无法可靠读写，请求被放行且失去保护；通常与 Redis 故障/超时相关。
+            检查 Redis 连通性与 STONE_GATEWAY_BREAKER_REDIS_TIMEOUT_SECONDS。
+
+      - alert: StoneGatewayStreamIncomplete
+        expr: >-
+          sum by (intent) (increase(stone_gateway_stream_terminal_total{result="incomplete"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "网关 SSE 流未正常结束（intent={{ $labels.intent }}）"
+          description: >-
+            incomplete 表示既没有 done/error 帧、也不是显式取消，通常意味着输出被截断。
+            客户端断连会被归为 cancelled，不会触发本规则。检查上游超时与异常日志。
+
+  - name: stone-auth-search
+    rules:
+      - alert: StoneAuthFailureSpike
+        expr: >-
+          (
+            sum(rate(stone_auth_attempts_total{result!="ok"}[10m]))
+            /
+            sum(rate(stone_auth_attempts_total[10m]))
+            > 0.5
+          )
+          and
+          (
+            sum(increase(stone_auth_attempts_total[10m])) >= 10
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: auth
+        annotations:
+          summary: "鉴权失败比例超过 50%"
+          description: >-
+            result!="ok" 包含 invalid_token、api_key_expired、api_key_revoked、account_disabled、
+            missing 与 error。可能是扫描/过期客户端，也可能是密钥轮换异常；结合
+            stone_auth_attempts_total 的 method/result 与审计日志定位。
+
+      - alert: StoneApiKeyCacheCorrupt
+        expr: >-
+          sum(increase(stone_auth_api_key_cache_total{result="corrupt"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: auth
+        annotations:
+          summary: "API Key 缓存出现损坏条目"
+          description: >-
+            缓存内容无法解码时会被删除并回退数据库，能自愈；持续出现说明序列化/版本不一致
+            或有外部写入。检查 Redis 中 apikey:* 的内容与近期部署。
+
+      - alert: StoneSearchUpstreamErrorRate
+        expr: >-
+          (
+            sum(rate(stone_search_upstream_requests_total{result="error"}[10m]))
+            /
+            sum(rate(stone_search_upstream_requests_total[10m]))
+            > 0.2
+          )
+          and
+          (
+            sum(increase(stone_search_upstream_requests_total[10m])) >= 10
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: search
+        annotations:
+          summary: "搜索上游错误率超过 20%"
+          description: >-
+            只统计真正打到 provider 的调用，缓存命中不计入；empty 不算错误。
+            检查 SearXNG/外部 provider 可用性、超时与网络。
+
+      - alert: StoneDeepResearchFallback
+        expr: >-
+          sum by (result) (increase(stone_research_deep_runs_total{result=~"fallback_timeout|fallback_error"}[30m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: research
+        annotations:
+          summary: "深度调研回退到标准检索（{{ $labels.result }}）"
+          description: >-
+            深研图超时（默认 90s）或异常后回退；degraded 已排除。检查 LLM 规划输出、
+            搜索延迟与 STONE_RESEARCH_DEEP_TIMEOUT_SECONDS。
+
+  - name: stone-reliability
+    rules:
+      - alert: StoneEventPublishFailures
+        expr: >-
+          sum by (domain, result) (increase(stone_event_publish_total{result=~"timeout|error|dropped_not_started|dropped_oversized"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: event
+        annotations:
+          summary: "事件发布失败（domain={{ $labels.domain }}，result={{ $labels.result }}）"
+          description: >-
+            仅在 STONE_EVENT_BUS_BACKEND=nats 时有序列。timeout 可能已送达（at-least-once）；
+            dropped_oversized 说明 payload 超过 NATS max_payload；检查 NATS 连通性与日志。
+
+      - alert: StoneEventFetchFailures
+        expr: >-
+          sum(increase(stone_event_fetch_failures_total[10m])) > 2
+        for: 5m
+        labels:
+          severity: warning
+          component: event
+        annotations:
+          summary: "NATS 消费 fetch 连续失败"
+          description: >-
+            单次重连可能产生 1-2 次失败；10 分钟超过 2 次说明连接或 consumer 异常。
+            检查 NATS 服务、JetStream 与 consumer 状态。
+
+      - alert: StoneEventConsumeTerminated
+        expr: >-
+          sum by (domain) (increase(stone_event_consume_total{result=~"handler_error_term|invalid_payload"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: event
+        annotations:
+          summary: "事件被终止并丢弃（domain={{ $labels.domain }}）"
+          description: >-
+            handler_error_term 表示超过 max_deliver 后 term，invalid_payload 表示无法解码；
+            没有 DLQ，事件已丢弃。检查处理器异常/负载格式；invalid_payload 的 domain
+            固定为 other，不能代表真实 domain。
+
+      - alert: StoneTaskReconcileFailures
+        expr: >-
+          sum by (kind) (increase(stone_task_reconcile_failures_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: task
+        annotations:
+          summary: "任务回收器执行失败（kind={{ $labels.kind }}）"
+          description: >-
+            启动回收与周期回收都会计数；瞬时数据库故障也可能触发。检查数据库连通性、
+            advisory lock 与回收日志，失败持续会导致过期任务不被清理。
+
+      - alert: StoneTaskLeaseLost
+        expr: >-
+          sum by (entity) (increase(stone_task_lease_lost_total[10m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+          component: task
+        annotations:
+          summary: "任务租约 fencing 拒绝写入（entity={{ $labels.entity }}）"
+          description: >-
+            说明写入方已不再拥有该行：可能是重复 owner、租约过期或心跳阻塞。
+            检查 STONE_INSTANCE_ID 唯一性、心跳延迟与实例冲突告警。
+
+      - alert: StoneTaskLeaseHeartbeatStale
+        expr: >-
+          (time() - stone_task_lease_heartbeat_last_success_timestamp_seconds > 90)
+          and
+          (stone_task_lease_heartbeat_last_success_timestamp_seconds > 0)
+        for: 2m
+        labels:
+          severity: warning
+          component: task
+        annotations:
+          summary: "任务租约心跳超过 90s 未成功（{{ $labels.instance }}）"
+          description: >-
+            TTL 为 90s、心跳间隔 20s；持续失败会让租约过期并被其他实例回收。
+            以 last_success>0 作为“心跳曾经启动”的守卫，维护关闭时不会误报。
+            检查数据库与心跳协程；应用与 Prometheus 时钟偏差也可能误报。
+
+      - alert: StoneTaskLeaseHeartbeatFailures
+        expr: >-
+          sum(increase(stone_task_lease_heartbeat_failures_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: task
+        annotations:
+          summary: "任务租约心跳周期抛错"
+          description: >-
+            通常为数据库异常；若持续超过 TTL，owner 仍在执行但租约会被回收。
+            与 StoneTaskLeaseHeartbeatStale 联查。
+
+      - alert: StoneSlotHeartbeatStale
+        expr: >-
+          (time() - stone_slot_heartbeat_last_success_timestamp_seconds > 90)
+          and on(instance)
+          (sum by (instance) (stone_slot_leases_active) > 0)
+        for: 5m
+        labels:
+          severity: warning
+          component: task
+        annotations:
+          summary: "并发槽心跳陈旧且本实例仍持有槽（{{ $labels.instance }}）"
+          description: >-
+            无本地槽的周期不会更新 last_success，因此必须与 active 槽联查。
+            持续陈旧会导致 Redis 槽租约过期，被其他实例重复占用。
+
+      - alert: StoneSlotHeartbeatFailures
+        expr: >-
+          sum(increase(stone_slot_heartbeat_failures_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: task
+        annotations:
+          summary: "并发槽心跳周期抛错"
+          description: >-
+            通常为 Redis 异常；超过 90s TTL 后槽会被其他进程回收，可能超出并发上限。
+
+      - alert: StoneInstanceDuplicateId
+        expr: >-
+          (max(stone_instance_same_id_count) > 1)
+          and
+          (sum(increase(stone_instance_duplicate_id_total[2m])) > 0)
+        for: 2m
+        labels:
+          severity: critical
+          component: instance
+        annotations:
+          summary: "检测到多个进程共用同一个 STONE_INSTANCE_ID"
+          description: >-
+            每个进程都上报相同存活数，因此用 max 而不是 sum；duplicate 计数要求近期确实检测到，
+            避免崩溃后 60s TTL 内快速重启的误报。共享 ID 会破坏 lease fencing，必须立即修正。
+
+      - alert: StoneInstanceGuardFailures
+        expr: >-
+          sum(increase(stone_instance_guard_failures_total[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: instance
+        annotations:
+          summary: "实例冲突检测无法访问 Redis"
+          description: >-
+            期间 duplicate 检测失明，stone_instance_same_id_count 可能陈旧；
+            检查 Redis 连通性，恢复后确认存活实例数。

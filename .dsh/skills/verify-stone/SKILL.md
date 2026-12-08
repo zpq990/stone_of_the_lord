@@ -1527,6 +1527,34 @@ STONE_EMBEDDING_PROVIDER=hash STONE_EMBEDDING_DIMENSION=512 \
 - 鉴权语义：`result="ok"` 只表示凭据有效（scope 拒绝看 HTTP 403）；无凭据记 `none/missing` 且无耗时；`/internal/auth/introspect` 每次产生 2 个样本（service token + 被查 token）；登录/刷新不在鉴权指标内（审计 + HTTP 指标覆盖）；缓存命中率用 PromQL 由 counter 派生。
 - 行为修复：非对象 JSON 缓存（`null`、`[1]`）不再 500，删除后回退 DB 并记 `corrupt`，不记 `miss`。
 
+### 2.41 Prometheus 告警规则与结构校验（v1.38）
+
+> 前置：无需 Prometheus/Alertmanager/Docker；本机无 promtool，规则测试是主要门禁。规则改动后必须跑。
+
+```bash
+# 1. 规则与抓取示例的结构校验（严格 YAML、指标/标签/枚举/函数/类型、配置一致性）
+cd backend
+uv run pytest tests/unit/test_prometheus_rules.py tests/unit/test_metrics.py -q
+# 预期：12 个用例通过（规则 5 + 指标族 7）
+
+# 2. 规则清单抽查
+grep -n "alert:" ../infra/prometheus/rules/stone-alerts.yml | wc -l   # 预期 25
+grep -n "StoneTaskLeaseHeartbeatStale\|StoneInstanceDuplicateId\|StoneEventConsumeTerminated" \
+  ../infra/prometheus/rules/stone-alerts.yml
+
+# 3. 抓取示例自检
+grep -n "job_name: stone-agent\|metrics_path: /metrics\|rule_files" ../infra/prometheus/prometheus.example.yml
+
+# 4. 有 promtool 时（本机没有则明确跳过）
+# promtool check rules infra/prometheus/rules/stone-alerts.yml
+# promtool check config infra/prometheus/prometheus.example.yml
+```
+
+- 覆盖范围：进程可达（`up`）、HTTP 5xx/延迟、DB 池 overflow、网关错误/熔断/流截断、鉴权失败/缓存损坏、搜索上游/深研回退、NATS 发布/消费/丢弃、回收/租约/心跳/实例冲突。
+- 校验边界：测试只保证结构、指标/标签/枚举/类型与抓取配置自洽，不校验完整 PromQL 语法与阈值质量；部署环境应补 `promtool check rules/config`，重要规则后续用 `promtool test rules`。
+- 部署边界：本轮**不启动 Prometheus/Alertmanager**，无通知路由；Prometheus 端口 9570 已预留，Alertmanager 需先登记端口。
+- 无序列语义：NATS/搜索/深研/维护/实例 guard 关闭时对应规则没有序列，表示“不适用”，不是健康。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -1652,6 +1680,7 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] P1 可靠性指标与实例冲突检测：心跳 duration/last_success、回收 `reason` 拆分、shutdown 指标、同 ID 冲突告警与 TTL 恢复（第 2.38 部分）通过
 - [ ] P2 可观测指标：网关请求/层级/流终态、熔断 gauge/拒绝/fail-open、限流拒绝、SSE 活跃数、NATS 发布/消费/重投、深研回退/轮数/查询数、搜索缓存与上游（第 2.39 部分）通过
 - [ ] 全量 HTTP 与鉴权指标：路由模板/状态码/响应建立耗时、JWT/API Key 结果与耗时、API Key 缓存命中/未命中/撤销（第 2.40 部分）通过
+- [ ] Prometheus 告警规则：25 条规则结构与指标/标签/枚举/类型校验、抓取示例一致性（第 2.41 部分）通过；未部署与阈值评估需明确记录
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
