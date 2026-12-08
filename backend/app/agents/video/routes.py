@@ -17,7 +17,7 @@ from app.agents.video.schemas import (
 )
 from app.agents.video.service import VideoService
 from app.auth.deps import require_scopes
-from app.common.errors import Forbidden, ServiceUnavailable, get_trace_id
+from app.common.errors import ServiceUnavailable, get_trace_id
 from app.common.idempotency import IdempotencyGuard, idempotency_guard
 from app.common.pagination import PageParams, page_params
 from app.common.principal import Principal
@@ -43,14 +43,6 @@ def get_video_service(request: Request) -> VideoService:
 VideoServiceDep = Annotated[VideoService, Depends(get_video_service)]
 
 
-def _reject_service_principal(principal: Principal) -> None:
-    if principal.is_service:
-        raise Forbidden(
-            "Service tokens cannot create video jobs",
-            details={"reason": "service_principal"},
-        )
-
-
 @router.post("/jobs", response_model=VideoJobCreated, status_code=202)
 async def create_video_job(
     payload: VideoJobCreate,
@@ -59,7 +51,6 @@ async def create_video_job(
     service: VideoServiceDep,
     guard: GuardDep,
 ) -> VideoJobCreated:
-    _reject_service_principal(principal)
     created = await service.create_job(principal, payload, get_trace_id(request))
     await guard.complete(202, created.model_dump(by_alias=True, mode="json"))
     return created
@@ -75,7 +66,6 @@ async def list_video_jobs(
     created_from: datetime | None = Query(default=None, alias="createdFrom"),
     created_to: datetime | None = Query(default=None, alias="createdTo"),
 ) -> VideoJobPage:
-    _reject_service_principal(principal)
     return await service.list_jobs(
         principal,
         page,
@@ -92,7 +82,6 @@ async def get_video_job(
     principal: VideoPrincipal,
     service: VideoServiceDep,
 ) -> VideoJobDetail:
-    _reject_service_principal(principal)
     return await service.get_job_detail(principal, job_id)
 
 
@@ -102,7 +91,6 @@ async def get_video_job_status(
     principal: VideoPrincipal,
     service: VideoServiceDep,
 ) -> VideoJobOut:
-    _reject_service_principal(principal)
     return await service.get_job(principal, job_id)
 
 
@@ -112,5 +100,4 @@ async def cancel_video_job(
     principal: VideoPrincipal,
     service: VideoServiceDep,
 ) -> VideoJobOut:
-    _reject_service_principal(principal)
     return await service.cancel(principal, job_id)

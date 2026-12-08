@@ -250,6 +250,12 @@ RATE_LIMIT_REJECTED = Counter(
     ["scope"],
     registry=REGISTRY,
 )
+RATE_LIMIT_FAIL_OPEN = Counter(
+    "stone_rate_limit_fail_open_total",
+    "Rate-limit checks that could not reach Redis and were allowed.",
+    ["scope", "op"],
+    registry=REGISTRY,
+)
 
 # HTTP surface (common/http_metrics.py). Duration stops at http.response.start,
 # so stream bodies are excluded; route is the Starlette path template.

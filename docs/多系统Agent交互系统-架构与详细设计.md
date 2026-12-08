@@ -1,6 +1,6 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.38（Prometheus 告警规则与结构校验：25 条规则、抓取示例、中文运行手册；本机未部署 Prometheus/Alertmanager；无迁移，无路由/配置变化）
+> 版本：v1.40（限流降级与 service token 隔离：F1/F2/F5/F6；auth 限流 fail-open、login/sales_action 503、API Key 缓存回退、限流原子化；无迁移/路由/OpenAPI 变化）
 > 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图（LangGraph）已落地**；默认仍单 worker，多 worker 压测与跨 Agent LangGraph 编排后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
@@ -600,15 +600,11 @@ def route(user_input: str) -> Intent:
 | 指标 | 说明 |
 |---|---|
 | `stone_http_requests_total{method,route,status}` / `stone_http_request_duration_seconds{method,route}` | v1.37 全量 HTTP 请求/响应建立耗时（`route` 为路径模板，404/预检为 `unmatched`；流式响应体不计） |
-| `stone_auth_attempts_total{method,result}` / `stone_auth_duration_seconds{method}` / `stone_auth_api_key_cache_total{result}` | v1.37 鉴权结果/耗时/API Key 缓存命中、未命中、过期、损坏（命中率用 PromQL 派生） |
-| `gateway_rate_limit_rejected_total{scope}` | 限流拒绝（M2，待补） |
-| `gateway_route_layer_total{layer=rule\|llm\|fallback}` | 路由层级分布（M2，待补） |
-| `gateway_circuit_breaker_state{agent}` | 熔断状态（待补） |
-| `gateway_sse_active_connections` | 活跃 SSE 连接数（待补） |
+| `stone_auth_attempts_total{method,result}` / `stone_auth_duration_seconds{method}` / `stone_auth_api_key_cache_total{result}` | v1.37/v1.40 鉴权结果/耗时/API Key 缓存命中、未命中、过期、损坏、读失败（`error`；写失败只 warning） |
 | `stone_gateway_requests_total{intent,layer,mode,result}` / `_request_duration_seconds{intent,mode}` | v1.36 网关请求/路由层级/响应建立耗时 |
 | `stone_gateway_stream_terminal_total{intent,result}` / `_stream_duration_seconds{intent}` | v1.36 网关管理的 SSE 流终态/流时长（含 aggregate 子流与 async drain） |
 | `stone_gateway_breaker_state{intent}` / `_breaker_rejected_total{intent}` / `_breaker_fail_open_total{intent,op}` | v1.36 熔断状态/拒绝/Redis fail-open |
-| `stone_rate_limit_rejected_total{scope}` / `stone_sse_active_connections{kind}` | v1.36 限流拒绝/HTTP SSE 活跃连接 |
+| `stone_rate_limit_rejected_total{scope}` / `stone_rate_limit_fail_open_total{scope,op}` / `stone_sse_active_connections{kind}` | v1.36/v1.40 限流拒绝/auth 限流 Redis 失败放行/HTTP SSE 活跃连接 |
 | `stone_event_publish_total{domain,result}` / `_publish_duration_seconds{domain}` / `_consume_total{domain,result}` / `_redeliveries_total{domain}` / `_fetch_failures_total` / `_ack_failures_total{op}` / `_delivery_metadata_errors_total` | v1.36 NATS 发布/消费/重投/fetch/ack/metadata |
 | `stone_research_deep_runs_total{result}` / `_duration_seconds{result}` / `_rounds` / `_queries_total{phase}` | v1.36 深研结果/耗时/轮数/查询数 |
 | `stone_search_cache_requests_total{result}` / `_cache_errors_total{op}` / `_upstream_requests_total{result}` / `_upstream_duration_seconds` | v1.36 搜索缓存命中/错误/上游调用 |
@@ -622,7 +618,7 @@ def route(user_input: str) -> Intent:
 | `stone_instance_same_id_count` / `_duplicate_id_total` / `_guard_failures_total` | v1.35 同 ID 存活进程数/冲突周期/guard Redis 失败 |
 | `stone_db_pool_connections{state}` / `stone_app_info{instance}` | v1.34 DB 连接池状态/实例标识 |
 
-> **分阶段**：M0 落地 trace_id 贯穿 + 结构化日志；v1.34 已先落地多 worker 可靠性指标与 `GET /metrics`（进程内、逐实例抓取，`--workers N` 下不支持聚合），v1.35 补齐心跳延迟/最后成功、回收原因与失败、shutdown 阶段与实例冲突检测，v1.36 补齐网关/熔断/限流/SSE/NATS/深研/搜索 P2 指标，v1.37 补齐全量 HTTP 中间件与鉴权/API Key 缓存指标，v1.38 提供 Prometheus 告警规则（`infra/prometheus/`）与结构校验；完整 Prometheus/Grafana/Loki 指标栈、真实告警部署/通知与 aggregate 合并流终态仍在 M2。
+> **分阶段**：M0 落地 trace_id 贯穿 + 结构化日志；v1.34 已先落地多 worker 可靠性指标与 `GET /metrics`（进程内、逐实例抓取，`--workers N` 下不支持聚合），v1.35 补齐心跳延迟/最后成功、回收原因与失败、shutdown 阶段与实例冲突检测，v1.36 补齐网关/熔断/限流/SSE/NATS/深研/搜索 P2 指标，v1.37 补齐全量 HTTP 中间件与鉴权/API Key 缓存指标，v1.38 提供 Prometheus 告警规则（`infra/prometheus/`）与结构校验，v1.39 完成 Redis 主从手动故障演练（见 `docs/Redis故障演练.md`，无产品代码变更），v1.40 修复演练暴露的 F1/F2/F5/F6（auth 限流 fail-open、login/sales_action 503、API Key 缓存 DB 回退、限流 `EXPIRE NX` 原子化、service token 中央拒绝）；完整 Prometheus/Grafana/Loki 指标栈、真实告警部署/通知、aggregate 合并流终态与 Cluster/Sentinel 自动切换仍在 M2。
 
 ### 5.10 无状态与水平扩展
 
@@ -1679,7 +1675,7 @@ paths:
 | 401 | `api_key_expired` | API Key 过期（CLI 提示重新生成） |
 | 401 | `api_key_revoked` | API Key 已作废 |
 | 403 | `account_disabled` | 账号禁用 |
-| 403 | `insufficient_scope` | scope 不含所需能力 |
+| 403 | `insufficient_scope` | scope 不含所需能力；service token 访问用户路由时 `details.reason=service_principal` |
 | 404 | `not_found` | 资源不存在或不属于当前用户 |
 | 409 | `conflict` / `version_conflict` | 唯一冲突 / 乐观锁失败 |
 | 409 | `idempotency_in_progress` | 相同幂等键的请求处理中 |
@@ -1688,6 +1684,7 @@ paths:
 | 500 | `internal_error` | 未预期错误 |
 | 502 | `upstream_error` | 下游 Agent/LLM 错误 |
 | 503 | `service_unavailable` | 熔断/降级 |
+| 503 | `rate_limit_unavailable` | 限流 Redis 不可用（login/sales_action；`details.retryable=true`，`Retry-After: 1`） |
 | 504 | `upstream_timeout` | 下游超时 |
 
 ### 13.6 SSE 协议
@@ -2098,9 +2095,11 @@ stone-agent/
 2.24 **v1.36 P2 可观测指标 ✅ 已完成（2026-12-08）**：新增 24 个指标族，覆盖网关请求/路由层级/响应建立耗时、单意图与 aggregate 子流终态/流时长、熔断状态/拒绝/fail-open、限流拒绝、HTTP SSE 活跃连接、NATS 发布/消费/重投/fetch/ack/metadata、深研结果/耗时/轮数/查询数、搜索缓存命中/错误/上游调用。`GatewayPipeline.dispatch` 在 resolved intent/mode 后记录请求与耗时，`_monitor` 解析 `done/error` 并按 completed/error/incomplete/cancelled 分类；`sse_response` 统一包装生成器维护活跃连接；breaker 在既有 Redis 读写后同步本进程观测状态，不额外读 Redis；`check_rate_limit` 增加必填 `scope`；深研把 `TimeoutError` 与普通异常拆开，查询数在图节点埋点；缓存与上游分别在 `CachedSearchTool` / `ProviderSearchTool` 埋点。根因修复：NATS `_consume` 在短暂断连时不再永久退出（计数 + 1s 重试），`_delivery_count` metadata 读取失败按首次投递处理并计数，避免误 term。验证：全仓 pytest **489 passed, 4 skipped**（NATS 未配置跳过；新增 rate limit/SSE/NATS/subject/搜索/深研/网关/聚合指标断言）；ruff check/format、mypy 175 files、import-linter、alembic check、OpenAPI 契约全绿；无迁移/路由/配置变化。真实双 worker（9560/9561，真实 DB/Redis + mock LLM/search）：gateway stream/deep/aggregate 均 200，`stone_gateway_requests_total` 按 explicit/aggregate 与 stream/aggregate 计数，`stone_sse_active_connections{kind="gateway"}=0`，aggregate 子流终态为 completed；同主题二次 research 出现 `cache_requests{hit}` 增量、`upstream_requests{ok}` 不增；deep 产生 `runs{ok}`、duration、rounds=1、`queries{plan}`；用 Redis 写入 OPEN 熔断状态后 dispatch 返回 503，gauge=2、`breaker_rejected` +1、`requests{result="error"}` +1。NATS 本机无 nats-server/docker，真实集成用例按既有 `STONE_TEST_NATS_URL` 跳过，发布/消费/重投/修复由 fake 单测覆盖。未覆盖：告警规则、全量 HTTP 中间件/鉴权指标、aggregate 合并流终态、真实 NATS 多节点。
 2.25 **v1.37 全量 HTTP 中间件与鉴权指标 ✅ 已完成（2026-12-08）**：新增纯 ASGI `HttpMetricsMiddleware`（`common/http_metrics.py`，仿 tracing.py，不包裹响应体），在 `http.response.start` 记录 `stone_http_requests_total{method,route,status}` 与 `stone_http_request_duration_seconds{method,route}`；`route` 取 Starlette 路由模板（404/重定向/CORS 预检为 `unmatched`，未知方法归一 `other`），耗时到响应建立、不含流式响应体；异常在响应开始前记一次 500，响应开始后的后台异常不重复计数；中间件仅在 `STONE_METRICS_ENABLED=true` 时安装，位于 Trace 内、CORS 外，预检也会被计数。鉴权在 `AuthService.introspect` 单点记录 `stone_auth_attempts_total{method,result}` 与 `stone_auth_duration_seconds{method}`（覆盖 `authenticate`、`require_service_jwt` 与 `/internal/auth/introspect`），`extract_token` 无凭据记 `method="none", result="missing"`；API Key 缓存分支记录 `stone_auth_api_key_cache_total{result=hit|miss|expired|corrupt}`（每次查询恰好一种）。根因修复：损坏缓存 `except` 增加 `TypeError`，`json.loads("null")`/`"[1]"` 等合法非对象 JSON 不再 500，而是删除缓存并回退 DB。验证：全仓 pytest **507 passed, 4 skipped**（NATS 未配置跳过；新增 HTTP 中间件 7 个、鉴权/缓存 9 个、CORS 预检与开关测试）；ruff check/format、mypy 176 files、import-linter、alembic check、OpenAPI 契约全绿；无迁移/路由/配置变化。真实服务（9560，真实 DB/Redis + mock LLM/search）：login → Bearer `/me` 200、无凭据/坏 token 401、API Key 连续两次 200、撤销后 401；`/metrics` 中 `/api/v1/auth/me` 按 200/401 计数、404 与 CORS 预检为 `route="unmatched"`、`/metrics` 自身被计数，路由标签不含 UUID/原始 404 路径；`stone_auth_attempts_total` 出现 jwt/ok、none/missing、jwt/invalid_token、api_key/ok、api_key/api_key_revoked，缓存 `miss=2`、`hit=1`，duration 有样本。未覆盖：告警规则、aggregate 合并流终态、真实 NATS 多节点。
 2.26 **v1.38 Prometheus 告警规则与结构校验 ✅ 已完成（2026-12-08）**：新增 `infra/prometheus/rules/stone-alerts.yml`（4 组 25 条：进程/HTTP/DB 池、网关、鉴权/搜索/深研、NATS/回收/租约/心跳/实例）、`infra/prometheus/prometheus.example.yml`（逐实例抓取、`honor_labels: false`、无 alerting/remote_write）、`docs/告警规则.md`（部署边界、聚合原则、特征开关“无序列≠健康”、语义限制、变更流程）与 `backend/tests/unit/test_prometheus_rules.py`（严格 YAML、规则字段、指标存在、标签名/固定枚举、rate/increase 类型、histogram_quantile 使用 `_bucket`、抓取配置一致性）。关键表达式修正：比例两端先 `sum(rate(...))`；p95 用 `sum by (le, route)` 并排除同步 LLM 路由；breaker OPEN 要求同实例/intent 近期确有拒绝；实例冲突用 `max` 且要求 duplicate 计数增长；DB 池按 `checked_out >= size` 表示基础池用满（overflow 容量未暴露）。验证：全仓 pytest **512 passed, 4 skipped**（NATS 未配置跳过；新增 5 个规则校验用例）；ruff check/format、mypy 176 files、import-linter、alembic check、OpenAPI 契约全绿；无迁移/路由/配置变化。本机无 Prometheus/Alertmanager/promtool/Docker：未做真实部署、通知路由与 `promtool check rules`，阈值质量未评估；文档给出部署后命令与调优建议。
-3. **M2 ⏳ 部分开始**：research 深研图已引入 LangGraph；跨 Agent LangGraph 编排、OpenTelemetry 可观测栈、多实例水平扩展仍后置。
+2.27 **v1.39 Redis 主从手动故障演练 ✅ 已完成（2026-12-08）**：使用隔离的 9575 master / 9574 replica 与 app A（9560→9575）/ app B（9576→9574），真实执行 `SHUTDOWN NOSAVE`、`REPLICAOF NO ONE`、硬杀 owner 与跨实例回放，全程未触碰开发 Redis 6379。验证：刷新令牌、任务流、并发槽、共享熔断可复制（API Key 缓存与限流键切换后功能正常，未逐键断言）；20/20 durable（`WAIT 1`）与 200/200 at-risk 标记保留；`/ready` 正确 503，`/health`/`/metrics` 与 service token 内部路由存活；普通用户请求在限流阶段 500；live SSE 故障后继续输出但新帧无 `id:`，回放只覆盖故障前帧；B 启动→`/ready` 13.6s，硬杀 owner 后 63.2s 回收为 `lease_expired`，回放收到错误帧，`stone_task_reconcile_recovered_total{reason="lease_expired"}` +1；提升后 refresh/API Key/熔断/槽位/取消均恢复。新增 `docs/Redis故障演练.md`，风险文档拆分 P0 并记录 F1–F12（F1 限流强制 Redis I/O 全站 500、F6 限流非原子永久 429、F5 service token 被用户路由接受）。**无产品代码/迁移/路由/配置变更**；未覆盖 Cluster/Sentinel 自动切换、网络分区、AOF、认证/TLS，RPO=0 仅为 loopback 稳态观测。
+2.28 **v1.40 限流降级与 service token 隔离 ✅ 已完成（2026-12-08）**：修复 F1/F2/F5/F6。`check_rate_limit` 改为 `MULTI` 管道 `INCR + EXPIRE NX + TTL`，无 TTL 旧键在下一次请求修复且不延长已有窗口；新增 `failure_policy`（`fail_open`/`fail_closed`）与 `STONE_RATE_LIMIT_REDIS_TIMEOUT_SECONDS=0.5`，auth 限流在 Redis 异常/超时时 fail-open 并记 `stone_rate_limit_fail_open_total{scope,op}`，login/sales_action 返回 503 `rate_limit_unavailable`（`retryable=true`、`Retry-After: 1`）。`get_principal` 验签后中央拒绝 service JWT（403 `details.reason=service_principal`），删除不可达的逐路由检查；`/internal/**` 继续使用 `require_service_jwt`。API Key 缓存读失败记 `stone_auth_api_key_cache_total{result="error"}` 并回退 DB，删除/最后使用/写入 best-effort，缓存操作上限 `STONE_AUTH_API_KEY_CACHE_TIMEOUT_SECONDS=0.5`。新增告警 `StoneRateLimitFailOpen`（规则 25→26）。验证：全仓 pytest **527 passed, 4 skipped**（新增 9 个限流单测、8 个降级集成用例）；ruff、mypy 160、import-linter 2 kept、alembic check、OpenAPI 契约全绿；真实隔离 Redis（9577）冒烟：JWT `/auth/me` 200、API Key `/auth/me` 200、登录 503、service `/auth/me` 403、内部 introspect 200、无 TTL 键修复后 `TTL=60`/`Retry-After=60`。**F1 仅部分修复**：login/sales_action 仍 503，幂等/刷新令牌/取消信号等强依赖 Redis 路径未改；service token 仍保留 `admin:*`，scope 清理留后续。
+3. **M2 ⏳ 部分开始**：research 深研图已引入 LangGraph；Prometheus 指标与告警规则已提供，Redis 主从手动演练已完成；跨 Agent LangGraph 编排、OpenTelemetry 可观测栈、真实告警部署/通知、Cluster/Sentinel 自动切换与多实例水平扩展仍后置。
 
-> 当前下一步：Redis Cluster/主从故障演练；部署 Prometheus/Alertmanager 与告警通知路由（规则已在 v1.38 提供）；LangGraph checkpoint 与跨 Agent 图按需评估。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：审计其他 Redis 强依赖路径（幂等 guard/刷新令牌/取消信号）并按需降级；`orchestration_step` 级 fencing；部署 Prometheus/Alertmanager 与告警通知路由；评估 Redis Cluster/Sentinel 自动切换（6 节点）与 LangGraph checkpoint/跨 Agent 图。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2485,4 +2484,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.38）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图、Prometheus 指标与多 worker 压测、P1 可靠性指标与实例冲突检测、P2 网关/NATS/深研/搜索指标、全量 HTTP 与鉴权指标、Prometheus 告警规则已实现并验收，下一步为 Redis 集群/主从演练、告警部署/通知路由与按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`；告警规则见 `docs/告警规则.md`。*
+*本文档为整合版架构与详细设计稿（v1.40）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图、Prometheus 指标与多 worker 压测、P1 可靠性指标与实例冲突检测、P2 网关/NATS/深研/搜索指标、全量 HTTP 与鉴权指标、Prometheus 告警规则、Redis 主从手动故障演练、限流降级与 service token 隔离已实现并验收，下一步为其他 Redis 强依赖路径审计、`orchestration_step` fencing、告警部署/通知路由、Cluster/Sentinel 自动切换与按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`；告警规则见 `docs/告警规则.md`；Redis 演练见 `docs/Redis故障演练.md`。*

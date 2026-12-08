@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -52,6 +54,20 @@ from app.core.clock import Clock
 from app.core.config import Settings
 from app.core.keys import JwtKeys
 from app.db.uow import UowFactory
+
+logger = logging.getLogger(__name__)
+
+_WARNING_INTERVAL_SECONDS = 60.0
+_last_warning: dict[str, float] = {}
+
+
+def _warn_throttled(key: str, message: str) -> None:
+    now = time.monotonic()
+    if now - _last_warning.get(key, 0.0) < _WARNING_INTERVAL_SECONDS:
+        return
+    _last_warning[key] = now
+    logger.warning(message, exc_info=True)
+
 
 DEFAULT_SCOPES = ("sales:rw", "research:rw", "copywriting:rw", "video:rw")
 
@@ -575,12 +591,29 @@ class AuthService:
         now = self._clock.now()
         key_hash = hash_api_key(token)
         cache_key = f"apikey:{key_hash}"
-        cached = await self.redis.get(cache_key)
+        cache_timeout = self.settings.auth_api_key_cache_timeout_seconds
+        cache_failed = False
+        try:
+            cached = await asyncio.wait_for(self.redis.get(cache_key), timeout=cache_timeout)
+        except Exception:
+            cached = None
+            cache_failed = True
+            metrics.AUTH_API_KEY_CACHE.labels(result="error").inc()
+            _warn_throttled(
+                "apikey_cache_read",
+                "api key cache read failed; falling back to database",
+            )
         if cached:
             try:
                 data = json.loads(cached)
                 if datetime.fromisoformat(data["expires_at"]) <= now:
-                    await self.redis.delete(cache_key)
+                    try:
+                        await asyncio.wait_for(self.redis.delete(cache_key), timeout=cache_timeout)
+                    except Exception:
+                        _warn_throttled(
+                            "apikey_cache_delete",
+                            "api key cache delete failed for expired entry",
+                        )
                     metrics.AUTH_API_KEY_CACHE.labels(result="expired").inc()
                     return IntrospectResult(False, REASON_API_KEY_EXPIRED, None)
                 principal = Principal(
@@ -595,9 +628,15 @@ class AuthService:
                 metrics.AUTH_API_KEY_CACHE.labels(result="hit").inc()
                 return IntrospectResult(True, None, principal)
             except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-                await self.redis.delete(cache_key)
+                try:
+                    await asyncio.wait_for(self.redis.delete(cache_key), timeout=cache_timeout)
+                except Exception:
+                    _warn_throttled(
+                        "apikey_cache_delete",
+                        "api key cache delete failed for corrupt entry",
+                    )
                 metrics.AUTH_API_KEY_CACHE.labels(result="corrupt").inc()
-        else:
+        elif not cache_failed:
             metrics.AUTH_API_KEY_CACHE.labels(result="miss").inc()
 
         async with self._uow_factory() as uow:
@@ -627,25 +666,47 @@ class AuthService:
                 username=user.username,
                 key_id=api_key.id,
             )
-            if await self.redis.set(f"apikey:lu:{api_key.id}", "1", nx=True, ex=60):
+            touched = False
+            try:
+                touched = bool(
+                    await asyncio.wait_for(
+                        self.redis.set(f"apikey:lu:{api_key.id}", "1", nx=True, ex=60),
+                        timeout=cache_timeout,
+                    )
+                )
+            except Exception:
+                _warn_throttled(
+                    "apikey_last_used",
+                    "api key last-used marker failed; continuing without update",
+                )
+            if touched:
                 api_key.last_used_at = now
-            await uow.commit()
+                await uow.commit()
 
-        await self.redis.set(
-            cache_key,
-            json.dumps(
-                {
-                    "user_id": str(principal.user_id),
-                    "tenant_id": str(principal.tenant_id),
-                    "role": principal.role,
-                    "scopes": list(principal.scopes),
-                    "key_id": str(api_key.id),
-                    "username": principal.username,
-                    "expires_at": api_key.expires_at.isoformat(),
-                }
-            ),
-            ex=60,
-        )
+        try:
+            await asyncio.wait_for(
+                self.redis.set(
+                    cache_key,
+                    json.dumps(
+                        {
+                            "user_id": str(principal.user_id),
+                            "tenant_id": str(principal.tenant_id),
+                            "role": principal.role,
+                            "scopes": list(principal.scopes),
+                            "key_id": str(api_key.id),
+                            "username": principal.username,
+                            "expires_at": api_key.expires_at.isoformat(),
+                        }
+                    ),
+                    ex=60,
+                ),
+                timeout=cache_timeout,
+            )
+        except Exception:
+            _warn_throttled(
+                "apikey_cache_write",
+                "api key cache write failed; continuing without cache",
+            )
         return IntrospectResult(True, None, principal)
 
     # ---------- helpers ----------

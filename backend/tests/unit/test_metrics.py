@@ -42,6 +42,7 @@ _STATIC_FAMILIES = (
     "stone_gateway_breaker_rejected_total",
     "stone_gateway_breaker_fail_open_total",
     "stone_rate_limit_rejected_total",
+    "stone_rate_limit_fail_open_total",
     "stone_http_requests_total",
     "stone_http_request_duration_seconds",
     "stone_auth_attempts_total",

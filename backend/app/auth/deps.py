@@ -48,13 +48,19 @@ async def get_principal(
 ) -> Principal:
     token = extract_token(request)
     principal = await service.authenticate(token)
-    if not principal.is_service:
-        await check_rate_limit(
-            redis,
-            key=f"rl:auth:{principal.user_id}",
-            limit=settings.rate_limit_auth_per_min,
-            scope="auth",
+    if principal.is_service:
+        raise Forbidden(
+            "Service tokens cannot access user routes",
+            details={"reason": "service_principal"},
         )
+    await check_rate_limit(
+        redis,
+        key=f"rl:auth:{principal.user_id}",
+        limit=settings.rate_limit_auth_per_min,
+        scope="auth",
+        failure_policy="fail_open",
+        timeout_seconds=settings.rate_limit_redis_timeout_seconds,
+    )
     return principal
 
 

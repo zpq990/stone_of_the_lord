@@ -125,6 +125,8 @@ async def login(
         key=f"rl:login:{ip}:{payload.username}",
         limit=settings.rate_limit_login_per_min,
         scope="login",
+        failure_policy="fail_closed",
+        timeout_seconds=settings.rate_limit_redis_timeout_seconds,
     )
     result = await service.login(
         payload.username,

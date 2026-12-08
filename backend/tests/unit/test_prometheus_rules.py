@@ -72,7 +72,7 @@ _ENUM_VALUES: dict[str, dict[str, set[str]]] = {
         },
     },
     "stone_auth_api_key_cache_total": {
-        "result": {"hit", "miss", "expired", "corrupt"},
+        "result": {"hit", "miss", "expired", "corrupt", "error"},
     },
     "stone_gateway_requests_total": {"result": {"ok", "error"}},
     "stone_gateway_stream_terminal_total": {
@@ -107,6 +107,7 @@ _REQUIRED_ALERTS = {
     "StoneTaskLeaseLost",
     "StoneTaskLeaseHeartbeatStale",
     "StoneInstanceDuplicateId",
+    "StoneRateLimitFailOpen",
 }
 
 

@@ -226,6 +226,20 @@ groups:
             缓存内容无法解码时会被删除并回退数据库，能自愈；持续出现说明序列化/版本不一致
             或有外部写入。检查 Redis 中 apikey:* 的内容与近期部署。
 
+      - alert: StoneRateLimitFailOpen
+        expr: >-
+          sum(increase(stone_rate_limit_fail_open_total[10m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          component: auth
+        annotations:
+          summary: "限流 Redis 操作失败并放行"
+          description: >-
+            最近 10 分钟至少 3 次限流检查因 Redis 异常/超时 fail-open，auth 限流暂时失效。
+            检查 Redis 连通性、STONE_RATE_LIMIT_REDIS_TIMEOUT_SECONDS 与网络；login/sales_action
+            此时会返回 503 rate_limit_unavailable。该规则不代表 429 拒绝增加。
+
       - alert: StoneSearchUpstreamErrorRate
         expr: >-
           (

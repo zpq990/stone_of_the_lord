@@ -177,12 +177,6 @@ class GatewayPipeline:
         orchestration_service: OrchestrationService | None = None,
         on_complete: CompleteCallback | None = None,
     ) -> DispatchOutcome:
-        if principal.is_service:
-            raise Forbidden(
-                "Service tokens cannot dispatch",
-                details={"reason": "service_principal"},
-            )
-
         if request.intents is not None and request.response_mode != "aggregate":
             raise ValidationError(
                 "intents is only supported with aggregate response mode",

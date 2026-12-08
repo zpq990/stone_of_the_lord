@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
 
 from app.auth.deps import require_scopes
-from app.common.errors import Forbidden, ServiceUnavailable, get_trace_id
+from app.common.errors import ServiceUnavailable, get_trace_id
 from app.common.idempotency import IdempotencyGuard, idempotency_guard
 from app.common.pagination import PageParams, page_params
 from app.common.principal import Principal
@@ -40,14 +40,6 @@ def get_orchestration_service(request: Request) -> OrchestrationService:
 OrchestrationServiceDep = Annotated[OrchestrationService, Depends(get_orchestration_service)]
 
 
-def _reject_service_principal(principal: Principal) -> None:
-    if principal.is_service:
-        raise Forbidden(
-            "Service tokens cannot call orchestration endpoints",
-            details={"reason": "service_principal"},
-        )
-
-
 @router.post("/runs", response_model=OrchestrationRunCreated, status_code=202)
 async def create_orchestration_run(
     payload: OrchestrationRunCreate,
@@ -56,7 +48,6 @@ async def create_orchestration_run(
     service: OrchestrationServiceDep,
     guard: GuardDep,
 ) -> OrchestrationRunCreated:
-    _reject_service_principal(principal)
     created = await service.create_run(principal, payload, get_trace_id(request))
     await guard.complete(202, created.model_dump(by_alias=True, mode="json"))
     return created
@@ -72,7 +63,6 @@ async def list_orchestration_runs(
     created_from: datetime | None = Query(default=None, alias="createdFrom"),
     created_to: datetime | None = Query(default=None, alias="createdTo"),
 ) -> OrchestrationRunPage:
-    _reject_service_principal(principal)
     return await service.list_runs(
         principal,
         page,
@@ -90,7 +80,6 @@ async def cancel_orchestration_run(
     principal: OrchestrationPrincipal,
     service: OrchestrationServiceDep,
 ) -> OrchestrationRunOut:
-    _reject_service_principal(principal)
     return await service.cancel_run(principal, run_id, get_trace_id(request))
 
 
@@ -102,7 +91,6 @@ async def retry_orchestration_run(
     service: OrchestrationServiceDep,
     guard: GuardDep,
 ) -> OrchestrationRunCreated:
-    _reject_service_principal(principal)
     created = await service.retry_run(principal, run_id, get_trace_id(request))
     await guard.complete(202, created.model_dump(by_alias=True, mode="json"))
     return created
@@ -114,7 +102,6 @@ async def get_orchestration_run(
     principal: OrchestrationPrincipal,
     service: OrchestrationServiceDep,
 ) -> OrchestrationRunDetail:
-    _reject_service_principal(principal)
     return await service.get_run_detail(principal, run_id)
 
 
@@ -124,5 +111,4 @@ async def get_orchestration_run_status(
     principal: OrchestrationPrincipal,
     service: OrchestrationServiceDep,
 ) -> OrchestrationRunOut:
-    _reject_service_principal(principal)
     return await service.get_run(principal, run_id)

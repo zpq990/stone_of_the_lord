@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     rate_limit_auth_per_min: int = 60
     rate_limit_anon_per_min: int = 30
     rate_limit_login_per_min: int = 5
+    # 单次限流 Redis 操作上限；超时后 auth 限流 fail-open，login/sales_action 返回 503
+    rate_limit_redis_timeout_seconds: float = Field(default=0.5, gt=0)
+    # API Key 缓存读写上限；超时按缓存不可用回退数据库，不阻塞鉴权
+    auth_api_key_cache_timeout_seconds: float = Field(default=0.5, gt=0)
 
     # Gateway LLM fallback (rules miss only)
     gateway_llm_fallback_enabled: bool = True

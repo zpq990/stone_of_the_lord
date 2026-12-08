@@ -18,11 +18,12 @@ from app.agents.sales.actions.schemas import (
 from app.agents.sales.actions.service import SalesActionService
 from app.auth.deps import require_scopes
 from app.common.audit import write_audit
-from app.common.deps import get_redis
-from app.common.errors import Forbidden, ServiceUnavailable, get_trace_id
+from app.common.deps import get_redis, get_settings_dep
+from app.common.errors import ServiceUnavailable, get_trace_id
 from app.common.idempotency import IdempotencyGuard, idempotency_guard
 from app.common.principal import Principal
 from app.common.rate_limit import check_rate_limit
+from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -30,18 +31,8 @@ router = APIRouter(prefix="/api/v1/agents/sales/actions", tags=["sales-actions"]
 
 SalesPrincipal = Annotated[Principal, Depends(require_scopes("sales:rw"))]
 RedisDep = Annotated[Redis, Depends(get_redis)]
+SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 GuardDep = Annotated[IdempotencyGuard, Depends(idempotency_guard)]
-
-
-def require_interactive_principal(
-    principal: SalesPrincipal,
-) -> Principal:
-    if principal.is_service:
-        raise Forbidden("Service tokens cannot run interactive sales actions")
-    return principal
-
-
-InteractivePrincipal = Annotated[Principal, Depends(require_interactive_principal)]
 
 
 def get_sales_action_service(request: Request) -> SalesActionService:
@@ -87,15 +78,18 @@ async def _audit(
 async def plan_action(
     payload: SalesActionPlanRequest,
     request: Request,
-    principal: InteractivePrincipal,
+    principal: SalesPrincipal,
     service: ServiceDep,
     redis: RedisDep,
+    settings: SettingsDep,
 ) -> SalesActionPlanResponse:
     await check_rate_limit(
         redis,
         key=f"rl:sales_action:{principal.user_id}",
-        limit=request.app.state.settings.sales_action_rate_limit_per_min,
+        limit=settings.sales_action_rate_limit_per_min,
         scope="sales_action",
+        failure_policy="fail_closed",
+        timeout_seconds=settings.rate_limit_redis_timeout_seconds,
     )
     result = await service.plan(principal, payload)
     await _audit(
@@ -121,7 +115,7 @@ async def plan_action(
 async def confirm_action(
     action_id: UUID,
     request: Request,
-    principal: InteractivePrincipal,
+    principal: SalesPrincipal,
     service: ServiceDep,
     guard: GuardDep,
 ) -> SalesActionConfirmResponse:
@@ -146,7 +140,7 @@ async def confirm_action(
 async def cancel_action(
     action_id: UUID,
     request: Request,
-    principal: InteractivePrincipal,
+    principal: SalesPrincipal,
     service: ServiceDep,
 ) -> SalesActionCancelResponse:
     await service.cancel(principal, action_id)

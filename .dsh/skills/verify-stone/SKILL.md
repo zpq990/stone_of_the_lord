@@ -1538,7 +1538,7 @@ uv run pytest tests/unit/test_prometheus_rules.py tests/unit/test_metrics.py -q
 # 预期：12 个用例通过（规则 5 + 指标族 7）
 
 # 2. 规则清单抽查
-grep -n "alert:" ../infra/prometheus/rules/stone-alerts.yml | wc -l   # 预期 25
+grep -n "alert:" ../infra/prometheus/rules/stone-alerts.yml | wc -l   # 预期 26
 grep -n "StoneTaskLeaseHeartbeatStale\|StoneInstanceDuplicateId\|StoneEventConsumeTerminated" \
   ../infra/prometheus/rules/stone-alerts.yml
 
@@ -1554,6 +1554,113 @@ grep -n "job_name: stone-agent\|metrics_path: /metrics\|rule_files" ../infra/pro
 - 校验边界：测试只保证结构、指标/标签/枚举/类型与抓取配置自洽，不校验完整 PromQL 语法与阈值质量；部署环境应补 `promtool check rules/config`，重要规则后续用 `promtool test rules`。
 - 部署边界：本轮**不启动 Prometheus/Alertmanager**，无通知路由；Prometheus 端口 9570 已预留，Alertmanager 需先登记端口。
 - 无序列语义：NATS/搜索/深研/维护/实例 guard 关闭时对应规则没有序列，表示“不适用”，不是健康。
+
+### 2.42 Redis 主从故障演练（v1.39）
+
+> 前置：本轮为**演练与文档**，无产品代码/迁移/路由/配置变更。完整拓扑、命令、时间线与证据见 `docs/Redis故障演练.md`；不要对开发 Redis 6379 执行关闭/提升。
+
+```bash
+# 1. 隔离实例（仅演练时启动，结束后全部停止；端口见 docs/端口分配.md 临时行）
+#    9575 master、9574 replica、app A 9560→9575、app B 9576→9574
+#    确认副本 role:slave / master_link_status:up，副本写入返回 READONLY
+redis-cli -p 9575 PING
+redis-cli -p 9574 INFO replication | grep -E "role|master_link_status"
+redis-cli -p 9574 SET drill:probe x        # 预期 READONLY
+
+# 2. 故障前复制校验（示例键族）
+redis-cli -p 9574 XLEN "task:stream:v1:{task_id}"
+redis-cli -p 9574 ZRANGE "gen:slots:v2:{user_id}" 0 -1 WITHSCORES
+redis-cli -p 9574 HGETALL "gateway:breaker:v1:query"
+redis-cli -p 9574 GET "rt:{sha256}"
+redis-cli -p 9574 DBSIZE
+
+# 3. 主节点故障（记录 T0）
+redis-cli -p 9575 SHUTDOWN NOSAVE
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9560/health   # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9560/ready    # 503，仅 redis=false
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:9560/api/v1/auth/me                                  # 500（F1）
+# service token: /auth/me 200（zero UUID + admin:*，F5）；gateway dispatch 403
+
+# 4. 提升与恢复（记录 T1/T2/T3）
+redis-cli -p 9574 REPLICAOF NO ONE
+redis-cli -p 9574 SET drill:write_probe ok
+# 启动 app B（9576→9574）；/ready 200、登录 200；refresh/API Key/熔断/槽位/取消回归
+
+# 5. 硬杀 owner 与回收（记录 T4/T5）
+netstat -ano | grep ':9560' | grep LISTENING
+taskkill //F //T //PID <PID>
+curl -N -H "Authorization: Bearer $TOKEN_B" \
+  "http://127.0.0.1:9576/api/v1/stream/{task_id}?after=0-0"
+# 预期：回放已持久化帧 → ping → `event: error` `{"code":"lease_expired"}`
+# 指标：stone_task_reconcile_recovered_total{kind="generation",reason="lease_expired"} +1
+
+# 6. 清理与回归
+# TaskStop app B；redis-cli -p 9574 SHUTDOWN NOSAVE；确认 9560/9574/9575/9576 无监听
+redis-cli -p 6379 PING        # PONG；DBSIZE 与演练前一致（本次 93）
+# 撤销演练 API Key；保留 audit_log 行
+```
+
+- 必须记录：T0/T1/T2/T3/T4/T5、durable/at-risk 标记保留数、promoted offset、`/ready` 检查、A 的 500/503 路由、live SSE 有无 `id:`、回放错误帧、回收指标。
+- 已知预期（**v1.39 修复前基线**；v1.40 后见 §2.43）：F1 限流全站 500、F6 非原子限流键永久 429、F5 service token 被用户路由接受。v1.40 已修复 F1/F2/F5/F6；重跑历史演练时以 §2.43 的新预期为准，并保留旧结果作为对照。
+- 不得把本机 loopback 的 0 丢失写成生产 RPO；必须注明无 Cluster/Sentinel、无网络分区、无 AOF、手动提升、需重启改 URL。
+- 演练后跑全仓质量门，确认文档变更未影响代码：
+
+```bash
+cd backend
+uv run pytest -q
+uv run ruff check app tests
+uv run ruff format --check app tests
+uv run mypy app
+uv run lint-imports
+uv run alembic check
+uv run pytest tests/contract/test_openapi_snapshot.py -q
+```
+
+### 2.43 限流降级与 service token 隔离（v1.40）
+
+> 前置：需 Redis 7.0+（`EXPIRE NX`）。真实冒烟使用隔离 Redis（如 9577），**不要关闭开发 Redis 6379**。
+
+```bash
+# 1. 聚焦门
+cd backend
+uv run pytest tests/unit/test_rate_limit.py tests/unit/test_metrics.py \
+  tests/unit/test_prometheus_rules.py tests/integration/test_rate_limit_degraded.py \
+  tests/integration/test_auth_flow.py tests/integration/test_auth_metrics.py \
+  tests/integration/test_sales_actions.py tests/integration/test_gateway_aggregate.py -q
+# 预期：全部通过；限流单测覆盖无 TTL 修复、事务管道、fail-open/closed、超时、取消传播
+
+# 2. 隔离 Redis + app（真实 DB；mock LLM）
+#    STONE_REDIS_URL=redis://127.0.0.1:9577/0、STONE_INSTANCE_ID=f1f6-smoke
+#    9560 启动后 login、创建 API Key、签发 service token
+
+# 3. 关闭 9577 后逐项验证
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9560/health    # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9560/ready     # 503，redis=false
+curl -s -H "Authorization: Bearer $JWT" http://127.0.0.1:9560/api/v1/auth/me   # 200
+curl -s -X POST http://127.0.0.1:9560/api/v1/auth/login \
+  -H 'Content-Type: application/json' -d '{"username":"...","password":"..."}' # 503 rate_limit_unavailable
+curl -s -H "X-API-Key: $API_KEY" http://127.0.0.1:9560/api/v1/auth/me          # 200（DB 回退）
+curl -s -H "Authorization: Bearer $SERVICE" http://127.0.0.1:9560/api/v1/auth/me # 403 service_principal
+curl -s -X POST -H "Authorization: Bearer $SERVICE" -H 'Content-Type: application/json' \
+  -d '{"input":"hi"}' http://127.0.0.1:9560/api/v1/gateway/route                # 403
+curl -s -X POST -H "Authorization: Bearer $SERVICE" -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$JWT\"}" http://127.0.0.1:9560/internal/auth/introspect      # 200
+
+# 4. 指标
+curl -s http://127.0.0.1:9560/metrics | grep -E \
+  'stone_rate_limit_fail_open_total|stone_auth_api_key_cache_total{result="error"}'
+# 预期：fail_open{scope="auth",op="check"} ≥1；cache error ≥1；login 503 带 Retry-After: 1
+
+# 5. 重启 9577；无 TTL 键修复
+redis-cli -p 9577 SET "rl:auth:<user_id>" 1000
+curl -s -D - -H "Authorization: Bearer $JWT" http://127.0.0.1:9560/api/v1/auth/me | head
+# 预期：429 rate_limited，Retry-After ≈ 60；redis-cli TTL → 60（不再永久 -1）
+redis-cli -p 9577 DEL "rl:auth:<user_id>"   # 恢复 200
+```
+
+- 边界：F1 只覆盖限流；login/sales_action 仍 503，幂等 guard/刷新令牌/取消信号等 Redis 强依赖路径仍可能失败（见风险文档）。
+- 清理：停止 app 与 9577；确认 6379 `PONG`、`DBSIZE` 不变、9560/9577 无监听；撤销冒烟 API Key。
 
 ---
 
@@ -1680,7 +1787,9 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] P1 可靠性指标与实例冲突检测：心跳 duration/last_success、回收 `reason` 拆分、shutdown 指标、同 ID 冲突告警与 TTL 恢复（第 2.38 部分）通过
 - [ ] P2 可观测指标：网关请求/层级/流终态、熔断 gauge/拒绝/fail-open、限流拒绝、SSE 活跃数、NATS 发布/消费/重投、深研回退/轮数/查询数、搜索缓存与上游（第 2.39 部分）通过
 - [ ] 全量 HTTP 与鉴权指标：路由模板/状态码/响应建立耗时、JWT/API Key 结果与耗时、API Key 缓存命中/未命中/撤销（第 2.40 部分）通过
-- [ ] Prometheus 告警规则：25 条规则结构与指标/标签/枚举/类型校验、抓取示例一致性（第 2.41 部分）通过；未部署与阈值评估需明确记录
+- [ ] Prometheus 告警规则：26 条规则结构与指标/标签/枚举/类型校验、抓取示例一致性（第 2.41 部分）通过；未部署与阈值评估需明确记录
+- [ ] 限流降级与 service token 隔离：无 TTL 键修复、auth fail-open、login/sales_action 503、API Key 缓存 DB 回退、service token 403、内部路由 200（第 2.43 部分）通过
+- [ ] Redis 主从故障演练：隔离主从、复制校验、`SHUTDOWN NOSAVE` 失败语义、`REPLICAOF NO ONE` 恢复、硬杀回放与 `lease_expired` 回收、端口清理与 6379 未受影响（第 2.42 部分）通过；F1/F6/F5 已记录
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过
 - [ ] 调研/文案 SSE：meta/token/done、落库、list/get、错误帧
