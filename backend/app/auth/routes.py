@@ -148,15 +148,27 @@ async def refresh(
     request: Request,
     response: Response,
     service: Annotated[AuthService, Depends(get_auth_service)],
+    redis: Annotated[Redis, Depends(get_redis)],
     settings: Annotated[Settings, Depends(get_settings_dep)],
 ) -> LoginResponse:
     _validate_origin(request, settings)
+    ip = _client_ip(request)
+    # Fail-open: refresh no longer depends on Redis for the token store, so a
+    # Redis outage must not turn a valid session into a 503.
+    await check_rate_limit(
+        redis,
+        key=f"rl:refresh:{ip}",
+        limit=settings.rate_limit_refresh_per_min,
+        scope="refresh",
+        failure_policy="fail_open",
+        timeout_seconds=settings.rate_limit_redis_timeout_seconds,
+    )
     refresh_token = request.cookies.get(REFRESH_COOKIE)
     if not refresh_token:
         raise Unauthorized("Missing refresh token", code="invalid_token")
     result = await service.refresh(
         refresh_token,
-        ip=_client_ip(request),
+        ip=ip,
         user_agent=request.headers.get("User-Agent"),
         trace_id=get_trace_id(request),
     )

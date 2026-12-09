@@ -1,14 +1,14 @@
 # Redis 高可用（Sentinel）
 
 > 更新日期：2026-12-09  
-> 对应版本：v1.44（Sentinel 自动选主接入与故障转移验证）  
-> 相关：`docs/风险与已知问题.md` §2.9、`docs/端口分配.md`、`verify-stone` §2.47。
+> 对应版本：v1.45（refresh token 已迁至 PostgreSQL；Sentinel 接入与故障转移验证见 v1.44）
+> 相关：`docs/风险与已知问题.md` §2.9、`docs/端口分配.md`、`verify-stone` §2.47/§2.48。
 
 ## 1. 结论
 
 - **支持 Redis Sentinel**：应用通过 Sentinel 发现当前 master，客户端仍是 `redis.asyncio.Redis`，业务代码、WATCH/MULTI、Lua、Streams、槽位与租约语义不变。
-- **不采用 Redis Cluster**：现有代码存在跨 key 的 `WATCH/MULTI`（刷新令牌轮换同时操作 `rt:{old_jti}`、`rt:{new_jti}`、`rt:u:{user_id}`；删除令牌同时操作 `rt:{jti}` 与索引），Cluster 要求同一事务内所有 key 位于同一 hash slot，需要为认证令牌引入 hash tag 并重做键布局；Streams、幂等、熔断、限流等虽然多为单 key，但整体收益低于改造成本。当前数据量单 master 足够，Sentinel 已提供进程级故障转移。
-- v1.44 在 6 个进程（1 master + 2 replicas + 3 sentinels，quorum 2）上完成真实故障转移验证：杀 master 后 Sentinel 自动提升 replica，应用**无需重启**即可继续读写，原 master 重启后自动作为 replica 重新加入。
+- **不采用 Redis Cluster**：v1.45 把 refresh token 迁到 PostgreSQL 后，原先跨 key 的 `WATCH/MULTI`（`rt:{old_jti}`/`rt:{new_jti}`/`rt:u:{user_id}`）已消失；当前剩余 `WATCH` 都是单 key（幂等、熔断、生成进度），Streams/限流/槽位也按单 key 组织，Cluster 的 hash slot 约束不再构成硬阻塞。仍不采用的原因是：当前数据量与吞吐单 master + Sentinel 足够，Cluster 会引入分片键设计、跨 slot 多 key 操作限制（如未来聚合/批量操作）、客户端拓扑与迁移运维成本，收益不足；待单 master 容量或吞吐成为瓶颈时再评估。
+- v1.44 在 6 个进程（1 master + 2 replicas + 3 sentinels，quorum 2）上完成真实故障转移验证：杀 master 后 Sentinel 自动提升 replica，应用**无需重启**即可继续读写，原 master 重启后自动作为 replica 重新加入。v1.45 起 refresh token 在 PostgreSQL，Redis 故障不再影响登录后的刷新。
 
 ## 2. 配置
 
@@ -33,8 +33,8 @@ STONE_REDIS_OPERATION_TIMEOUT_SECONDS=0.5
 ## 3. 故障转移语义
 
 - **自动恢复**：master 死亡后，Sentinel 按 `down-after-milliseconds` 判定客观下线，达到 quorum 后选举并提升一个 replica；应用下一次建立连接时发现新 master，无需重启。
-- **在途命令可能失败**：故障瞬间正在执行的命令可能得到 `ConnectionError`；应用不做命令级自动重试（重试 INCR/XADD 等非幂等命令会重复计数/重复写帧）。多数路径已按 v1.40/v1.41 降级为 503（`rate_limit_unavailable`/`auth_unavailable`/`slot_unavailable`/`cancellation_unavailable` 等），JWT-only 接口继续可用；客户端在后续请求自动恢复。
-- **RPO > 0**：复制是异步的，master 崩溃时未复制的写入会丢失；需要强一致的关键写（刷新令牌轮换、幂等完成）应结合业务重试/幂等键，而不是依赖 Redis 持久化。
+- **在途命令可能失败**：故障瞬间正在执行的命令可能得到 `ConnectionError`；应用不做命令级自动重试（重试 INCR/XADD 等非幂等命令会重复计数/重复写帧）。多数路径已按 v1.40/v1.41 降级为 503（`rate_limit_unavailable`/`slot_unavailable`/`cancellation_unavailable` 等），JWT-only 接口与 v1.45 的 refresh 继续可用；客户端在后续请求自动恢复。
+- **RPO > 0**：复制是异步的，master 崩溃时未复制的写入会丢失；需要强一致的关键写（幂等完成、任务流帧、槽位/实例状态）应结合业务重试、幂等键或数据库兜底，而不是依赖 Redis 持久化。refresh token 自 v1.45 起不在 Redis，会话轮换不受此影响。
 - **Sentinel 自身需要 quorum**：建议至少 3 个 Sentinel 分布在不同主机，`quorum` 取多数；单机 3 进程只能验证流程，不能抵御主机故障。
 - **不做读写分离**：应用只连 master，replica 仅用于故障转移。
 - **/ready 语义**：Redis 检查通过 Sentinel 发现并 PING master；Sentinel 全部不可达或 master 不存在时返回 503，`checks.redis=false`。
@@ -49,13 +49,13 @@ STONE_REDIS_OPERATION_TIMEOUT_SECONDS=0.5
 | replica | 6381 / 6382 | `replicaof 127.0.0.1 6380` |
 | sentinel | 26379 / 26380 / 26381 | quorum 2、`down-after 2000ms`、`failover-timeout 10000ms` |
 
-验证步骤与结果：
+验证步骤与结果（v1.44 演练记录；其中 `rt:*` 为当时 refresh token 的 Redis 键，v1.45 起该数据已在 PostgreSQL）：
 
 1. **拓扑就绪**：master `connected_slaves:2`，两个 replica `master_link_status:up`；三个 Sentinel 均返回 master `127.0.0.1:6380`，互相发现（每个已知 2 个其它 Sentinel）。
 2. **应用连接**：以 `STONE_REDIS_SENTINEL_URLS=...:26379,...:26380,...:26381`、`STONE_REDIS_SENTINEL_MASTER=stone-master` 启动 9560；`/ready` 四项全绿（`redis=true`）。
 3. **故障前写入**：登录、`/auth/refresh` 轮换、research（mock LLM）均 200；master `dbsize=6`（`rt:*`、`rt:u:*`、`rl:*`、`task:stream:*`、`instance:live:*`），两个 replica 同步为 6。
 4. **杀 master**：`taskkill /F` 6380。三个 Sentinel 在 `down-after 2000ms` 后判定下线，quorum=2 达成后提升 6381；6382 自动改为复制 6381，三个 Sentinel 均报告 master=`127.0.0.1:6381`。
-5. **应用自动恢复（未重启）**：`/ready` 200（`redis=true`）、`/auth/me` 200、`/auth/refresh` 200、research 200；新 master 上可见刷新令牌、任务流、实例 guard 键。
+5. **应用自动恢复（未重启）**：`/ready` 200（`redis=true`）、`/auth/me` 200、`/auth/refresh` 200、research 200；新 master 上可见刷新令牌（v1.44 时）、任务流、实例 guard 键。
 6. **原 master 重新加入**：重启 6380 后，Sentinel 将其重配置为 replica；`INFO replication` 显示 `role:slave`、`master_port:6381`、`master_link_status:up`。
 7. **清理**：停止 9560 与 6380-6382/26379-26381，删除临时数据目录；开发 Redis 6379 全程 `PONG` 未受影响。
 

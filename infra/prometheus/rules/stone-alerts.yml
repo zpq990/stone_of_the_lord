@@ -240,6 +240,18 @@ groups:
             检查 Redis 连通性、STONE_RATE_LIMIT_REDIS_TIMEOUT_SECONDS 与网络；login/sales_action
             此时会返回 503 rate_limit_unavailable。该规则不代表 429 拒绝增加。
 
+      - alert: StoneRefreshTokenReuse
+        expr: 'increase(stone_refresh_token_reuse_total[15m]) > 0'
+        for: 2m
+        labels:
+          severity: warning
+          component: auth
+        annotations:
+          summary: "检测到 refresh token 重用"
+          description: >-
+            15 分钟内出现已轮换的 refresh token 在宽限期外再次使用，相关 token family 已被撤销。
+            可能是并发刷新竞态之外的令牌泄露；检查用户会话、来源 IP 与鉴权指标。
+
       - alert: StoneRedisDegraded
         expr: >-
           sum by (component) (increase(stone_redis_degraded_total[10m])) >= 3

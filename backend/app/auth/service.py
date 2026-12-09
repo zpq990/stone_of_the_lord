@@ -6,15 +6,13 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, TypeVar, cast
-from uuid import UUID
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
-from redis.exceptions import WatchError
-from sqlalchemy import select, tuple_
+from sqlalchemy import select, tuple_, update
 
 from app.auth.apikeys import (
     generate_api_key,
@@ -26,7 +24,7 @@ from app.auth.crypto import (
     needs_rehash,
     verify_password,
 )
-from app.auth.models import ApiKey, User
+from app.auth.models import ApiKey, RefreshToken, User
 from app.auth.tokens import (
     ACCESS_TOKEN_TYPE,
     SERVICE_TOKEN_TYPE,
@@ -34,22 +32,22 @@ from app.auth.tokens import (
     encode_access_token,
     encode_service_token,
     new_refresh_token,
+    refresh_expiry,
     refresh_jti,
 )
 from app.common import metrics
 from app.common.audit import write_audit
 from app.common.errors import (
+    Conflict,
     Forbidden,
     InvalidCredentials,
     NotFound,
-    ServiceUnavailable,
     Unauthorized,
     ValidationError,
 )
 from app.common.ids import zero_uuid
 from app.common.pagination import PageParams, decode_cursor, encode_cursor
 from app.common.principal import Principal
-from app.common.redis_errors import REDIS_IO_ERRORS
 from app.common.scopes import (
     grantable_scopes_for_role,
     jwt_scopes_for_role,
@@ -60,7 +58,6 @@ from app.core.keys import JwtKeys
 from app.db.uow import UowFactory
 
 logger = logging.getLogger(__name__)
-T = TypeVar("T")
 
 _WARNING_INTERVAL_SECONDS = 60.0
 _last_warning: dict[str, float] = {}
@@ -74,21 +71,14 @@ def _warn_throttled(key: str, message: str) -> None:
     logger.warning(message, exc_info=True)
 
 
-def _auth_unavailable() -> ServiceUnavailable:
-    return ServiceUnavailable(
-        "Authentication store is unavailable",
-        code="auth_unavailable",
-        details={"retryable": True},
-        headers={"Retry-After": "1"},
-    )
-
-
 DEFAULT_SCOPES = ("sales:rw", "research:rw", "copywriting:rw", "video:rw")
 
 REASON_INVALID = "invalid_token"
 REASON_API_KEY_EXPIRED = "api_key_expired"
 REASON_API_KEY_REVOKED = "api_key_revoked"
 REASON_ACCOUNT_DISABLED = "account_disabled"
+REASON_REFRESH_REUSED = "refresh_token_reused"
+REASON_REFRESH_IN_PROGRESS = "refresh_in_progress"
 
 
 @dataclass(frozen=True)
@@ -244,13 +234,16 @@ class AuthService:
             )
             view = _user_view(user, scopes)
             refresh_raw, refresh_jti_value = new_refresh_token()
-            await self._store_refresh(
-                user_id=view.id,
-                tenant_id=view.tenant_id,
-                jti=refresh_jti_value,
-                now=now,
-                ip=ip,
-                user_agent=user_agent,
+            uow.session.add(
+                RefreshToken(
+                    jti=refresh_jti_value,
+                    tenant_id=user.tenant_id,
+                    user_id=user.id,
+                    family_id=uuid4(),
+                    expires_at=refresh_expiry(now, self.settings.refresh_token_ttl_seconds),
+                    ip=ip,
+                    user_agent=user_agent,
+                )
             )
             write_audit(
                 uow.session,
@@ -280,27 +273,44 @@ class AuthService:
     ) -> LoginResult:
         now = self._clock.now()
         jti = refresh_jti(refresh_token)
-        raw_value = await self._redis_required("refresh", self.redis.get(f"rt:{jti}"))
-        if raw_value is None:
-            raise Unauthorized("Refresh token is invalid", code=REASON_INVALID)
-
-        try:
-            stored = json.loads(raw_value)
-            user_id = UUID(stored["user_id"])
-            tenant_id = UUID(stored["tenant_id"])
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            raise Unauthorized("Refresh token is invalid", code=REASON_INVALID) from exc
-
         async with self._uow_factory() as uow:
+            token = (
+                await uow.session.execute(
+                    select(RefreshToken).where(RefreshToken.jti == jti).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if token is None or token.revoked_at is not None or token.expires_at <= now:
+                raise Unauthorized("Refresh token is invalid", code=REASON_INVALID)
+            if token.rotated_at is not None:
+                grace = timedelta(seconds=self.settings.refresh_reuse_grace_seconds)
+                if now - token.rotated_at <= grace:
+                    # Concurrent refresh from the same client. Rotating already
+                    # happened; ask the caller to retry with the new cookie
+                    # instead of revoking a legitimate family.
+                    raise Conflict(
+                        "Refresh token rotation is in progress",
+                        code=REASON_REFRESH_IN_PROGRESS,
+                        details={"retryable": True},
+                        headers={"Retry-After": "1"},
+                    )
+                await self._revoke_family(uow.session, token.family_id, now, "reuse")
+                await uow.commit()
+                metrics.REFRESH_TOKEN_REUSE.inc()
+                logger.warning(
+                    "refresh token reuse detected; token family revoked",
+                    extra={"user_id": str(token.user_id), "family_id": str(token.family_id)},
+                )
+                raise Unauthorized("Refresh token was already used", code=REASON_REFRESH_REUSED)
+
             user = (
-                await uow.session.execute(select(User).where(User.id == user_id))
+                await uow.session.execute(select(User).where(User.id == token.user_id))
             ).scalar_one_or_none()
             if user is None or user.status != "active":
-                await self._delete_refresh(user_id, jti)
+                await self._revoke_family(uow.session, token.family_id, now, "account_disabled")
+                await uow.commit()
                 raise Forbidden("Account is disabled", code=REASON_ACCOUNT_DISABLED)
 
             scopes = jwt_scopes_for_role(user.role)
-            audit_tenant_id = user.tenant_id
             access_token = encode_access_token(
                 self._keys,
                 user_id=user.id,
@@ -314,37 +324,32 @@ class AuthService:
             )
             view = _user_view(user, scopes)
 
-        new_raw, new_jti = new_refresh_token()
-        rotated = await self._rotate_refresh(
-            user_id=user_id,
-            old_jti=jti,
-            new_jti=new_jti,
-            value=self._refresh_value(
-                user_id=user_id,
-                tenant_id=tenant_id,
-                now=now,
-                ip=ip,
-                user_agent=user_agent,
-            ),
-        )
-        if not rotated:
-            raise Unauthorized("Refresh token is invalid", code=REASON_INVALID)
-
-        try:
-            async with self._uow_factory() as uow:
-                write_audit(
-                    uow.session,
-                    tenant_id=audit_tenant_id,
-                    user_id=user_id,
-                    action="refresh.rotated",
-                    trace_id=trace_id,
+            new_raw, new_jti = new_refresh_token()
+            token.rotated_at = now
+            token.replaced_by = new_jti
+            uow.session.add(
+                RefreshToken(
+                    jti=new_jti,
+                    tenant_id=token.tenant_id,
+                    user_id=token.user_id,
+                    family_id=token.family_id,
+                    expires_at=refresh_expiry(now, self.settings.refresh_token_ttl_seconds),
                     ip=ip,
                     user_agent=user_agent,
                 )
-                await uow.commit()
-        except Exception:  # pragma: no cover - rotation already succeeded
-            _warn_throttled("refresh_audit", "refresh rotated but audit write failed")
+            )
+            write_audit(
+                uow.session,
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                action="refresh.rotated",
+                trace_id=trace_id,
+                ip=ip,
+                user_agent=user_agent,
+            )
+            await uow.commit()
 
+        metrics.REFRESH_TOKEN_ROTATIONS.inc()
         return LoginResult(
             access_token=access_token,
             expires_in=self.settings.access_token_ttl_seconds,
@@ -354,14 +359,18 @@ class AuthService:
 
     async def logout(self, refresh_token: str) -> None:
         jti = refresh_jti(refresh_token)
-        raw_value = await self._redis_best_effort("delete", self.redis.get(f"rt:{jti}"))
-        if raw_value is None:
-            return
+        now = self._clock.now()
         try:
-            user_id = UUID(json.loads(raw_value)["user_id"])
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-            return
-        await self._delete_refresh(user_id, jti)
+            async with self._uow_factory() as uow:
+                token = (
+                    await uow.session.execute(select(RefreshToken).where(RefreshToken.jti == jti))
+                ).scalar_one_or_none()
+                if token is None:
+                    return
+                await self._revoke_family(uow.session, token.family_id, now, "logout")
+                await uow.commit()
+        except Exception:  # pragma: no cover - logout must still clear the cookie
+            logger.warning("failed to revoke refresh token family on logout", exc_info=True)
 
     async def change_password(
         self,
@@ -375,6 +384,7 @@ class AuthService:
     ) -> None:
         if len(new_password) < 8:
             raise ValidationError("Password too short", details={"newPassword": "min length is 8"})
+        now = self._clock.now()
         async with self._uow_factory() as uow:
             user = (
                 await uow.session.execute(select(User).where(User.id == principal.user_id))
@@ -384,6 +394,7 @@ class AuthService:
             if not verify_password(user.password_hash, old_password):
                 raise InvalidCredentials("Old password is incorrect")
             user.password_hash = hash_password(new_password)
+            await self._revoke_user_tokens(uow.session, user.id, now, "password_change")
             write_audit(
                 uow.session,
                 tenant_id=user.tenant_id,
@@ -394,7 +405,6 @@ class AuthService:
                 user_agent=user_agent,
             )
             await uow.commit()
-        await self.revoke_all_refresh(principal.user_id)
 
     # ---------- API keys ----------
 
@@ -731,133 +741,39 @@ class AuthService:
 
     # ---------- helpers ----------
 
-    async def _redis_required(self, op: str, awaitable: Awaitable[T]) -> T:
-        try:
-            return await asyncio.wait_for(
-                awaitable,
-                timeout=self.settings.redis_operation_timeout_seconds,
-            )
-        except REDIS_IO_ERRORS:
-            metrics.REDIS_DEGRADED.labels(component="auth", op=op).inc()
-            _warn_throttled(f"auth_redis_{op}", f"auth redis {op} failed; returning 503")
-            raise _auth_unavailable() from None
-
-    async def _redis_best_effort(self, op: str, awaitable: Awaitable[T]) -> T | None:
-        try:
-            return await asyncio.wait_for(
-                awaitable,
-                timeout=self.settings.redis_operation_timeout_seconds,
-            )
-        except REDIS_IO_ERRORS:
-            metrics.REDIS_DEGRADED.labels(component="auth", op=op).inc()
-            _warn_throttled(f"auth_redis_{op}", f"auth redis {op} failed; continuing")
-            return None
-
-    def _refresh_value(
+    async def _revoke_family(
         self,
-        *,
-        user_id: UUID,
-        tenant_id: UUID,
+        session: Any,
+        family_id: UUID,
         now: datetime,
-        ip: str | None,
-        user_agent: str | None,
-    ) -> str:
-        ttl = self.settings.refresh_token_ttl_seconds
-        return json.dumps(
-            {
-                "user_id": str(user_id),
-                "tenant_id": str(tenant_id),
-                "created_at": now.isoformat(),
-                "expires_at": (now + timedelta(seconds=ttl)).isoformat(),
-                "ip": ip,
-                "user_agent": user_agent,
-            }
+        reason: str,
+    ) -> int:
+        result = await session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.family_id == family_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=now, revoked_reason=reason, updated_at=now)
         )
+        return int(result.rowcount or 0)
 
-    async def _store_refresh(
+    async def _revoke_user_tokens(
         self,
-        *,
+        session: Any,
         user_id: UUID,
-        tenant_id: UUID,
-        jti: str,
         now: datetime,
-        ip: str | None,
-        user_agent: str | None,
-    ) -> None:
-        ttl = self.settings.refresh_token_ttl_seconds
-        value = self._refresh_value(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            now=now,
-            ip=ip,
-            user_agent=user_agent,
+        reason: str,
+    ) -> int:
+        result = await session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=now, revoked_reason=reason, updated_at=now)
         )
-
-        async def _execute() -> None:
-            pipe = self.redis.pipeline()
-            pipe.set(f"rt:{jti}", value, ex=ttl)
-            pipe.sadd(f"rt:u:{user_id}", jti)
-            pipe.expire(f"rt:u:{user_id}", ttl)
-            await pipe.execute()
-
-        await self._redis_required("store", _execute())
-
-    async def _rotate_refresh(
-        self,
-        *,
-        user_id: UUID,
-        old_jti: str,
-        new_jti: str,
-        value: str,
-    ) -> bool:
-        ttl = self.settings.refresh_token_ttl_seconds
-        old_key = f"rt:{old_jti}"
-        new_key = f"rt:{new_jti}"
-        index = f"rt:u:{user_id}"
-
-        async def _execute() -> bool:
-            async with self.redis.pipeline(transaction=True) as pipe:
-                await pipe.watch(old_key)
-                current = await pipe.get(old_key)
-                if current is None:
-                    await pipe.unwatch()  # type: ignore[no-untyped-call]
-                    return False
-                pipe.multi()  # type: ignore[no-untyped-call]
-                pipe.delete(old_key)
-                pipe.set(new_key, value, ex=ttl)
-                pipe.srem(index, old_jti)
-                pipe.sadd(index, new_jti)
-                pipe.expire(index, ttl)
-                await pipe.execute()
-                return True
-
-        try:
-            return await self._redis_required("refresh", _execute())
-        except WatchError:
-            return False
-
-    async def _delete_refresh(self, user_id: UUID, jti: str) -> None:
-        async def _execute() -> None:
-            pipe = self.redis.pipeline()
-            pipe.delete(f"rt:{jti}")
-            pipe.srem(f"rt:u:{user_id}", jti)
-            await pipe.execute()
-
-        await self._redis_best_effort("delete", _execute())
-
-    async def revoke_all_refresh(self, user_id: UUID) -> None:
-        async def _execute() -> None:
-            key = f"rt:u:{user_id}"
-            members = await self.redis.smembers(key)
-            if members:
-                pipe = self.redis.pipeline()
-                for member in members:
-                    member_id = member.decode() if isinstance(member, bytes) else str(member)
-                    pipe.delete(f"rt:{member_id}")
-                pipe.delete(key)
-                await pipe.execute()
-
-        await self._redis_best_effort("revoke", _execute())
+        return int(result.rowcount or 0)
 
     async def _get_owned_key(self, session: Any, principal: Principal, key_id: UUID) -> ApiKey:
         api_key = (

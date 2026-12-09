@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    Uuid,
     func,
     text,
 )
@@ -63,6 +64,32 @@ class ApiKey(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class RefreshToken(TenantMixin, TimestampMixin, Base):
+    __tablename__ = "refresh_token"
+    __table_args__ = (
+        CheckConstraint(
+            "revoked_reason IS NULL OR revoked_reason IN "
+            "('logout', 'reuse', 'password_change', 'account_disabled')",
+            name="revoked_reason",
+        ),
+        Index("ix_refresh_token_user", "user_id"),
+        Index("ix_refresh_token_family", "family_id"),
+        Index("ix_refresh_token_expires", "expires_at"),
+    )
+
+    # SHA-256 of the opaque token; the raw value is never stored.
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user.id"), nullable=False)
+    family_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replaced_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
 class AuditLog(UUIDPrimaryKeyMixin, TenantMixin, Base):
     __tablename__ = "audit_log"
     __table_args__ = (
@@ -88,4 +115,4 @@ class AuditLog(UUIDPrimaryKeyMixin, TenantMixin, Base):
     )
 
 
-__all__ = ["ApiKey", "AuditLog", "User", "zero_uuid"]
+__all__ = ["ApiKey", "AuditLog", "RefreshToken", "User", "zero_uuid"]

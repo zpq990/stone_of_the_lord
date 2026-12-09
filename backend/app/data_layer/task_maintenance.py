@@ -12,6 +12,7 @@ from typing import Protocol
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.auth.maintenance import purge_expired_refresh_tokens
 from app.common import metrics
 from app.data_layer.generation_maintenance import reconcile_stale_generation_tasks
 from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
@@ -48,6 +49,13 @@ async def reconcile_stale_tasks(uow_factory: UowFactory) -> int:
         except Exception:
             logger.warning("%s task reconciliation failed", kind, exc_info=True)
             metrics.TASK_RECONCILE_FAILURES.labels(kind=kind).inc()
+    try:
+        purged = await purge_expired_refresh_tokens(uow_factory)
+        if purged:
+            logger.info("purged %s expired refresh tokens", purged)
+    except Exception:
+        logger.warning("refresh token purge failed", exc_info=True)
+        metrics.TASK_RECONCILE_FAILURES.labels(kind="refresh_token").inc()
     return total
 
 

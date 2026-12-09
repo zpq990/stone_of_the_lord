@@ -1,6 +1,6 @@
 # 多系统 Agent 交互系统 —— 架构与详细设计（整合版）
 
-> 版本：v1.41（剩余 Redis 强依赖降级与 F7；幂等/鉴权/取消/槽位/待确认动作 503 或 best-effort；任务流与刷新轮换原子化；无迁移/路由/OpenAPI 变化）
+> 版本：v1.45（refresh token 落库 + token family 复用检测 + `/auth/refresh` 限流；编排 step 级 fencing、Prometheus/Alertmanager 本地验证、Redis Sentinel 自动选主见前序里程碑）
 > 状态：M0/M1/Web UI/M1 增量已完成；pgvector 统一检索与调研/文案/编排历史 RAG 已落地；**全量网关 Pipeline 已实现**（`/api/v1/gateway/dispatch`）；**视频子 Agent、数据 → 视频编排、编排取消/重试、素材库复用、NL 销售执行、多子流聚合、自动多意图建议与 aggregate 输入拆分、字幕精确时间戳与 AI 分镜、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、Redis 并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图（LangGraph）已落地**；默认仍单 worker，多 worker 压测与跨 Agent LangGraph 编排后置
 > 主方案：**Python FastAPI 后端 + Next.js/React 前端 + Typer CLI**（置信度 88/100）
 > 本文档整合原《架构设计》《详细设计-技术规格》《网关 Agent-详细设计》《配置与密钥管理-设计》四份文档。
@@ -1034,22 +1034,23 @@ erDiagram
 
 索引：`(user_id)`、`(tenant_id, user_id)`；`UNIQUE(key_hash)`
 
-#### refresh_token（默认存 Redis，不建表）
+#### refresh_token（v1.45 起使用 PostgreSQL）
 
-Refresh Token 默认存 Redis：`rt:{sha256(raw)} → {user_id, tenant_id, created_at, expires_at, ip, user_agent}`，用户索引 `rt:u:{user_id}`（Set），TTL=7d，便于即时撤销与水平扩展。v1.41 起刷新轮换用 `WATCH/MULTI` 原子删除旧 token、写入新 token 并更新索引；Redis 故障时返回 503 `auth_unavailable`，不消费旧 token。
-
-若后续确需关系型存储，再启用下表（备选，一期不建表）：
+Refresh Token 的原始值是不透明随机串（随机 base62），只写入 HttpOnly Cookie；数据库只存 SHA-256。v1.41 及以前存 Redis（`rt:*` + `rt:u` 索引）；v1.45 起迁到 PostgreSQL，登录、轮换、logout、改密撤销与业务写入同一事务，避免 Redis 主从异步复制导致会话丢失/复活。
 
 | 列 | 类型 | 约束 | 说明 |
 |---|---|---|---|
-| id | UUID | PK | |
-| user_id | UUID | NOT NULL FK→user.id | |
-| token_hash | char(64) | UNIQUE NOT NULL | 不透明随机串的 SHA-256 |
-| status | varchar(16) | default `active`, CHECK ∈(active,revoked) | 登出即 revoke |
-| expires_at | timestamptz | NOT NULL | 7 天 |
-| created_at | timestamptz | NOT NULL | |
+| jti | varchar(64) | PK | 原始 refresh token 的 SHA-256（hex） |
+| tenant_id / user_id | UUID | NOT NULL, user_id FK→user.id | 租户隔离 |
+| family_id | UUID | NOT NULL，索引 | 一次登录会话一个 family；轮换沿用 |
+| expires_at | timestamptz | NOT NULL，索引 | 7 天 |
+| rotated_at | timestamptz | NULL | 已被轮换的时间 |
+| replaced_by | varchar(64) | NULL | 轮换后新 token 的 jti |
+| revoked_at / revoked_reason | timestamptz / varchar(32) | NULL；CHECK ∈(logout,reuse,password_change,account_disabled) | 撤销时间与原因 |
+| ip / user_agent | varchar(64) / varchar(255) | NULL | 审计 |
+| created_at / updated_at | timestamptz | NOT NULL | |
 
-> 一期使用 Redis 方案；上表仅供二期需要关系型存储时参考。
+索引：`(user_id)`、`(family_id)`、`(expires_at)`。轮换用 `SELECT ... FOR UPDATE` 锁定旧行；已轮换 token 在 `STONE_REFRESH_REUSE_GRACE_SECONDS`（默认 10s）内重用返回 409 `refresh_in_progress`，窗口外视为泄露：撤销整个 family 并返回 401 `refresh_token_reused`。过期或被撤销超过 7 天的行由维护任务 `purge_expired_refresh_tokens` 清理。access token 仍是 JWT，不可即时撤销（最长 15 分钟）。
 
 #### customer_card（客户名片）
 | 列 | 类型 | 约束 | 说明 |
@@ -1672,6 +1673,7 @@ paths:
 | 400 | `validation_error` | 参数校验失败 |
 | 401 | `invalid_credentials` | 账号密码错误 |
 | 401 | `invalid_token` | Access Token 无效/过期 |
+| 401 | `refresh_token_reused` | 已轮换的 refresh token 在宽限期外再次使用；整个 token family 已撤销，需重新登录 |
 | 401 | `api_key_expired` | API Key 过期（CLI 提示重新生成） |
 | 401 | `api_key_revoked` | API Key 已作废 |
 | 403 | `account_disabled` | 账号禁用 |
@@ -1679,6 +1681,7 @@ paths:
 | 404 | `not_found` | 资源不存在或不属于当前用户 |
 | 409 | `conflict` / `version_conflict` | 唯一冲突 / 乐观锁失败 |
 | 409 | `idempotency_in_progress` | 相同幂等键的请求处理中 |
+| 409 | `refresh_in_progress` | 已轮换的 refresh token 在宽限期内被并发重用；`Retry-After: 1`，应使用最新 Cookie 重试 |
 | 413 | `file_too_large` | 上传超限 |
 | 429 | `rate_limited` | 限流（带 `Retry-After`） |
 | 500 | `internal_error` | 未预期错误 |
@@ -1686,7 +1689,6 @@ paths:
 | 503 | `service_unavailable` | 熔断/降级 |
 | 503 | `rate_limit_unavailable` | 限流 Redis 不可用（login/sales_action；`details.retryable=true`，`Retry-After: 1`） |
 | 503 | `idempotency_unavailable` | 幂等 guard 的 Redis 不可用（带 `Idempotency-Key`；retryable，`Retry-After: 1`） |
-| 503 | `auth_unavailable` | 登录/刷新令牌 Redis 存储不可用（retryable，`Retry-After: 1`） |
 | 503 | `slot_unavailable` | 并发槽 Redis 不可用（research/copywriting/video 创建；retryable，`Retry-After: 1`） |
 | 503 | `action_store_unavailable` | 待确认动作 Redis 存储不可用（plan/confirm/cancel；retryable，`Retry-After: 1`） |
 | 503 | `cancellation_unavailable` | 取消信号 Redis 不可用（视频远程取消；retryable，`Retry-After: 1`） |
@@ -1949,7 +1951,7 @@ sequenceDiagram
 
 > 完整分配与预留规则见 `docs/端口分配.md`。新增三方组件前先登记端口。
 
-> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见。v1.30 提供可选 NATS JetStream 事件总线（`STONE_EVENT_BUS_BACKEND=nats`），多 worker 必须显式启用并启动 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放，v1.27 支持按 intent 的 Redis 共享熔断，v1.28 支持有界 shutdown，v1.29 让启动/周期回收通过 PostgreSQL advisory lock 单 worker 执行，v1.30 支持 NATS 事件总线，v1.32 支持 aggregate 聚合流跨 worker 回放，v1.33 支持独立视频/生成任务的跨 worker 取消，v1.42 支持编排 step 级 fencing，v1.44 支持 Redis Sentinel 自动选主（应用无需重启）；多 worker 压测与执行恢复仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
+> **多 worker 注意**：M0 默认单 worker；若开多 worker，进程内事件总线只在单进程内可见。v1.30 提供可选 NATS JetStream 事件总线（`STONE_EVENT_BUS_BACKEND=nats`），多 worker 必须显式启用并启动 NATS。v1.23 已为任务表加入 owner/lease 与终态 fencing，启动/周期回收不会再误杀活跃租约；v1.24 支持编排跨 worker 取消，v1.25 支持并发槽租约，v1.26 支持 research/copywriting 的 SSE token 跨 worker 回放，v1.27 支持按 intent 的 Redis 共享熔断，v1.28 支持有界 shutdown，v1.29 让启动/周期回收通过 PostgreSQL advisory lock 单 worker 执行，v1.30 支持 NATS 事件总线，v1.32 支持 aggregate 聚合流跨 worker 回放，v1.33 支持独立视频/生成任务的跨 worker 取消，v1.42 支持编排 step 级 fencing，v1.44 支持 Redis Sentinel 自动选主（应用无需重启），v1.45 将 refresh token 迁到 PostgreSQL（刷新不再依赖 Redis）；多 worker 压测与执行恢复仍未完成，完整多 worker 见 `docs/风险与已知问题.md`。
 
 ---
 
@@ -2106,10 +2108,11 @@ stone-agent/
 2.30 **v1.42 orchestration_step 级 fencing ✅ 已完成（2026-12-09）**：迁移 `0011_orchestration_step_owner` 给 `orchestration_step` 增加 `owner_id`（`String(128)`，nullable），并按 `run_id` 从 `orchestration_run.owner_id` 回填；`_create_steps` 创建 collect/video step 时写入 `settings.instance_id`（`allow_system_fields=True`）。`OrchestrationRunner._set_step` 的全部进度/终态写入带 `expected={"owner_id": 实例, "status": ("queued","running")}`，与 run/task 共用 `_lease_expected()`；step 不单独持有 lease/heartbeat，liveness 跟随 run。远端取消 `_mark_cancelled` 与创建失败清理 `_cleanup_failed_creation` 的 step 写入补 `status IN ('queued','running')` 条件，并在步骤先完成时捕获 `LeaseLost` 跳过，避免覆盖已完成 step。验证：全仓 pytest **574 passed, 4 skipped**（新增 4 个 fencing 单测 + 1 个集成用例：owner 落库、错误 owner/终态 step 条件更新 0 行且行不变、取消竞态不抛错）；ruff check/format、mypy 177、import-linter 2 kept、alembic check、OpenAPI 契约全绿；dev/test 库已迁移 0011。真实服务冒烟（9560，真实 DB/Redis + mock LLM + 真实 ffmpeg，`imageSource=generate`）：编排 completed（约 4s，成片 `outputMaterialId` 写入），两个 step 均 `owner_id=smoke-v142`；终态后同 owner + active 条件更新 0 行、错误 owner 条件更新 0 行，行内容保持 completed/100。无 API 路由/OpenAPI/前端变化。未覆盖：执行级接管时的 step owner 转移（编排 run 当前不迁移）、通用 management/data 路由写入审计。
 2.31 **v1.43 Prometheus/Alertmanager 本地部署与通知路由验证 ✅ 已完成（2026-12-09）**：使用官方 Windows amd64 二进制（Prometheus 3.16.0、Alertmanager 0.35.1）在临时目录真实部署，不改 compose/产品代码。新增 `infra/prometheus/alertmanager.example.yml`（Webhook receiver、critical 子路由、`StoneWorkerDown` 抑制规则）；`prometheus.example.yml` 增加指向 9573 的 `alerting` 块；`docs/端口分配.md` 登记 Alertmanager 9573、Prometheus 9570 本地验证状态。验证：`promtool check rules` **27 条 SUCCESS**、`promtool check config` 与 `amtool check-config` SUCCESS；真实后端 target `up`、故意不可达 target `down`，四组规则全部 `health=ok`；`StoneWorkerDown` 经 2m `for` 从 pending→firing，Alertmanager 收到 active，Webhook 收到 `status=firing` POST（severity/component/instance/annotations 完整）；在死端口恢复空 `/metrics` 后收到 `status=resolved`（`send_resolved: true`），两端告警清空。未覆盖：生产部署与真实邮件/Slack/PagerDuty 渠道、Alertmanager HA/集群、静默与真实抑制演练、Grafana、`promtool test rules`、反代/TLS。
 2.32 **v1.44 Redis Sentinel 自动选主接入与故障转移验证 ✅ 已完成（2026-12-09）**：新增 `app/common/redis_client.py` 与配置 `STONE_REDIS_SENTINEL_URLS`/`_MASTER`/`_PASSWORD`/`_DB`；Sentinel 模式通过 `Sentinel.master_for()` 返回普通 `redis.asyncio.Redis`（`SentinelConnectionPool` 在每次新连接前发现 master），业务代码与 WATCH/MULTI、Lua、Streams、槽位/租约语义不变；关闭时依次关闭 Sentinel 与客户端。新增 `docs/Redis高可用.md`（配置、故障语义、部署清单、Cluster 评估）。验证：6 进程（master 6380 + replica 6381/6382 + sentinel 26379-26381，quorum 2、down-after 2s）真实演练；`/ready` 全绿，登录/refresh/research 200，`rt/rl/task/instance` 键同步到 replica；杀 master 后 Sentinel 提升 6381、6382 改复制 6381，应用**无需重启** `/ready`、`/auth/me`、`/auth/refresh`、research 全部 200；原 master 重启后自动成为 6381 的 replica（link up）。Redis Cluster 因刷新令牌轮换等跨 key `WATCH/MULTI` 需要 hash tag 重设计而**不采用**。单测：直接模式仍为普通 `ConnectionPool`、Sentinel 模式为 `SentinelConnectionPool` 且 master/db/超时透传、地址校验。未覆盖：跨主机/网络分区、Sentinel 自身故障与脑裂、ACL/TLS、持久化/RPO、Cluster。
+2.33 **v1.45 refresh token 落库、token family 与刷新限流 ✅ 已完成（2026-12-09）**：迁移 `0012_refresh_tokens` 新建 `refresh_token` 表（`jti` = 原始 token 的 SHA-256 主键、`family_id`、`expires_at`、`rotated_at`/`replaced_by`、`revoked_at`/`revoked_reason`、ip/user_agent）。登录在业务事务内写入首个 token；refresh 用 `SELECT ... FOR UPDATE` 锁行，撤销/过期/禁用校验后轮换，新 token 沿用 `family_id`；已轮换 token 在 `STONE_REFRESH_REUSE_GRACE_SECONDS`（默认 10s）内重用返回 409 `refresh_in_progress`，窗口外撤销整个 family、返回 401 `refresh_token_reused` 并记 `stone_refresh_token_reuse_total`。logout 只撤销当前 family，改密撤销该用户全部 family，禁用账号撤销 family；过期/撤销行由 `purge_expired_refresh_tokens` 保留 7 天后清理。`/auth/refresh` 增加按 IP 限流（fail-open），新增 `stone_refresh_token_rotations_total` 与 `StoneRefreshTokenReuse` 告警（规则 27→28，`promtool check rules` 复跑 28 条 SUCCESS，`amtool check-config` 通过）。验证：全仓 pytest **583 passed, 4 skipped**；ruff check/format、mypy、import-linter、alembic check、OpenAPI 契约全绿；真实隔离 Redis 9577 冒烟：登录落库、refresh 轮换、旧 token 重放（grace=0）401 且新旧 token 均失效、DB 两行 `revoked_reason=reuse`、logout 只撤销本 family；停止 Redis 后 refresh 仍 200，而 `/ready` 503、login 503 `rate_limit_unavailable`；指标 `stone_refresh_token_rotations_total=3`、`stone_refresh_token_reuse_total=1`、`stone_rate_limit_fail_open_total{scope="refresh"}=1`。未覆盖：access token 即时撤销、跨设备会话管理界面、PostgreSQL 复制 RPO。
 
 3. **M2 ⏳ 部分开始**：research 深研图已引入 LangGraph；Prometheus 指标与告警规则已提供，Redis 主从手动演练已完成；跨 Agent LangGraph 编排、OpenTelemetry 可观测栈、真实告警部署/通知、Cluster/Sentinel 自动切换与多实例水平扩展仍后置。
 
-> 当前下一步：部署 Prometheus/Alertmanager 到生产环境并接入真实通知渠道（本地 Webhook 链路已验证）；生产 Redis Sentinel 拓扑（3+ Sentinel 跨主机、网络分区/脑裂演练）与按需评估 LangGraph checkpoint/跨 Agent 图；Redis 强依赖剩余项（refresh token 落库 + token family、F9 DB 唯一约束、refresh 端点限流）。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
+> 当前下一步：部署 Prometheus/Alertmanager 到生产环境并接入真实通知渠道（本地 Webhook 链路已验证）；生产 Redis Sentinel 拓扑（3+ Sentinel 跨主机、网络分区/脑裂演练）与按需评估 LangGraph checkpoint/跨 Agent 图；Redis 剩余项仅剩 F9 幂等 DB 唯一约束（refresh token 落库、token family 与刷新端点限流已在 v1.45 完成）。真实 Redis / NATS 与真实 ffmpeg 冒烟见 §21 验收记录。
 
 **第二期（视频剪辑 Agent 增强）**
 4. **M3**：视频增强（脚本→配音 TTS ✅ v1.18 → 字幕时间戳/AI 分镜 ✅ v1.19 → 素材语义挑选 ✅ v1.20 → Pillow 数据卡片 ✅ v1.21）。
@@ -2494,4 +2497,4 @@ stone-agent/
 
 ---
 
-*本文档为整合版架构与详细设计稿（v1.44）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图、Prometheus 指标与多 worker 压测、P1 可靠性指标与实例冲突检测、P2 网关/NATS/深研/搜索指标、全量 HTTP 与鉴权指标、Prometheus 告警规则、Redis 主从手动故障演练、限流降级与 service token 隔离、编排 step 级 fencing、Prometheus/Alertmanager 本地部署与 Webhook 路由验证、Redis Sentinel 自动选主与故障转移验证已实现并验收，下一步为生产监控部署与真实通知渠道、生产 Sentinel 拓扑与网络分区演练、按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`；告警规则见 `docs/告警规则.md`；Redis 演练见 `docs/Redis故障演练.md` 与 `docs/Redis高可用.md`。*
+*本文档为整合版架构与详细设计稿（v1.45）；M0/M1/Web UI、pgvector 统一检索/历史 RAG、全量网关 Pipeline、视频子 Agent、数据 → 视频编排、取消/重试、检索索引、素材库复用、NL 销售执行、多子流聚合、素材语义挑选、Pillow 数据卡片、搜索 Tool 与按用户缓存、任务所有权与租约、编排与独立视频/生成任务跨 worker 取消、并发槽租约、SSE 跨 worker token / aggregate 流回放、Redis 共享熔断、有界 shutdown、周期回收 advisory lock 互斥、NATS JetStream 事件总线、research 深度调研图、Prometheus 指标与多 worker 压测、P1 可靠性指标与实例冲突检测、P2 网关/NATS/深研/搜索指标、全量 HTTP 与鉴权指标、Prometheus 告警规则、Redis 主从手动故障演练、限流降级与 service token 隔离、编排 step 级 fencing、Prometheus/Alertmanager 本地部署与 Webhook 路由验证、Redis Sentinel 自动选主与故障转移验证、refresh token 落库与 token family 已实现并验收，下一步为生产监控部署与真实通知渠道、生产 Sentinel 拓扑与网络分区演练、按需评估 LangGraph checkpoint/跨 Agent 图。风险与已知问题见 `docs/风险与已知问题.md`；告警规则见 `docs/告警规则.md`；Redis 演练见 `docs/Redis故障演练.md` 与 `docs/Redis高可用.md`。*

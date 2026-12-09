@@ -11,8 +11,8 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级 + 编排 step 级 fencing 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.44）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.45）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**、**refresh token 落库 + token family 复用检测 + 刷新限流（v1.45）**。
 - **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/Sentinel 自动切换、F8 主从复制丢写与 F9 DB 唯一约束、refresh 端点限流/access token 撤销；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
@@ -1671,11 +1671,11 @@ redis-cli -p 9577 DEL "rl:auth:<user_id>"   # 恢复 200
 cd backend
 uv run pytest tests/unit/test_idempotency.py tests/unit/test_pending_actions.py \
   tests/unit/test_cancellation.py tests/unit/test_slots.py tests/unit/test_task_stream.py \
-  tests/unit/test_aggregate_stream_registry.py tests/integration/test_auth_degraded.py \
+  tests/unit/test_aggregate_stream_registry.py tests/integration/test_auth_refresh_tokens.py \
   tests/integration/test_redis_degraded.py tests/unit/test_metrics.py \
   tests/unit/test_prometheus_rules.py -q
-# 预期：全部通过；覆盖幂等 owner fencing/best-effort、刷新 WATCH/MULTI、槽位/待确认/取消 503、
-#       任务流 EXPIRE NX、告警 27 条
+# 预期：全部通过；覆盖幂等 owner fencing/best-effort、refresh token DB 轮换/复用、槽位/待确认/取消 503、
+#       任务流 EXPIRE NX、告警 28 条
 
 # 2. 隔离 Redis + app（真实 DB；mock LLM/search）
 #    STONE_REDIS_URL=redis://127.0.0.1:9577/0
@@ -1685,7 +1685,7 @@ uv run pytest tests/unit/test_idempotency.py tests/unit/test_pending_actions.py 
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9560/health    # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9560/ready     # 503，redis=false
 curl -s -H "Authorization: Bearer $JWT" http://127.0.0.1:9560/api/v1/auth/me   # 200
-curl -s -b cookies.txt -X POST http://127.0.0.1:9560/api/v1/auth/refresh       # 503 auth_unavailable
+curl -s -b cookies.txt -X POST http://127.0.0.1:9560/api/v1/auth/refresh       # 200（v1.45 起令牌在 DB，Redis 停机不影响刷新）
 curl -s -H "Authorization: Bearer $JWT" -H 'Idempotency-Key: k1' \
   -H 'Content-Type: application/json' -d '{"name":"x"}' \
   http://127.0.0.1:9560/api/v1/agents/sales/cards                              # 503 idempotency_unavailable
@@ -1700,15 +1700,15 @@ curl -s -o /dev/null -w '%{http_code}\n' -b cookies.txt -X POST \
 
 # 4. 指标
 curl -s http://127.0.0.1:9560/metrics | grep 'stone_redis_degraded_total'
-# 预期：idempotency/acquire、auth/refresh、slots/acquire、sales_action/consume 等计数增长
+# 预期：idempotency/acquire、slots/acquire、sales_action/consume 等计数增长；auth 不再有令牌 Redis 操作
 
-# 5. 快照恢复（验证 GET 失败不消费 refresh token）
+# 5. refresh token 已落库（v1.45）：Redis 停机时刷新仍可用
 redis-cli -p 9577 SAVE && redis-cli -p 9577 SHUTDOWN NOSAVE
-# 重启 9577（同 dir，加载 dump.rdb）后原 cookie refresh → 200
-# 正常 research 后检查所有 task:stream:* TTL > 0（v1.41 为 3600）
+curl -s -b cookies.txt -X POST http://127.0.0.1:9560/api/v1/auth/refresh       # 200
+# 重启 9577 后正常 research，检查所有 task:stream:* TTL > 0（v1.41 为 3600）
 ```
 
-- 边界：F8 主从异步复制丢写、F9 DB 唯一约束、logout/改密 best-effort 残留、refresh 端点限流、access token 撤销仍见风险文档。
+- 边界：F9 DB 唯一约束、access token 撤销仍见风险文档；F8 与 refresh 端点限流已在 v1.45 解决。
 - 清理：停止 app 与 9577；确认 6379 `PONG`、`DBSIZE` 不变、9560/9577 无监听。
 
 ### 2.45 编排 step 级 fencing（v1.42）
@@ -1749,7 +1749,7 @@ UPDATE orchestration_step SET progress=77
 ```bash
 # 1. 下载解压后先做静态校验
 promtool check rules infra/prometheus/rules/stone-alerts.yml
-# 预期：SUCCESS: 27 rules found
+# 预期：SUCCESS: 28 rules found
 promtool check config infra/prometheus/prometheus.example.yml
 amtool check-config infra/prometheus/alertmanager.example.yml
 # 预期：SUCCESS（规则文件、alerting 指向、Webhook receiver/子路由/抑制规则均可解析）
@@ -1810,6 +1810,62 @@ STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none STONE_VIDEO_TTS_PROVIDER=none
 
 - 语义：故障瞬间在途命令可能失败，应用不做命令级自动重试；多数路径按既有降级返回 503，后续请求自动连到新 master。RPO > 0（异步复制）。
 - 边界：跨主机/网络分区、Sentinel 自身故障/脑裂、ACL/TLS、持久化/RPO 未验证；Redis Cluster 未采用（见 `docs/Redis高可用.md`）。
+
+### 2.48 refresh token 落库、token family 与刷新限流（v1.45）
+
+> 前置：迁移 `0012_refresh_tokens` 已应用到 dev/test 库。真实冒烟使用隔离 Redis 9577，**不要关闭开发 Redis 6379**；Windows 下 Redis 配置用相对路径并在实验目录启动。
+
+```bash
+# 1. 聚焦门
+cd backend
+uv run pytest tests/integration/test_auth_refresh_tokens.py tests/unit/test_metrics.py \
+  tests/unit/test_prometheus_rules.py -q
+# 预期：refresh token 9 个用例全部通过（轮换/family、宽限期 409、宽限外撤销、logout 隔离、
+#       改密全撤销、禁用账号、Redis 停机仍刷新、限流、清理保留）
+
+# 2. 迁移与结构
+uv run alembic check                      # 无待生成变更
+uv run alembic upgrade head               # 0012_refresh_tokens
+# 检查 refresh_token 表：jti PK、family_id/expires_at 索引、revoked_reason CHECK
+
+# 3. 启动隔离 app（真实 DB + 9577 Redis；grace=0 便于验证重放）
+#    STONE_REDIS_URL=redis://127.0.0.1:9577/0
+#    STONE_REFRESH_REUSE_GRACE_SECONDS=0
+#    STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none
+
+# 4. 登录 -> 轮换 -> 重放
+curl -s -c cookies.txt -H 'Content-Type: application/json' \
+  -d '{"username":"<user>","password":"<password>"}' \
+  http://127.0.0.1:9560/api/v1/auth/login
+cp cookies.txt old.txt
+curl -s -b cookies.txt -c cookies.txt -X POST http://127.0.0.1:9560/api/v1/auth/refresh   # 200，新 cookie
+curl -s -b old.txt -X POST http://127.0.0.1:9560/api/v1/auth/refresh                      # 401 refresh_token_reused
+curl -s -b cookies.txt -X POST http://127.0.0.1:9560/api/v1/auth/refresh                  # 401（family 已撤销）
+# DB 预期：该 family 两行 revoked_reason='reuse'，旧行 rotated_at/replaced_by 已写入
+
+# 5. 宽限期并发刷新（grace=60 重启后）
+#    旧 cookie 立即重放 -> 409 refresh_in_progress + Retry-After: 1
+#    最新 cookie 仍可 200
+
+# 6. logout 只撤销当前 family
+#    同一账号登录两次（两个 family），带第一个 cookie logout -> 204
+#    第一个 refresh 401；第二个 refresh 200
+
+# 7. Redis 停机
+#    停止 9577 后：/ready 503（redis=false），/auth/refresh 200，
+#    login 503 rate_limit_unavailable；metrics 中
+#    stone_rate_limit_fail_open_total{scope="refresh",op="check"} >= 1
+
+# 8. 指标
+curl -s http://127.0.0.1:9560/metrics | grep -E 'stone_refresh_token_(rotations|reuse)_total'
+# 预期：rotations 随成功轮换增长，reuse=1（对应第 4 步重放）
+
+# 9. 清理
+#    停止 9560/9577，删除临时 cookie 与数据目录；redis-cli -p 6379 ping 应为 PONG
+```
+
+- 语义：宽限期内的 409 是并发刷新竞态的正常结果，客户端应使用最新 Cookie 重试；宽限外重放视为令牌泄露，整个 family 撤销，必须重新登录。
+- 边界：access token 仍不可即时撤销（最长 15 分钟）；无跨设备会话管理 UI；PostgreSQL 复制 RPO 由部署决定。
 
 ---
 
@@ -1936,9 +1992,10 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] P1 可靠性指标与实例冲突检测：心跳 duration/last_success、回收 `reason` 拆分、shutdown 指标、同 ID 冲突告警与 TTL 恢复（第 2.38 部分）通过
 - [ ] P2 可观测指标：网关请求/层级/流终态、熔断 gauge/拒绝/fail-open、限流拒绝、SSE 活跃数、NATS 发布/消费/重投、深研回退/轮数/查询数、搜索缓存与上游（第 2.39 部分）通过
 - [ ] 全量 HTTP 与鉴权指标：路由模板/状态码/响应建立耗时、JWT/API Key 结果与耗时、API Key 缓存命中/未命中/撤销（第 2.40 部分）通过
-- [ ] Prometheus 告警规则：27 条规则结构与指标/标签/枚举/类型校验、抓取示例一致性（第 2.41 部分）通过；未部署与阈值评估需明确记录
+- [ ] Prometheus 告警规则：28 条规则结构与指标/标签/枚举/类型校验、抓取示例一致性（第 2.41/2.46 部分）通过；未部署与阈值评估需明确记录
 - [ ] 限流降级与 service token 隔离：无 TTL 键修复、auth fail-open、login/sales_action 503、API Key 缓存 DB 回退、service token 403、内部路由 200（第 2.43 部分）通过
-- [ ] 剩余 Redis 强依赖降级：幂等 503/owner fencing、刷新 WATCH/MULTI、槽位/待确认/取消 503、任务流 EXPIRE NX、`stone_redis_degraded_total` 与 6379 未受影响（第 2.44 部分）通过
+- [ ] 剩余 Redis 强依赖降级：幂等 503/owner fencing、槽位/待确认/取消 503、任务流 EXPIRE NX、`stone_redis_degraded_total` 与 6379 未受影响（第 2.44 部分）通过
+- [ ] refresh token 落库与 token family：迁移 0012、轮换/宽限期 409/宽限外撤销 family、logout 隔离、改密全撤销、禁用账号、Redis 停机仍刷新、刷新限流、清理保留（第 2.48 部分）通过
 - [ ] Redis 主从故障演练：隔离主从、复制校验、`SHUTDOWN NOSAVE` 失败语义、`REPLICAOF NO ONE` 恢复、硬杀回放与 `lease_expired` 回收、端口清理与 6379 未受影响（第 2.42 部分）通过；F1/F6/F5 已记录
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过

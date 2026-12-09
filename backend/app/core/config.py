@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     jwt_issuer: str = "stone-agent"
     access_token_ttl_seconds: int = 900
     refresh_token_ttl_seconds: int = 604800
+    # Concurrent refresh requests can legitimately reuse a just-rotated token;
+    # within this window we return 409 instead of revoking the family.
+    refresh_reuse_grace_seconds: int = Field(default=10, ge=0)
     service_token_ttl_seconds: int = 300
     api_key_ttl_days: int = 7
 
@@ -80,6 +83,7 @@ class Settings(BaseSettings):
     rate_limit_auth_per_min: int = 60
     rate_limit_anon_per_min: int = 30
     rate_limit_login_per_min: int = 5
+    rate_limit_refresh_per_min: int = 30
     # 单次限流 Redis 操作上限；超时后 auth 限流 fail-open，login/sales_action 返回 503
     rate_limit_redis_timeout_seconds: float = Field(default=0.5, gt=0)
     # API Key 缓存读写上限；超时按缓存不可用回退数据库，不阻塞鉴权

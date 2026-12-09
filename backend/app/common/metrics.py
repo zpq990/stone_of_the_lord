@@ -299,6 +299,18 @@ AUTH_API_KEY_CACHE = Counter(
     ["result"],
     registry=REGISTRY,
 )
+# Refresh-token families (auth/service.py). Rotation is normal; reuse outside
+# the grace window revokes the whole family and is a security signal.
+REFRESH_TOKEN_ROTATIONS = Counter(
+    "stone_refresh_token_rotations_total",
+    "Successful refresh-token rotations.",
+    registry=REGISTRY,
+)
+REFRESH_TOKEN_REUSE = Counter(
+    "stone_refresh_token_reuse_total",
+    "Refresh tokens replayed after rotation outside the grace window; family revoked.",
+    registry=REGISTRY,
+)
 
 # SSE connections (common/sse.py). Counts HTTP consumers only; detached
 # aggregate producers are not connections.
