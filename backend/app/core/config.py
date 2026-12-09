@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     # within this window we return 409 instead of revoking the family.
     refresh_reuse_grace_seconds: int = Field(default=10, ge=0)
     service_token_ttl_seconds: int = 300
+    # Compatibility window: service-token introspection also reports admin:*.
+    # New consumers should use service:internal and token_type=service; set
+    # this to false (and remove the flag next release) once consumers migrate.
+    service_token_legacy_admin_scope: bool = True
     api_key_ttl_days: int = 7
 
     cors_origins: str = "http://127.0.0.1:3000"

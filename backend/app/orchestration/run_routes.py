@@ -48,7 +48,12 @@ async def create_orchestration_run(
     service: OrchestrationServiceDep,
     guard: GuardDep,
 ) -> OrchestrationRunCreated:
-    created = await service.create_run(principal, payload, get_trace_id(request))
+    created = await service.create_run(
+        principal,
+        payload,
+        get_trace_id(request),
+        idempotency_key=guard.storage_key,
+    )
     await guard.complete(202, created.model_dump(by_alias=True, mode="json"))
     return created
 

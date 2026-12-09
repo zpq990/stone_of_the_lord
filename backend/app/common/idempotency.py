@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -54,9 +55,13 @@ class IdempotencyGuard:
         user_id: UUID,
         key: str | None,
         *,
+        scope: str = "",
         timeout_seconds: float | None = None,
     ) -> None:
         self._redis = redis
+        self._user_id = user_id
+        self._raw_key = key
+        self._scope = scope
         self._key = f"idem:{user_id}:{key}" if key else None
         self._enabled = bool(key)
         self._timeout_seconds = timeout_seconds
@@ -66,6 +71,20 @@ class IdempotencyGuard:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def storage_key(self) -> str | None:
+        """Stable, globally unique key for database-level deduplication.
+
+        Redis keys are scoped by user only, so the same client key used on two
+        different routes intentionally replays the first response. Persisted
+        task rows need a stricter identity: include user and route scope, and
+        hash it to fit the 64-char column without leaking the raw header.
+        """
+        if not self._enabled or self._raw_key is None:
+            return None
+        material = f"{self._user_id}:{self._scope}:{self._raw_key}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     async def _call(self, op: str, awaitable: Awaitable[T]) -> T:
         try:
@@ -192,10 +211,13 @@ async def idempotency_guard(
     redis: Redis = Depends(get_redis),
     settings: Settings = Depends(get_settings_dep),
 ) -> AsyncIterator[IdempotencyGuard]:
+    route = request.scope.get("route")
+    scope = str(getattr(route, "path", None) or request.url.path)
     guard = IdempotencyGuard(
         redis,
         principal.user_id,
         request.headers.get("Idempotency-Key"),
+        scope=scope,
         timeout_seconds=settings.redis_operation_timeout_seconds,
     )
     await guard.acquire()

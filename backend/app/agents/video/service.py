@@ -9,6 +9,8 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError
+
 from app.agents.video.materials import filter_candidates
 from app.agents.video.runner import CANCELLED_MESSAGE, VideoJobRunner
 from app.agents.video.schemas import (
@@ -64,7 +66,12 @@ class VideoService:
         *,
         data_context: str | None = None,
         card_data: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> VideoJobCreated:
+        if idempotency_key:
+            existing = await self._existing_job(principal, idempotency_key)
+            if existing is not None:
+                return existing
         if not self.settings.video_enabled:
             raise ServiceUnavailable("Video agent is disabled")
         model = self.runner.resolve_model(request.model)
@@ -77,25 +84,81 @@ class VideoService:
         self.validate_options(request)
         self.validate_image_source(request, card_data=card_data)
         inputs = await self.resolve_inputs(principal, request)
-        task, job = await self.runner.submit(
-            principal,
-            brief=request.brief,
-            inputs=inputs,
-            model=model,
-            trace_id=trace_id,
-            data_context=data_context,
-            subtitles=request.subtitles,
-            tts=request.tts,
-            storyboard=request.storyboard,
-            image_source=request.image_source,
-            card_data=card_data,
-        )
+        try:
+            task, job = await self.runner.submit(
+                principal,
+                brief=request.brief,
+                inputs=inputs,
+                model=model,
+                trace_id=trace_id,
+                data_context=data_context,
+                subtitles=request.subtitles,
+                tts=request.tts,
+                storyboard=request.storyboard,
+                image_source=request.image_source,
+                card_data=card_data,
+                idempotency_key=idempotency_key,
+            )
+        except IntegrityError:
+            existing = await self._existing_job(principal, idempotency_key)
+            if existing is None:
+                raise
+            return existing
         task_id = UUID(str(task["id"]))
         job_id = UUID(str(job["id"]))
         return VideoJobCreated(
             job_id=job_id,
             task_id=task_id,
             status="queued",
+            status_url=f"/api/v1/tasks/{task_id}",
+            stream_url=f"/api/v1/stream/{task_id}",
+            job_url=f"/api/v1/agents/video/jobs/{job_id}",
+        )
+
+    async def _existing_job(
+        self, principal: Principal, idempotency_key: str | None
+    ) -> VideoJobCreated | None:
+        """Reuse the task/job created by an earlier request with the same key.
+
+        Checked before creating and again after a duplicate-insert
+        IntegrityError, so a lost Redis record never starts a second job.
+        """
+        if not idempotency_key:
+            return None
+        tasks = await self.data_layer.list(
+            "agent_task",
+            principal.tenant_id,
+            principal.user_id,
+            PageParams(limit=1),
+            FilterSet(equals={"idempotency_key": idempotency_key}),
+        )
+        if not tasks.items:
+            return None
+        task_id = UUID(str(tasks.items[0]["id"]))
+        jobs = await self.data_layer.list(
+            "video_task",
+            principal.tenant_id,
+            principal.user_id,
+            PageParams(limit=1),
+            FilterSet(equals={"agent_task_id": task_id}),
+        )
+        if not jobs.items:
+            raise Conflict(
+                "Idempotent video job is still being created",
+                code="idempotency_in_progress",
+                details={"retryable": True},
+                headers={"Retry-After": "1"},
+            )
+        job = jobs.items[0]
+        job_id = UUID(str(job["id"]))
+        logger.warning(
+            "idempotency record lost; reusing existing video job",
+            extra={"task_id": str(task_id), "job_id": str(job_id)},
+        )
+        return VideoJobCreated(
+            job_id=job_id,
+            task_id=task_id,
+            status=str(job.get("status") or "queued"),
             status_url=f"/api/v1/tasks/{task_id}",
             stream_url=f"/api/v1/stream/{task_id}",
             job_url=f"/api/v1/agents/video/jobs/{job_id}",

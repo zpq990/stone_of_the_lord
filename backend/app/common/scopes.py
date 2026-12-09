@@ -11,6 +11,9 @@ COPYWRITING_RW = "copywriting:rw"
 VIDEO_RW = "video:rw"
 DATA_READ = "data:read"
 ADMIN_ALL = "admin:*"
+# Service tokens are only accepted by /internal/** routes; they are not
+# administrators and must not be granted user-facing scopes.
+SERVICE_INTERNAL = "service:internal"
 
 USER_JWT_SCOPES: tuple[str, ...] = (
     ACCOUNT_RW,

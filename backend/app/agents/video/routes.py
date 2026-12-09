@@ -51,7 +51,12 @@ async def create_video_job(
     service: VideoServiceDep,
     guard: GuardDep,
 ) -> VideoJobCreated:
-    created = await service.create_job(principal, payload, get_trace_id(request))
+    created = await service.create_job(
+        principal,
+        payload,
+        get_trace_id(request),
+        idempotency_key=guard.storage_key,
+    )
     await guard.complete(202, created.model_dump(by_alias=True, mode="json"))
     return created
 

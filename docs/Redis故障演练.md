@@ -239,6 +239,8 @@ stone_task_lease_heartbeat_last_success_timestamp_seconds 1796716565（持续增
 
 **v1.40 状态（用户路由已修复）**：`get_principal` 在验签后、限流前中央拒绝 service JWT，返回 403 `{code:"insufficient_scope", details:{"reason":"service_principal"}}`；video/orchestration/sales-actions/pipeline 中不可达的重复检查已删除。`/internal/**` 继续使用 `require_service_jwt`，内部 introspect/data/retrieval 不受影响。service principal 仍保留 `admin:*`，scope 语义清理列为后续项。
 
+**v1.47 状态（scope 语义已清理）**：service JWT claims 改为 `scopes=["service:internal"]`；introspect 兼容期默认返回 `["service:internal","admin:*"]`，`STONE_SERVICE_TOKEN_LEGACY_ADMIN_SCOPE=false` 时只返回新 scope。`/internal/**` 仍只校验 `token_type=service`；兼容期结束后移除 `admin:*`。
+
 ### F6（P0，正确性）限流 `INCR + EXPIRE` 非原子
 
 `check_rate_limit` 先 `INCR`，仅当返回 1 时 `EXPIRE`。若故障/切换发生在两步之间，会留下**无 TTL 的计数键**，窗口后永久 429。演练用 `SET rl:auth:{user} 601`（TTL=-1）复现：请求 429、`Retry-After: 1`，`DEL` 后恢复。  
@@ -268,6 +270,8 @@ stone_task_lease_heartbeat_last_success_timestamp_seconds 1796716565（持续增
 **本轮未触发**；建议把幂等完成与业务终态绑定到数据库唯一约束/事务，Redis 只做加速。
 
 **v1.41 状态（已降级，未接 DB 约束）**：acquire 失败返回 503 `idempotency_unavailable`；complete/abort 改为 best-effort + 超时 + owner fencing，业务已成功不会再被缓存写失败变成 500；损坏状态 409 而非 500。`agent_task.idempotency_key` 唯一约束仍未接线，30s 锁过期后的重复执行风险写入风险文档。
+
+**v1.46 状态（已接线）**：video/orchestration 创建 `agent_task` 时写入 `sha256(user_id:route:Idempotency-Key)`；重复请求先按该键复用已有任务，并发竞态由唯一约束拒绝插入并回查原任务。Redis 完成标记丢失且锁过期后不再重复创建任务或二次执行。sales 写操作仍只依赖 Redis。
 
 **v1.41 其他强依赖**：登录/刷新令牌 Redis 失败统一 503 `auth_unavailable`；logout/改密撤销 best-effort；视频远程取消 503 `cancellation_unavailable`；并发槽 503 `slot_unavailable`；待确认动作 503 `action_store_unavailable`。新增 `stone_redis_degraded_total{component,op}` 与 `StoneRedisDegraded` 告警。
 
@@ -338,10 +342,10 @@ Redis 全挂 6 分钟内，A 的任务心跳 `last_success` 持续增长；B 启
 |---|---|---|
 | P0 | F1 限流 fail-open/降级 | **v1.40 部分修复**：auth fail-open；login/sales_action 503；**v1.41 已覆盖槽位/待确认动作/幂等/刷新令牌/取消等其余请求路径** |
 | P0 | F6 限流原子化 | **v1.40 已修复**：`INCR + EXPIRE NX + TTL` 事务管道，旧无 TTL 键自动修复 |
-| P1 | F5 service token 隔离 | **v1.40 已修复用户路由**：`get_principal` 中央拒绝；`admin:*` scope 清理待后续 |
+| P1 | F5 service token 隔离 | **v1.40 已修复用户路由**：`get_principal` 中央拒绝；**v1.47 已清理 scope 语义**：claims 使用 `service:internal`，兼容期 introspect 双 scope |
 | P1 | F2 API Key 缓存错误回退 | **v1.40 已修复**：读失败回退 DB，写/删除 best-effort |
 | P1 | F7 流键原子化 | **v1.41 已修复**：`XADD + EXPIRE NX` 事务；aggregate registry 写事务化 |
-| P1 | F8 刷新轮换原子化 | **v1.41 本地已修复**：WATCH/MULTI 原子轮换；主从异步复制丢写仍残留 |
-| P1 | F9 幂等落库约束 | **v1.41 已降级**：503 + best-effort + owner fencing；DB 唯一约束兜底仍待后续 |
+| P1 | F8 刷新轮换原子化 | **v1.45 已解决**：refresh token 迁到 PostgreSQL，轮换/复用检测/撤销走单库事务；主从复制不再影响会话 |
+| P1 | F9 幂等落库约束 | **v1.46 已解决**：video/orchestration 的 `agent_task` 写入幂等键哈希，DB 唯一约束兜底；sales 写操作仍只依赖 Redis |
 | 后续 | Sentinel/Cluster 自动切换 | 6 节点、客户端拓扑刷新、RTO/RPO 重新测量 |
 | 后续 | 滚动升级宽限期/时钟偏差 | 见风险文档 §3 |

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.agents.generation import video_slot_key
 from app.agents.video.cards import resolve_font_path
@@ -61,6 +62,7 @@ async def _create_job(
     subtitles: bool | None = None,
     tts: bool | None = None,
     storyboard: bool | None = None,
+    idempotency_key: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {"brief": brief, "imageMaterialIds": image_ids}
     if audio_id is not None:
@@ -73,6 +75,9 @@ async def _create_job(
         payload["tts"] = tts
     if storyboard is not None:
         payload["storyboard"] = storyboard
+    headers = dict(headers)
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
     return await env.client.post("/api/v1/agents/video/jobs", headers=headers, json=payload)
 
 
@@ -778,6 +783,7 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
         storyboard=False,
         image_source="library",
         card_data=None,
+        idempotency_key=None,
     ):
         from uuid import UUID
 
@@ -985,3 +991,67 @@ async def test_video_job_generates_data_cards(env, create_user):
     assert spec.image_durations == (3.0, 3.0, 3.0)
     assert spec.duration == 9.0
     assert all(path.name.startswith("card_") for path in spec.images)
+
+
+async def test_video_duplicate_key_reuses_task_after_redis_record_lost(
+    env, create_user, login
+) -> None:
+    user = await create_user("video_idem")
+    headers = _headers(await login("video_idem"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    key = "video-dup-1"
+
+    first = await _create_job(env, headers, image_ids=[image], idempotency_key=key)
+    assert first.status_code == 202, first.text
+    body = first.json()
+    await _wait(env)
+
+    # Simulate a lost completion marker: the lock/response record is gone, so
+    # the retry passes the Redis guard and must be stopped by the DB constraint.
+    await env.app.state.redis.delete(f"idem:{user.id}:{key}")
+    replay = await _create_job(env, headers, image_ids=[image], idempotency_key=key)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["jobId"] == body["jobId"]
+    assert replay.json()["taskId"] == body["taskId"]
+
+    async with env.session_factory() as session:
+        tasks = (
+            (await session.execute(select(AgentTask).where(AgentTask.user_id == user.id)))
+            .scalars()
+            .all()
+        )
+    assert len(tasks) == 1
+    assert tasks[0].type == "video"
+    assert tasks[0].idempotency_key is not None
+    assert len(tasks[0].idempotency_key) == 64
+
+
+async def test_agent_task_idempotency_key_is_unique(env, create_user) -> None:
+    user = await create_user("idem_unique")
+    key = "a" * 64
+    async with env.session_factory() as session:
+        session.add(
+            AgentTask(
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                type="video",
+                input={},
+                status="queued",
+                idempotency_key=key,
+            )
+        )
+        await session.commit()
+
+    async with env.session_factory() as session:
+        session.add(
+            AgentTask(
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                type="video",
+                input={},
+                status="queued",
+                idempotency_key=key,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.commit()

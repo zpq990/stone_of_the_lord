@@ -34,7 +34,7 @@ STONE_REDIS_OPERATION_TIMEOUT_SECONDS=0.5
 
 - **自动恢复**：master 死亡后，Sentinel 按 `down-after-milliseconds` 判定客观下线，达到 quorum 后选举并提升一个 replica；应用下一次建立连接时发现新 master，无需重启。
 - **在途命令可能失败**：故障瞬间正在执行的命令可能得到 `ConnectionError`；应用不做命令级自动重试（重试 INCR/XADD 等非幂等命令会重复计数/重复写帧）。多数路径已按 v1.40/v1.41 降级为 503（`rate_limit_unavailable`/`slot_unavailable`/`cancellation_unavailable` 等），JWT-only 接口与 v1.45 的 refresh 继续可用；客户端在后续请求自动恢复。
-- **RPO > 0**：复制是异步的，master 崩溃时未复制的写入会丢失；需要强一致的关键写（幂等完成、任务流帧、槽位/实例状态）应结合业务重试、幂等键或数据库兜底，而不是依赖 Redis 持久化。refresh token 自 v1.45 起不在 Redis，会话轮换不受此影响。
+- **RPO > 0**：复制是异步的，master 崩溃时未复制的写入会丢失；需要强一致的关键写（幂等完成、任务流帧、槽位/实例状态）应结合业务重试、幂等键或数据库兜底，而不是依赖 Redis 持久化。refresh token 自 v1.45 起不在 Redis，会话轮换不受此影响；video/orchestration 的 `agent_task` 幂等键自 v1.46 起有数据库唯一约束兜底。
 - **Sentinel 自身需要 quorum**：建议至少 3 个 Sentinel 分布在不同主机，`quorum` 取多数；单机 3 进程只能验证流程，不能抵御主机故障。
 - **不做读写分离**：应用只连 master，replica 仅用于故障转移。
 - **/ready 语义**：Redis 检查通过 Sentinel 发现并 PING master；Sentinel 全部不可达或 master 不存在时返回 503，`checks.redis=false`。

@@ -49,6 +49,8 @@ from app.common.ids import zero_uuid
 from app.common.pagination import PageParams, decode_cursor, encode_cursor
 from app.common.principal import Principal
 from app.common.scopes import (
+    ADMIN_ALL,
+    SERVICE_INTERNAL,
     grantable_scopes_for_role,
     jwt_scopes_for_role,
 )
@@ -586,11 +588,15 @@ class AuthService:
         claims = decoded.claims
         token_type = decoded.token_type
         if token_type == SERVICE_TOKEN_TYPE:
+            scopes: tuple[str, ...] = (SERVICE_INTERNAL,)
+            if self.settings.service_token_legacy_admin_scope:
+                # Compatibility: older consumers may still look for admin:*.
+                scopes = (SERVICE_INTERNAL, ADMIN_ALL)
             principal = Principal(
                 user_id=zero_uuid(),
                 tenant_id=zero_uuid(),
                 role="service",
-                scopes=("admin:*",),
+                scopes=scopes,
                 token_type="service",
                 subject=decoded.subject,
             )

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
+
+from sqlalchemy.exc import IntegrityError
 
 from app.agents.video.schemas import CardPlanOut, ImageSelectionOut, VideoJobCreate
 from app.agents.video.service import VideoService
@@ -38,6 +41,8 @@ _DEFAULT_STAGE = "collecting"
 _CANCEL_TIMEOUT_SECONDS = 10.0
 _CANCEL_MESSAGE = "Orchestration cancelled by user"
 
+logger = logging.getLogger(__name__)
+
 
 class OrchestrationService:
     def __init__(
@@ -58,7 +63,13 @@ class OrchestrationService:
         principal: Principal,
         request: OrchestrationRunCreate,
         trace_id: str | None,
+        *,
+        idempotency_key: str | None = None,
     ) -> OrchestrationRunCreated:
+        if idempotency_key:
+            existing = await self._existing_run(principal, idempotency_key)
+            if existing is not None:
+                return existing
         _validate_selection(request)
         if not self.settings.video_enabled:
             raise ServiceUnavailable("Video agent is disabled")
@@ -127,6 +138,7 @@ class OrchestrationService:
                     "input": input_payload,
                     "status": "queued",
                     "trace_id": trace_id,
+                    "idempotency_key": idempotency_key,
                     **lease,
                 },
                 trace_id=trace_id,
@@ -168,6 +180,12 @@ class OrchestrationService:
             await self._create_steps(
                 principal, run_id, len(request.customer_card_ids), len(snapshot["visits"]), trace_id
             )
+        except IntegrityError:
+            await self._cleanup_failed_creation(principal, task, run, trace_id)
+            existing = await self._existing_run(principal, idempotency_key)
+            if existing is None:
+                raise
+            return existing
         except Exception:
             await self._cleanup_failed_creation(principal, task, run, trace_id)
             raise
@@ -185,6 +203,55 @@ class OrchestrationService:
             run_id=run_id,
             task_id=task_id,
             status="queued",
+            status_url=f"/api/v1/tasks/{task_id}",
+            stream_url=f"/api/v1/stream/{task_id}",
+            run_url=f"/api/v1/agents/orchestration/runs/{run_id}",
+        )
+
+    async def _existing_run(
+        self, principal: Principal, idempotency_key: str | None
+    ) -> OrchestrationRunCreated | None:
+        """Reuse the run created by an earlier request with the same key.
+
+        Checked before creating and again after a duplicate-insert
+        IntegrityError, so a lost Redis record never starts a second run.
+        """
+        if not idempotency_key:
+            return None
+        tasks = await self.data_layer.list(
+            "agent_task",
+            principal.tenant_id,
+            principal.user_id,
+            PageParams(limit=1),
+            FilterSet(equals={"idempotency_key": idempotency_key}),
+        )
+        if not tasks.items:
+            return None
+        task_id = UUID(str(tasks.items[0]["id"]))
+        runs = await self.data_layer.list(
+            "orchestration_run",
+            principal.tenant_id,
+            principal.user_id,
+            PageParams(limit=1),
+            FilterSet(equals={"agent_task_id": task_id}),
+        )
+        if not runs.items:
+            raise Conflict(
+                "Idempotent orchestration run is still being created",
+                code="idempotency_in_progress",
+                details={"retryable": True},
+                headers={"Retry-After": "1"},
+            )
+        run = runs.items[0]
+        run_id = UUID(str(run["id"]))
+        logger.warning(
+            "idempotency record lost; reusing existing orchestration run",
+            extra={"task_id": str(task_id), "run_id": str(run_id)},
+        )
+        return OrchestrationRunCreated(
+            run_id=run_id,
+            task_id=task_id,
+            status=str(run.get("status") or "queued"),
             status_url=f"/api/v1/tasks/{task_id}",
             stream_url=f"/api/v1/stream/{task_id}",
             run_url=f"/api/v1/agents/orchestration/runs/{run_id}",

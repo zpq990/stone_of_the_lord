@@ -137,3 +137,23 @@ async def test_origin_validation_for_cookie_endpoints(env, create_user):
     # Missing Origin (CLI/tests) is allowed.
     refresh = await env.client.post("/api/v1/auth/refresh")
     assert refresh.status_code == 200, refresh.text
+
+
+async def test_service_token_scopes_have_compatibility_window(env, monkeypatch) -> None:
+    token, _ = await env.app.state.auth_service.issue_service_token("svc")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = await env.client.post(
+        "/internal/auth/introspect", headers=headers, json={"token": token}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["tokenType"] == "service"
+    assert body["scopes"] == ["service:internal", "admin:*"]
+
+    monkeypatch.setattr(env.app.state.settings, "service_token_legacy_admin_scope", False)
+    response = await env.client.post(
+        "/internal/auth/introspect", headers=headers, json={"token": token}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["scopes"] == ["service:internal"]

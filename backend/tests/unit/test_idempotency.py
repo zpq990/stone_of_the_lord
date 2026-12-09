@@ -178,3 +178,20 @@ async def test_owner_mismatch_does_not_overwrite_or_delete() -> None:
 
     await guard.abort()
     assert await redis.exists(_key(user_id)) == 1
+
+
+def test_storage_key_is_scoped_and_hashed() -> None:
+    user = uuid4()
+    redis = _ExplodingRedis()
+    first = IdempotencyGuard(redis, user, "k", scope="/api/v1/a")  # type: ignore[arg-type]
+    same = IdempotencyGuard(redis, user, "k", scope="/api/v1/a")  # type: ignore[arg-type]
+    other_route = IdempotencyGuard(redis, user, "k", scope="/api/v1/b")  # type: ignore[arg-type]
+    other_user = IdempotencyGuard(redis, uuid4(), "k", scope="/api/v1/a")  # type: ignore[arg-type]
+    disabled = IdempotencyGuard(redis, user, None, scope="/api/v1/a")  # type: ignore[arg-type]
+
+    assert first.storage_key == same.storage_key
+    assert first.storage_key != other_route.storage_key
+    assert first.storage_key != other_user.storage_key
+    assert first.storage_key is not None
+    assert len(first.storage_key) == 64
+    assert disabled.storage_key is None

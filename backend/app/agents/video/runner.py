@@ -158,6 +158,7 @@ class VideoJobRunner:
         storyboard: bool = False,
         image_source: Literal["library", "generate"] = "library",
         card_data: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if self._shutting_down:
             raise ServiceUnavailable(
@@ -233,6 +234,7 @@ class VideoJobRunner:
                     "input": task_input,
                     "status": "queued",
                     "trace_id": trace_id,
+                    "idempotency_key": idempotency_key,
                     **lease,
                 },
                 trace_id=trace_id,

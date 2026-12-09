@@ -15,6 +15,7 @@ from app.agents.video.schemas import VideoJobCreated
 from app.auth.models import AuditLog
 from app.common.errors import LeaseLost
 from app.common.pagination import PageParams
+from app.data_layer.models.generation import AgentTask
 from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
 from app.data_layer.registry import FilterSet
 from tests.conftest import TestEnv as Env
@@ -78,6 +79,7 @@ async def _create_run(
     tts: bool | None = None,
     storyboard: bool | None = None,
     image_source: str | None = None,
+    idempotency_key: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {
         "brief": brief,
@@ -98,6 +100,9 @@ async def _create_run(
         payload["tts"] = tts
     if storyboard is not None:
         payload["storyboard"] = storyboard
+    headers = dict(headers)
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
     return await env.client.post("/api/v1/agents/orchestration/runs", headers=headers, json=payload)
 
 
@@ -1061,3 +1066,53 @@ async def test_orchestration_rejects_cards_with_images(env, create_user, login, 
     )
     assert created.status_code == 400, created.text
     assert created.json()["details"]["reason"] == "image_source_conflict"
+
+
+async def test_orchestration_duplicate_key_reuses_run_after_redis_record_lost(
+    env, create_user, login, monkeypatch
+) -> None:
+    _stub_video_service(env, monkeypatch)
+    user = await create_user("orch_idem")
+    headers = _headers(await login("orch_idem"))
+    card = await _create_card(env, headers, "幂等客户")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    key = "orch-dup-1"
+
+    first = await _create_run(env, headers, card_ids=[card], image_ids=[image], idempotency_key=key)
+    assert first.status_code == 202, first.text
+    body = first.json()
+    await _wait(env)
+
+    await env.app.state.redis.delete(f"idem:{user.id}:{key}")
+    replay = await _create_run(
+        env, headers, card_ids=[card], image_ids=[image], idempotency_key=key
+    )
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["runId"] == body["runId"]
+    assert replay.json()["taskId"] == body["taskId"]
+
+    async with env.session_factory() as session:
+        tasks = (
+            (
+                await session.execute(
+                    select(AgentTask).where(
+                        AgentTask.user_id == user.id,
+                        AgentTask.type == "orchestration",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(tasks) == 1
+    assert tasks[0].idempotency_key is not None
+    assert len(tasks[0].idempotency_key) == 64
+
+    runs = await env.app.state.data_layer.list(
+        "orchestration_run",
+        user.tenant_id,
+        user.id,
+        PageParams(limit=10),
+    )
+    assert len(runs.items) == 1
+    await _wait(env)

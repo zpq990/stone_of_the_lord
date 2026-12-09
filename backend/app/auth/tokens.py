@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import jwt
 
 from app.auth.crypto import random_base62, sha256_hex
+from app.common.scopes import SERVICE_INTERNAL
 from app.core.keys import JwtKeys
 
 ALGORITHM = "RS256"
@@ -72,7 +73,7 @@ def encode_service_token(
         "sub": service_id,
         "tenant_id": "00000000-0000-0000-0000-000000000000",
         "role": "service",
-        "scopes": ["*"],
+        "scopes": [SERVICE_INTERNAL],
         "token_type": SERVICE_TOKEN_TYPE,
         "iat": issued_at,
         "exp": issued_at + ttl_seconds,

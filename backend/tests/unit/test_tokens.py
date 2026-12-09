@@ -67,6 +67,7 @@ def test_service_token_type(keys):
     decoded = decode_token(token, keys, "stone")
     assert decoded.token_type == "service"
     assert decoded.subject == "gateway"
+    assert decoded.claims["scopes"] == ["service:internal"]
 
 
 def test_refresh_token_hash_is_stable():
