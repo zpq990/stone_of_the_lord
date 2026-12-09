@@ -35,6 +35,8 @@ export interface OrchestrationSubmissionInput {
   model?: string;
   subtitles?: boolean;
   tts?: boolean;
+  ttsVoice?: string;
+  ttsRate?: string;
   storyboard?: boolean;
 }
 
@@ -63,6 +65,7 @@ export function useOrchestrationSubmission() {
           uploadedAudioId: uploaded.audioMaterialId,
         });
         setStage("creating");
+        const ttsEnabled = input.tts ?? false;
         const created = await client.post<OrchestrationRunCreated>(
           "/api/v1/agents/orchestration/runs",
           {
@@ -75,7 +78,9 @@ export function useOrchestrationSubmission() {
             audioMaterialId,
             model: input.model || undefined,
             subtitles: input.subtitles ?? false,
-            tts: input.tts ?? false,
+            tts: ttsEnabled,
+            ttsVoice: ttsEnabled ? input.ttsVoice || undefined : undefined,
+            ttsRate: ttsEnabled ? input.ttsRate || undefined : undefined,
             storyboard: input.storyboard ?? false,
           },
         );

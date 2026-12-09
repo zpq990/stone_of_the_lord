@@ -18,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { ModelSelect } from "@/components/generation/model-select";
 import { MediaSelectionFields } from "@/components/video/media-selection-fields";
+import { TTSVoiceFields } from "@/components/video/tts-voice-fields";
 import { useMediaSelection } from "@/lib/hooks/use-media-selection";
 import { useVideoSubmission } from "@/lib/hooks/use-video-job";
 import {
@@ -44,6 +45,8 @@ export function VideoGenerationPanel() {
       model: "",
       subtitles: false,
       tts: false,
+      ttsVoice: "",
+      ttsRate: "",
       storyboard: false,
     },
   });
@@ -54,6 +57,12 @@ export function VideoGenerationPanel() {
     defaultValue: false,
   });
   const tts = useWatch({ control, name: "tts", defaultValue: false });
+  const ttsVoice = useWatch({
+    control,
+    name: "ttsVoice",
+    defaultValue: "",
+  });
+  const ttsRate = useWatch({ control, name: "ttsRate", defaultValue: "" });
   const storyboard = useWatch({
     control,
     name: "storyboard",
@@ -73,6 +82,8 @@ export function VideoGenerationPanel() {
       model: values.model || undefined,
       subtitles: values.subtitles,
       tts: values.tts && !audioSelected,
+      ttsVoice: values.tts && !audioSelected ? values.ttsVoice : undefined,
+      ttsRate: values.tts && !audioSelected ? values.ttsRate : undefined,
       storyboard: values.storyboard,
     });
     if (created) router.push(`/video/${created.jobId}`);
@@ -139,6 +150,16 @@ export function VideoGenerationPanel() {
                 : "无上传配音时按脚本生成语音"}
             </span>
           </label>
+
+          {tts && !audioSelected ? (
+            <TTSVoiceFields
+              voice={ttsVoice ?? ""}
+              rate={ttsRate ?? ""}
+              onVoiceChange={(value) => setValue("ttsVoice", value)}
+              onRateChange={(value) => setValue("ttsRate", value)}
+              disabled={busy}
+            />
+          ) : null}
 
           <label className="flex cursor-pointer items-center gap-2 text-sm">
             <Checkbox

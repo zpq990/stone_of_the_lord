@@ -31,6 +31,8 @@ export interface VideoSubmissionInput {
   model?: string;
   subtitles?: boolean;
   tts?: boolean;
+  ttsVoice?: string;
+  ttsRate?: string;
   storyboard?: boolean;
 }
 
@@ -89,6 +91,7 @@ export function useVideoSubmission() {
         });
 
         setStage("creating");
+        const ttsEnabled = input.tts ?? false;
         const created = await client.post<VideoJobCreated>(
           "/api/v1/agents/video/jobs",
           {
@@ -97,7 +100,9 @@ export function useVideoSubmission() {
             audioMaterialId,
             model: input.model || undefined,
             subtitles: input.subtitles ?? false,
-            tts: input.tts ?? false,
+            tts: ttsEnabled,
+            ttsVoice: ttsEnabled ? input.ttsVoice || undefined : undefined,
+            ttsRate: ttsEnabled ? input.ttsRate || undefined : undefined,
             storyboard: input.storyboard ?? false,
           },
         );

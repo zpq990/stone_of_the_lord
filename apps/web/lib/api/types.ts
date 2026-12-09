@@ -370,6 +370,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agents/video/tts/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Tts Options */
+        get: operations["get_tts_options_api_v1_agents_video_tts_options_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/apikeys": {
         parameters: {
             query?: never;
@@ -1301,6 +1318,10 @@ export interface components {
              * @default false
              */
             tts: boolean;
+            /** Ttsrate */
+            ttsRate?: string | null;
+            /** Ttsvoice */
+            ttsVoice?: string | null;
             /**
              * Visitlimitpercustomer
              * @default 5
@@ -1810,6 +1831,31 @@ export interface components {
             /** Words */
             words?: components["schemas"]["VideoWordOut"][];
         };
+        /** TTSOptionsOut */
+        TTSOptionsOut: {
+            /** Defaultrate */
+            defaultRate: string;
+            /** Defaultvoice */
+            defaultVoice: string;
+            /** Rates */
+            rates: string[];
+            /** Voices */
+            voices: components["schemas"]["TTSVoiceOut"][];
+        };
+        /** TTSVoiceOut */
+        TTSVoiceOut: {
+            /**
+             * Gender
+             * @enum {string}
+             */
+            gender: "female" | "male";
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Locale */
+            locale: string;
+        };
         /** TaskOut */
         TaskOut: {
             /**
@@ -1931,6 +1977,10 @@ export interface components {
              * @default false
              */
             tts: boolean;
+            /** Ttsrate */
+            ttsRate?: string | null;
+            /** Ttsvoice */
+            ttsVoice?: string | null;
         };
         /** VideoJobCreated */
         VideoJobCreated: {
@@ -2015,6 +2065,10 @@ export interface components {
              * @default false
              */
             tts: boolean;
+            /** Ttsrate */
+            ttsRate?: string | null;
+            /** Ttsvoice */
+            ttsVoice?: string | null;
             /**
              * Updatedat
              * Format: date-time
@@ -2077,6 +2131,10 @@ export interface components {
              * @default false
              */
             tts: boolean;
+            /** Ttsrate */
+            ttsRate?: string | null;
+            /** Ttsvoice */
+            ttsVoice?: string | null;
             /**
              * Updatedat
              * Format: date-time
@@ -3245,6 +3303,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tts_options_api_v1_agents_video_tts_options_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TTSOptionsOut"];
                 };
             };
         };

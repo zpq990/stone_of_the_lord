@@ -66,6 +66,49 @@ describe("useOrchestrationSubmission", () => {
     });
   });
 
+  it("passes the selected TTS voice and rate", async () => {
+    vi.mocked(uploadMedia).mockResolvedValue({
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: undefined,
+    });
+    post.mockClear();
+    post.mockResolvedValue({ runId: "run-voice", taskId: "task-voice" });
+    const queryClient = new QueryClient();
+    const { result } = renderHook(() => useOrchestrationSubmission(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      await result.current.submit({
+        brief: "TTS voice",
+        customerCardIds: ["card-1"],
+        visitRecordIds: null,
+        visitLimitPerCustomer: 5,
+        images: [new File(["image"], "local.png", { type: "image/png" })],
+        audio: null,
+        tts: true,
+        ttsVoice: "zh-CN-YunjianNeural",
+        ttsRate: "-10%",
+      });
+    });
+
+    expect(post).toHaveBeenCalledWith("/api/v1/agents/orchestration/runs", {
+      brief: "TTS voice",
+      customerCardIds: ["card-1"],
+      visitRecordIds: null,
+      visitLimitPerCustomer: 5,
+      imageSource: "library",
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: undefined,
+      model: undefined,
+      subtitles: false,
+      tts: true,
+      ttsVoice: "zh-CN-YunjianNeural",
+      ttsRate: "-10%",
+      storyboard: false,
+    });
+  });
+
   it("defaults to imageSource=library for library images", async () => {
     vi.mocked(uploadMedia).mockResolvedValue({
       imageMaterialIds: [],

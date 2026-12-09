@@ -35,8 +35,15 @@ STORYBOARD = (
 class _WordTTSProvider(MockTTSProvider):
     """Mock provider that reports word boundaries, keeping punctuation attached."""
 
-    async def synthesize(self, text: str, path: Path) -> list[SpeechBoundary]:
-        boundaries = await super().synthesize(text, path)
+    async def synthesize(
+        self,
+        text: str,
+        path: Path,
+        *,
+        voice: str | None = None,
+        rate: str | None = None,
+    ) -> list[SpeechBoundary]:
+        boundaries = await super().synthesize(text, path, voice=voice, rate=rate)
         words: list[SpeechBoundary] = []
         for boundary in boundaries:
             word_texts: list[str] = []
@@ -89,6 +96,8 @@ async def _create_job(
     model: str | None = None,
     subtitles: bool | None = None,
     tts: bool | None = None,
+    tts_voice: str | None = None,
+    tts_rate: str | None = None,
     storyboard: bool | None = None,
     idempotency_key: str | None = None,
 ) -> Any:
@@ -101,6 +110,10 @@ async def _create_job(
         payload["subtitles"] = subtitles
     if tts is not None:
         payload["tts"] = tts
+    if tts_voice is not None:
+        payload["ttsVoice"] = tts_voice
+    if tts_rate is not None:
+        payload["ttsRate"] = tts_rate
     if storyboard is not None:
         payload["storyboard"] = storyboard
     headers = dict(headers)
@@ -247,6 +260,83 @@ async def test_video_job_generates_tts_voiceover(env, create_user, login):
     assert spec.audio.name == "voice.wav"
     assert spec.has_audio is True
     assert renderer.last_audio_size is not None and renderer.last_audio_size > 0
+
+
+async def test_video_job_tts_options_and_persisted_selection(env, create_user, login):
+    await create_user("video_tts_options")
+    headers = _headers(await login("video_tts_options"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    options = await env.client.get("/api/v1/agents/video/tts/options", headers=headers)
+    assert options.status_code == 200, options.text
+    body = options.json()
+    assert body["defaultVoice"] == "zh-CN-XiaoxiaoNeural"
+    assert body["defaultRate"] == "+0%"
+    assert "zh-CN-YunxiNeural" in [voice["id"] for voice in body["voices"]]
+    assert "+20%" in body["rates"]
+
+    created = await _create_job(
+        env,
+        headers,
+        image_ids=[image],
+        tts=True,
+        tts_voice="zh-CN-YunxiNeural",
+        tts_rate="+20%",
+    )
+    assert created.status_code == 202, created.text
+    job_body = created.json()
+    await _wait(env)
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{job_body['jobId']}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    job = detail.json()
+    assert job["ttsVoice"] == "zh-CN-YunxiNeural"
+    assert job["ttsRate"] == "+20%"
+
+    task = await env.client.get(f"/api/v1/tasks/{job_body['taskId']}", headers=headers)
+    assert task.json()["input"]["ttsVoice"] == "zh-CN-YunxiNeural"
+    assert task.json()["input"]["ttsRate"] == "+20%"
+
+    provider = env.app.state.video_job_runner.tts_provider
+    assert isinstance(provider, MockTTSProvider)
+    assert provider.last_voice == "zh-CN-YunxiNeural"
+    assert provider.last_rate == "+20%"
+
+
+async def test_video_job_rejects_invalid_tts_options(env, create_user, login):
+    await create_user("video_tts_invalid")
+    headers = _headers(await login("video_tts_invalid"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+
+    bad_voice = await _create_job(
+        env,
+        headers,
+        image_ids=[image],
+        tts=True,
+        tts_voice="not-a-real-voice",
+    )
+    assert bad_voice.status_code == 400, bad_voice.text
+    assert bad_voice.json()["details"]["reason"] == "tts_voice_not_supported"
+
+    bad_rate = await _create_job(
+        env,
+        headers,
+        image_ids=[image],
+        tts=True,
+        tts_rate="+999%",
+    )
+    assert bad_rate.status_code == 400, bad_rate.text
+    assert bad_rate.json()["details"]["reason"] == "tts_rate_not_supported"
+
+    no_tts = await _create_job(
+        env,
+        headers,
+        image_ids=[image],
+        tts=False,
+        tts_voice="zh-CN-YunxiNeural",
+    )
+    assert no_tts.status_code == 400, no_tts.text
+    assert no_tts.json()["details"]["reason"] == "tts_options_require_tts"
 
 
 async def test_video_job_storyboard_with_tts_persists_plan_and_timing(
@@ -843,6 +933,8 @@ async def test_dispatch_video_async_and_audit(env, create_user, login, monkeypat
         data_context=None,
         subtitles=False,
         tts=False,
+        tts_voice=None,
+        tts_rate=None,
         storyboard=False,
         image_source="library",
         card_data=None,

@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
 
 from app.agents.video.schemas import (
+    TTSOptionsOut,
     VideoJobCreate,
     VideoJobCreated,
     VideoJobDetail,
@@ -59,6 +60,14 @@ async def create_video_job(
     )
     await guard.complete(202, created.model_dump(by_alias=True, mode="json"))
     return created
+
+
+@router.get("/tts/options", response_model=TTSOptionsOut)
+async def get_tts_options(
+    principal: VideoPrincipal,
+    service: VideoServiceDep,
+) -> TTSOptionsOut:
+    return service.tts_options()
 
 
 @router.get("/jobs", response_model=VideoJobPage)

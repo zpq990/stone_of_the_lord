@@ -19,6 +19,8 @@ class VideoJobCreate(CamelModel):
     model: str | None = None
     subtitles: bool = False
     tts: bool = False
+    tts_voice: str | None = Field(default=None, max_length=64)
+    tts_rate: str | None = Field(default=None, max_length=16)
     storyboard: bool = False
 
     @field_validator("brief")
@@ -37,6 +39,20 @@ class VideoJobCreated(CamelModel):
     status_url: str
     stream_url: str
     job_url: str
+
+
+class TTSVoiceOut(CamelModel):
+    id: str
+    label: str
+    locale: str
+    gender: Literal["female", "male"]
+
+
+class TTSOptionsOut(CamelModel):
+    voices: list[TTSVoiceOut]
+    rates: list[str]
+    default_voice: str
+    default_rate: str
 
 
 class VideoInputOut(CamelModel):
@@ -122,6 +138,8 @@ class VideoJobOut(CamelModel):
     output_material_id: UUID | None = None
     subtitles: bool = False
     tts: bool = False
+    tts_voice: str | None = None
+    tts_rate: str | None = None
     storyboard: bool = False
     progress: int
     error: str | None = None

@@ -81,6 +81,8 @@ class OrchestrationService:
             model=request.model,
             subtitles=request.subtitles,
             tts=request.tts,
+            tts_voice=request.tts_voice,
+            tts_rate=request.tts_rate,
             storyboard=request.storyboard,
         )
         model = self.video_service.runner.resolve_model(request.model)

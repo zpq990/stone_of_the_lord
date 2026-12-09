@@ -77,6 +77,8 @@ async def _create_run(
     brief: str = "根据客户资料做一段口播视频",
     subtitles: bool | None = None,
     tts: bool | None = None,
+    tts_voice: str | None = None,
+    tts_rate: str | None = None,
     storyboard: bool | None = None,
     image_source: str | None = None,
     idempotency_key: str | None = None,
@@ -98,6 +100,10 @@ async def _create_run(
         payload["subtitles"] = subtitles
     if tts is not None:
         payload["tts"] = tts
+    if tts_voice is not None:
+        payload["ttsVoice"] = tts_voice
+    if tts_rate is not None:
+        payload["ttsRate"] = tts_rate
     if storyboard is not None:
         payload["storyboard"] = storyboard
     headers = dict(headers)
@@ -131,6 +137,8 @@ def _stub_video_service(
         "started": asyncio.Event(),
         "subtitles": [],
         "tts": [],
+        "tts_voice": [],
+        "tts_rate": [],
         "storyboard": [],
     }
 
@@ -146,6 +154,8 @@ def _stub_video_service(
         calls["started"].set()
         calls["subtitles"].append(request.subtitles)
         calls["tts"].append(request.tts)
+        calls["tts_voice"].append(request.tts_voice)
+        calls["tts_rate"].append(request.tts_rate)
         calls["storyboard"].append(request.storyboard)
         calls.setdefault("image_source", []).append(request.image_source)
         calls.setdefault("card_data", []).append(card_data)
@@ -173,6 +183,8 @@ def _stub_video_service(
                     "imageMaterialIds": [str(item) for item in request.image_material_ids],
                     "subtitles": request.subtitles,
                     "tts": request.tts,
+                    "ttsVoice": request.tts_voice,
+                    "ttsRate": request.tts_rate,
                     "storyboard": request.storyboard,
                     "dataContext": data_context,
                 },
@@ -202,6 +214,8 @@ def _stub_video_service(
                 "input_material_ids": [str(item) for item in request.image_material_ids],
                 "subtitles": request.subtitles,
                 "tts": request.tts,
+                "tts_voice": request.tts_voice,
+                "tts_rate": request.tts_rate,
                 "storyboard": request.storyboard,
                 "card_plan": card_plan,
                 "progress": 100 if status == "completed" else (30 if fail_now else 0),
@@ -328,7 +342,15 @@ async def test_orchestration_tts_passthrough(env, create_user, login, monkeypatc
     card = await _create_card(env, headers, "TTS 客户")
     image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
 
-    created = await _create_run(env, headers, card_ids=[card], image_ids=[image], tts=True)
+    created = await _create_run(
+        env,
+        headers,
+        card_ids=[card],
+        image_ids=[image],
+        tts=True,
+        tts_voice="zh-CN-YunxiNeural",
+        tts_rate="+10%",
+    )
     assert created.status_code == 202, created.text
     body = created.json()
     await _wait(env)
@@ -338,10 +360,16 @@ async def test_orchestration_tts_passthrough(env, create_user, login, monkeypatc
     video = await env.client.get(f"/api/v1/agents/video/jobs/{run['videoJobId']}", headers=headers)
     assert video.status_code == 200, video.text
     assert video.json()["tts"] is True
+    assert video.json()["ttsVoice"] == "zh-CN-YunxiNeural"
+    assert video.json()["ttsRate"] == "+10%"
     assert calls["tts"] == [True]
+    assert calls["tts_voice"] == ["zh-CN-YunxiNeural"]
+    assert calls["tts_rate"] == ["+10%"]
 
     child_task = await env.client.get(f"/api/v1/tasks/{run['videoAgentTaskId']}", headers=headers)
     assert child_task.json()["input"]["tts"] is True
+    assert child_task.json()["input"]["ttsVoice"] == "zh-CN-YunxiNeural"
+    assert child_task.json()["input"]["ttsRate"] == "+10%"
 
 
 async def test_orchestration_storyboard_passthrough(env, create_user, login, monkeypatch):

@@ -135,6 +135,13 @@ export default function VideoDetailPage() {
         }
       />
 
+      {data.tts ? (
+        <p className="text-xs text-muted-foreground">
+          配音音色：{data.ttsVoice ?? "服务端默认"} · 语速：
+          {data.ttsRate ?? "服务端默认"}
+        </p>
+      ) : null}
+
       <div className="grid items-start gap-4 xl:grid-cols-[1.6fr_1fr]">
         <div className="space-y-4">
           <Card>

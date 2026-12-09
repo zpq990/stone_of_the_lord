@@ -1023,6 +1023,8 @@ class GatewayPipeline:
                 model=payload.get("model"),
                 subtitles=payload.get("subtitles", False),
                 tts=payload.get("tts", False),
+                tts_voice=payload.get("ttsVoice", payload.get("tts_voice")),
+                tts_rate=payload.get("ttsRate", payload.get("tts_rate")),
                 storyboard=payload.get("storyboard", False),
             )
         except PydanticValidationError as exc:
@@ -1052,6 +1054,8 @@ class GatewayPipeline:
                 model=payload.get("model"),
                 subtitles=payload.get("subtitles", False),
                 tts=payload.get("tts", False),
+                tts_voice=payload.get("ttsVoice", payload.get("tts_voice")),
+                tts_rate=payload.get("ttsRate", payload.get("tts_rate")),
                 storyboard=payload.get("storyboard", False),
             )
         except PydanticValidationError as exc:

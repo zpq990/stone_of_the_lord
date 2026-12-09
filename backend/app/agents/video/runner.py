@@ -155,6 +155,8 @@ class VideoJobRunner:
         data_context: str | None = None,
         subtitles: bool = False,
         tts: bool = False,
+        tts_voice: str | None = None,
+        tts_rate: str | None = None,
         storyboard: bool = False,
         image_source: Literal["library", "generate"] = "library",
         card_data: dict[str, Any] | None = None,
@@ -217,6 +219,8 @@ class VideoJobRunner:
             "dataContext": data_context,
             "subtitles": subtitles,
             "tts": tts,
+            "ttsVoice": tts_voice,
+            "ttsRate": tts_rate,
             "storyboard": storyboard,
         }
         try:
@@ -254,6 +258,8 @@ class VideoJobRunner:
                     "audio_material_id": inputs.audio.id if inputs.audio else None,
                     "subtitles": subtitles,
                     "tts": tts,
+                    "tts_voice": tts_voice,
+                    "tts_rate": tts_rate,
                     "storyboard": storyboard,
                     "image_selection": initial_selection,
                     "card_plan": card_payload,
@@ -290,6 +296,8 @@ class VideoJobRunner:
                 data_context=data_context,
                 subtitles=subtitles,
                 tts=tts,
+                tts_voice=tts_voice,
+                tts_rate=tts_rate,
                 storyboard=storyboard,
                 image_source=image_source,
                 card_plan=card_plan,
@@ -346,6 +354,8 @@ class VideoJobRunner:
         data_context: str | None = None,
         subtitles: bool = False,
         tts: bool = False,
+        tts_voice: str | None = None,
+        tts_rate: str | None = None,
         storyboard: bool = False,
         image_source: Literal["library", "generate"] = "library",
         card_plan: CardPlan | None = None,
@@ -430,7 +440,12 @@ class VideoJobRunner:
                 assert provider is not None
                 voice_path = temp_dir / f"voice{provider.output_suffix}"
                 try:
-                    speech_boundaries = await provider.synthesize(tts_text, voice_path)
+                    speech_boundaries = await provider.synthesize(
+                        tts_text,
+                        voice_path,
+                        voice=tts_voice,
+                        rate=tts_rate,
+                    )
                 except TTSError as exc:
                     raise VideoRenderError(exc.code, exc.message) from exc
                 try:
@@ -738,6 +753,8 @@ class VideoJobRunner:
                             "hasAudio": audio_path is not None,
                             "hasSubtitles": subtitle_path is not None,
                             "hasTts": tts,
+                            "ttsVoice": tts_voice,
+                            "ttsRate": tts_rate,
                             "audioSource": audio_source,
                             "hasStoryboard": plan is not None,
                             "storyboardSource": plan.source if plan is not None else None,
@@ -787,6 +804,8 @@ class VideoJobRunner:
                         "hasAudio": audio_path is not None,
                         "hasSubtitles": subtitle_path is not None,
                         "hasTts": tts,
+                        "ttsVoice": tts_voice,
+                        "ttsRate": tts_rate,
                         "audioSource": audio_source,
                         "hasStoryboard": plan is not None,
                         "storyboardSource": plan.source if plan is not None else None,

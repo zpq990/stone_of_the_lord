@@ -77,6 +77,39 @@ async def test_edge_tts_passes_voice_and_rate(
     assert boundaries == []
 
 
+async def test_edge_tts_uses_per_job_voice_and_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _FakeCommunicate.calls = []
+    _FakeCommunicate.metadata = []
+    fake_module = types.SimpleNamespace(Communicate=_FakeCommunicate)
+    monkeypatch.setattr(tts_module, "_load_edge_tts", lambda: fake_module)
+    provider = EdgeTTSProvider(voice="zh-CN-XiaoxiaoNeural", rate="+0%", timeout_seconds=5)
+
+    await provider.synthesize(
+        "你好",
+        tmp_path / "voice.mp3",
+        voice="zh-CN-YunxiNeural",
+        rate="+20%",
+    )
+
+    assert _FakeCommunicate.calls == [("你好", "zh-CN-YunxiNeural", "+20%", "WordBoundary")]
+
+
+async def test_mock_tts_records_per_job_voice_and_rate(tmp_path: Path) -> None:
+    provider = MockTTSProvider()
+
+    await provider.synthesize(
+        "你好",
+        tmp_path / "voice.wav",
+        voice="zh-CN-YunjianNeural",
+        rate="-10%",
+    )
+
+    assert provider.last_voice == "zh-CN-YunjianNeural"
+    assert provider.last_rate == "-10%"
+
+
 async def test_edge_tts_parses_sentence_boundary_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

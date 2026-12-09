@@ -26,6 +26,8 @@ class OrchestrationRunCreate(CamelModel):
     model: str | None = None
     subtitles: bool = False
     tts: bool = False
+    tts_voice: str | None = Field(default=None, max_length=64)
+    tts_rate: str | None = Field(default=None, max_length=16)
     storyboard: bool = False
 
     @field_validator("brief")

@@ -1384,6 +1384,30 @@
             "title": "Tts",
             "type": "boolean"
           },
+          "ttsRate": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsrate"
+          },
+          "ttsVoice": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsvoice"
+          },
           "visitLimitPerCustomer": {
             "default": 5,
             "maximum": 10.0,
@@ -2746,6 +2770,72 @@
         "title": "SubtitleTimingOut",
         "type": "object"
       },
+      "TTSOptionsOut": {
+        "properties": {
+          "defaultRate": {
+            "title": "Defaultrate",
+            "type": "string"
+          },
+          "defaultVoice": {
+            "title": "Defaultvoice",
+            "type": "string"
+          },
+          "rates": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Rates",
+            "type": "array"
+          },
+          "voices": {
+            "items": {
+              "$ref": "#/components/schemas/TTSVoiceOut"
+            },
+            "title": "Voices",
+            "type": "array"
+          }
+        },
+        "required": [
+          "voices",
+          "rates",
+          "defaultVoice",
+          "defaultRate"
+        ],
+        "title": "TTSOptionsOut",
+        "type": "object"
+      },
+      "TTSVoiceOut": {
+        "properties": {
+          "gender": {
+            "enum": [
+              "female",
+              "male"
+            ],
+            "title": "Gender",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "locale": {
+            "title": "Locale",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "locale",
+          "gender"
+        ],
+        "title": "TTSVoiceOut",
+        "type": "object"
+      },
       "TaskOut": {
         "properties": {
           "createdAt": {
@@ -3041,6 +3131,30 @@
             "default": false,
             "title": "Tts",
             "type": "boolean"
+          },
+          "ttsRate": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsrate"
+          },
+          "ttsVoice": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsvoice"
           }
         },
         "required": [
@@ -3254,6 +3368,28 @@
             "title": "Tts",
             "type": "boolean"
           },
+          "ttsRate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsrate"
+          },
+          "ttsVoice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsvoice"
+          },
           "updatedAt": {
             "format": "date-time",
             "title": "Updatedat",
@@ -3389,6 +3525,28 @@
             "default": false,
             "title": "Tts",
             "type": "boolean"
+          },
+          "ttsRate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsrate"
+          },
+          "ttsVoice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttsvoice"
           },
           "updatedAt": {
             "format": "date-time",
@@ -5745,6 +5903,27 @@
           }
         },
         "summary": "Get Video Job Status",
+        "tags": [
+          "video"
+        ]
+      }
+    },
+    "/api/v1/agents/video/tts/options": {
+      "get": {
+        "operationId": "get_tts_options_api_v1_agents_video_tts_options_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TTSOptionsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Tts Options",
         "tags": [
           "video"
         ]

@@ -23,6 +23,7 @@ import {
   type SelectedCustomer,
 } from "@/components/video/customer-multi-select";
 import { MediaSelectionFields } from "@/components/video/media-selection-fields";
+import { TTSVoiceFields } from "@/components/video/tts-voice-fields";
 import {
   VisitRecordPicker,
   type VisitMode,
@@ -67,6 +68,8 @@ export function OrchestrationPanel({
       model: "",
       subtitles: false,
       tts: false,
+      ttsVoice: "",
+      ttsRate: "",
       storyboard: false,
     },
   });
@@ -77,6 +80,12 @@ export function OrchestrationPanel({
     defaultValue: false,
   });
   const tts = useWatch({ control, name: "tts", defaultValue: false });
+  const ttsVoice = useWatch({
+    control,
+    name: "ttsVoice",
+    defaultValue: "",
+  });
+  const ttsRate = useWatch({ control, name: "ttsRate", defaultValue: "" });
   const storyboard = useWatch({
     control,
     name: "storyboard",
@@ -133,6 +142,8 @@ export function OrchestrationPanel({
       model: values.model || undefined,
       subtitles: values.subtitles,
       tts: values.tts && !audioSelected,
+      ttsVoice: values.tts && !audioSelected ? values.ttsVoice : undefined,
+      ttsRate: values.tts && !audioSelected ? values.ttsRate : undefined,
       storyboard: values.storyboard && imageSource !== "generate",
     });
     if (created) router.push(`/video/runs/${created.runId}`);
@@ -254,6 +265,16 @@ export function OrchestrationPanel({
                 : "无上传配音时按脚本生成语音"}
             </span>
           </label>
+
+          {tts && !audioSelected ? (
+            <TTSVoiceFields
+              voice={ttsVoice ?? ""}
+              rate={ttsRate ?? ""}
+              onVoiceChange={(value) => setValue("ttsVoice", value)}
+              onRateChange={(value) => setValue("ttsRate", value)}
+              disabled={busy}
+            />
+          ) : null}
 
           <label className="flex cursor-pointer items-center gap-2 text-sm">
             <Checkbox

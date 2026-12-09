@@ -8,8 +8,9 @@ import json
 import logging
 import re
 import wave
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from app.agents.video.types import SpeechBoundary
 from app.core.config import Settings
@@ -18,6 +19,27 @@ logger = logging.getLogger(__name__)
 
 _TICKS_PER_SECOND = 10_000_000
 _MOCK_SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?；;\n])")
+
+
+@dataclass(frozen=True)
+class TTSVoice:
+    id: str
+    label: str
+    locale: str
+    gender: Literal["female", "male"]
+
+
+TTS_VOICES: tuple[TTSVoice, ...] = (
+    TTSVoice("zh-CN-XiaoxiaoNeural", "晓晓（女声 · 温柔）", "zh-CN", "female"),
+    TTSVoice("zh-CN-XiaoyiNeural", "晓伊（女声 · 活泼）", "zh-CN", "female"),
+    TTSVoice("zh-CN-YunxiNeural", "云希（男声 · 阳光）", "zh-CN", "male"),
+    TTSVoice("zh-CN-YunjianNeural", "云健（男声 · 沉稳）", "zh-CN", "male"),
+    TTSVoice("zh-CN-YunyangNeural", "云扬（男声 · 播报）", "zh-CN", "male"),
+    TTSVoice("zh-CN-YunxiaNeural", "云夏（男声 · 少年）", "zh-CN", "male"),
+)
+TTS_RATES: tuple[str, ...] = ("-20%", "-10%", "+0%", "+10%", "+20%")
+TTS_VOICE_IDS = frozenset(voice.id for voice in TTS_VOICES)
+TTS_RATE_SET = frozenset(TTS_RATES)
 
 
 class TTSError(Exception):
@@ -36,7 +58,14 @@ class TTSProvider(Protocol):
     @property
     def output_suffix(self) -> str: ...
 
-    async def synthesize(self, text: str, path: Path) -> list[SpeechBoundary]: ...
+    async def synthesize(
+        self,
+        text: str,
+        path: Path,
+        *,
+        voice: str | None = None,
+        rate: str | None = None,
+    ) -> list[SpeechBoundary]: ...
 
 
 def _load_edge_tts() -> Any:
@@ -102,7 +131,14 @@ class EdgeTTSProvider:
     def output_suffix(self) -> str:
         return ".mp3"
 
-    async def synthesize(self, text: str, path: Path) -> list[SpeechBoundary]:
+    async def synthesize(
+        self,
+        text: str,
+        path: Path,
+        *,
+        voice: str | None = None,
+        rate: str | None = None,
+    ) -> list[SpeechBoundary]:
         try:
             edge_tts = _load_edge_tts()
         except ImportError as exc:
@@ -111,8 +147,8 @@ class EdgeTTSProvider:
         try:
             communicate = edge_tts.Communicate(
                 text,
-                self.voice,
-                rate=self.rate,
+                voice or self.voice,
+                rate=rate or self.rate,
                 boundary="WordBoundary",
             )
             await asyncio.wait_for(
@@ -135,6 +171,8 @@ class MockTTSProvider:
 
     def __init__(self) -> None:
         self.last_text: str | None = None
+        self.last_voice: str | None = None
+        self.last_rate: str | None = None
 
     @property
     def available(self) -> bool:
@@ -144,8 +182,17 @@ class MockTTSProvider:
     def output_suffix(self) -> str:
         return ".wav"
 
-    async def synthesize(self, text: str, path: Path) -> list[SpeechBoundary]:
+    async def synthesize(
+        self,
+        text: str,
+        path: Path,
+        *,
+        voice: str | None = None,
+        rate: str | None = None,
+    ) -> list[SpeechBoundary]:
         self.last_text = text
+        self.last_voice = voice
+        self.last_rate = rate
         duration = max(1.0, min(60.0, len(text) * 0.18))
         sample_rate = 24_000
         frames = int(duration * sample_rate)

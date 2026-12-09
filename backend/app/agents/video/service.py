@@ -18,6 +18,8 @@ from app.agents.video.schemas import (
     ImageSelectionOut,
     StoryboardPlanOut,
     SubtitleTimingOut,
+    TTSOptionsOut,
+    TTSVoiceOut,
     VideoInputOut,
     VideoJobCreate,
     VideoJobCreated,
@@ -25,6 +27,7 @@ from app.agents.video.schemas import (
     VideoJobOut,
     VideoJobPage,
 )
+from app.agents.video.tts import TTS_RATE_SET, TTS_RATES, TTS_VOICE_IDS, TTS_VOICES
 from app.agents.video.types import ResolvedInputs, ResolvedMaterial
 from app.common import metrics
 from app.common.errors import (
@@ -94,6 +97,8 @@ class VideoService:
                 data_context=data_context,
                 subtitles=request.subtitles,
                 tts=request.tts,
+                tts_voice=request.tts_voice,
+                tts_rate=request.tts_rate,
                 storyboard=request.storyboard,
                 image_source=request.image_source,
                 card_data=card_data,
@@ -270,11 +275,28 @@ class VideoService:
 
     def validate_options(self, request: VideoJobCreate) -> None:
         if not request.tts:
+            if request.tts_voice or request.tts_rate:
+                raise ValidationError(
+                    "ttsVoice/ttsRate require tts=true",
+                    details={"reason": "tts_options_require_tts"},
+                )
             return
         if request.audio_material_id is not None:
             raise ValidationError(
                 "tts and audioMaterialId cannot be used together",
                 details={"reason": "tts_audio_conflict"},
+            )
+        allowed_voices = TTS_VOICE_IDS | {self.settings.video_tts_voice}
+        if request.tts_voice is not None and request.tts_voice not in allowed_voices:
+            raise ValidationError(
+                "Unsupported TTS voice",
+                details={"reason": "tts_voice_not_supported"},
+            )
+        allowed_rates = TTS_RATE_SET | {self.settings.video_tts_rate}
+        if request.tts_rate is not None and request.tts_rate not in allowed_rates:
+            raise ValidationError(
+                "Unsupported TTS rate",
+                details={"reason": "tts_rate_not_supported"},
             )
         provider = self.runner.tts_provider
         if provider is None or not provider.available:
@@ -282,6 +304,22 @@ class VideoService:
                 "TTS provider is not available",
                 details={"reason": "tts_unavailable"},
             )
+
+    def tts_options(self) -> TTSOptionsOut:
+        return TTSOptionsOut(
+            voices=[
+                TTSVoiceOut(
+                    id=voice.id,
+                    label=voice.label,
+                    locale=voice.locale,
+                    gender=voice.gender,
+                )
+                for voice in TTS_VOICES
+            ],
+            rates=list(TTS_RATES),
+            default_voice=self.settings.video_tts_voice,
+            default_rate=self.settings.video_tts_rate,
+        )
 
     def validate_image_source(
         self,
@@ -398,6 +436,8 @@ class VideoService:
             output_material_id=output_id,
             subtitles=bool(row.get("subtitles")),
             tts=bool(row.get("tts")),
+            tts_voice=str(row["tts_voice"]) if row.get("tts_voice") else None,
+            tts_rate=str(row["tts_rate"]) if row.get("tts_rate") else None,
             storyboard=bool(row.get("storyboard")),
             progress=int(row.get("progress") or 0),
             error=row.get("error"),

@@ -55,6 +55,8 @@ class VideoTask(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, TimestampMixin
     tts: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    tts_voice: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tts_rate: Mapped[str | None] = mapped_column(String(16), nullable=True)
     storyboard: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )

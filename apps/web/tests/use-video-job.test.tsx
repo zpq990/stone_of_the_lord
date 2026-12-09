@@ -95,6 +95,42 @@ describe("useVideoSubmission", () => {
     });
   });
 
+  it("passes the selected TTS voice and rate", async () => {
+    vi.mocked(uploadMedia).mockResolvedValue({
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: undefined,
+    });
+    post.mockClear();
+    post.mockResolvedValue({ jobId: "job-voice", taskId: "task-voice" });
+    const queryClient = new QueryClient();
+    const { result } = renderHook(() => useVideoSubmission(), {
+      wrapper: wrapperFor(queryClient),
+    });
+
+    await act(async () => {
+      await result.current.submit({
+        brief: "TTS voice",
+        images: [new File(["image"], "local.png", { type: "image/png" })],
+        audio: null,
+        tts: true,
+        ttsVoice: "zh-CN-YunxiNeural",
+        ttsRate: "+10%",
+      });
+    });
+
+    expect(post).toHaveBeenCalledWith("/api/v1/agents/video/jobs", {
+      brief: "TTS voice",
+      imageMaterialIds: ["upload-1"],
+      audioMaterialId: undefined,
+      model: undefined,
+      subtitles: false,
+      tts: true,
+      ttsVoice: "zh-CN-YunxiNeural",
+      ttsRate: "+10%",
+      storyboard: false,
+    });
+  });
+
   it("submits an empty image list so the server can auto-select", async () => {
     vi.mocked(uploadMedia).mockResolvedValue({
       imageMaterialIds: [],

@@ -29,6 +29,7 @@ import type {
   SalesActionPlanRequest,
   SalesActionPlanResponse,
   TaskOut,
+  TTSOptions,
   VideoJobPage,
   VisitPlan,
   VisitPlanCreate,
@@ -420,6 +421,16 @@ export function useModels() {
     queryKey: ["models"],
     queryFn: ({ signal }) =>
       client.get<ModelOut[]>("/api/v1/models", { signal }),
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useTTSOptions() {
+  const { client } = useAuth();
+  return useQuery({
+    queryKey: ["video", "tts-options"],
+    queryFn: ({ signal }) =>
+      client.get<TTSOptions>("/api/v1/agents/video/tts/options", { signal }),
     staleTime: 5 * 60_000,
   });
 }
