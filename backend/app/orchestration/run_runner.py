@@ -747,6 +747,7 @@ class OrchestrationRunner:
             trace_id=trace_id,
             audit=False,
             publish_event=False,
+            expected=self._lease_expected(),
         )
 
     async def _set_task(

@@ -9,7 +9,7 @@ from uuid import UUID
 
 from app.agents.video.schemas import CardPlanOut, ImageSelectionOut, VideoJobCreate
 from app.agents.video.service import VideoService
-from app.common.errors import Conflict, NotFound, ServiceUnavailable, ValidationError
+from app.common.errors import Conflict, LeaseLost, NotFound, ServiceUnavailable, ValidationError
 from app.common.lease import lease_fields
 from app.common.pagination import PageParams
 from app.common.principal import Principal
@@ -292,20 +292,26 @@ class OrchestrationService:
         for step in steps.items:
             if step.get("status") not in _ACTIVE_STATUSES:
                 continue
-            await self.data_layer.update(
-                "orchestration_step",
-                UUID(str(step["id"])),
-                principal.tenant_id,
-                principal.user_id,
-                {
-                    "status": "failed",
-                    "error": _CANCEL_MESSAGE,
-                    "finished_at": datetime.now(UTC),
-                },
-                audit=False,
-                publish_event=False,
-                trace_id=trace_id,
-            )
+            try:
+                await self.data_layer.update(
+                    "orchestration_step",
+                    UUID(str(step["id"])),
+                    principal.tenant_id,
+                    principal.user_id,
+                    {
+                        "status": "failed",
+                        "error": _CANCEL_MESSAGE,
+                        "finished_at": datetime.now(UTC),
+                    },
+                    audit=False,
+                    publish_event=False,
+                    trace_id=trace_id,
+                    expected={"status": _ACTIVE_STATUSES},
+                )
+            except LeaseLost:
+                # The step finished between the read and the write; the run/task
+                # terminal state recorded above still reflects the cancel.
+                continue
 
     async def _create_steps(
         self,
@@ -316,6 +322,7 @@ class OrchestrationService:
         trace_id: str | None,
     ) -> None:
         now = datetime.now(UTC)
+        owner_id = self.settings.instance_id
         await self.data_layer.create(
             "orchestration_step",
             principal.tenant_id,
@@ -329,8 +336,10 @@ class OrchestrationService:
                 "output": {"customerCount": customer_count, "visitCount": visit_count},
                 "started_at": now,
                 "finished_at": now,
+                "owner_id": owner_id,
             },
             trace_id=trace_id,
+            allow_system_fields=True,
         )
         await self.data_layer.create(
             "orchestration_step",
@@ -343,8 +352,10 @@ class OrchestrationService:
                 "status": "queued",
                 "progress": 0,
                 "output": {},
+                "owner_id": owner_id,
             },
             trace_id=trace_id,
+            allow_system_fields=True,
         )
 
     async def _cleanup_failed_creation(
@@ -396,6 +407,7 @@ class OrchestrationService:
                             audit=False,
                             publish_event=False,
                             trace_id=trace_id,
+                            expected={"status": _ACTIVE_STATUSES},
                         )
             except Exception:
                 pass

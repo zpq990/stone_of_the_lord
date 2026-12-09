@@ -78,6 +78,9 @@ class OrchestrationStep(UUIDPrimaryKeyMixin, TenantMixin, UserOwnedMixin, Timest
     run_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     seq: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     name: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Fencing token copied from the owning run at creation. Steps follow the
+    # run's lease, so they carry no lease/heartbeat of their own.
+    owner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="queued", server_default=text("'queued'")
     )

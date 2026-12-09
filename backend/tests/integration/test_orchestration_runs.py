@@ -7,12 +7,16 @@ from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 from sqlalchemy import select
 
 from app.agents.video.cards import build_card_plan, build_card_plan_payload
 from app.agents.video.schemas import VideoJobCreated
 from app.auth.models import AuditLog
+from app.common.errors import LeaseLost
+from app.common.pagination import PageParams
 from app.data_layer.orchestration_maintenance import reconcile_stale_orchestration_runs
+from app.data_layer.registry import FilterSet
 from tests.conftest import TestEnv as Env
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
@@ -832,6 +836,63 @@ async def test_orchestration_remote_cancel_stops_child_video(
     assert child["status"] == "failed"
     parent = await env.app.state.data_layer.get("agent_task", task_id, user.tenant_id, user.id)
     assert parent["status"] == "failed"
+
+
+async def test_orchestration_steps_carry_owner_and_reject_stale_writes(
+    env, create_user, login, monkeypatch, serialized_data_layer
+):
+    calls = _stub_video_service(env, monkeypatch, hold=True)
+    monkeypatch.setattr(
+        env.app.state.orchestration_runner.settings, "orchestration_poll_seconds", 1.0
+    )
+    user = await create_user("orch_step_fence")
+    headers = _headers(await login("orch_step_fence"))
+    card = await _create_card(env, headers, "钱九")
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    created = await _create_run(env, headers, card_ids=[card], image_ids=[image])
+    assert created.status_code == 202, created.text
+    await _wait_started(calls)
+    await asyncio.sleep(0.3)
+
+    run_id = UUID(created.json()["runId"])
+    page = await env.app.state.data_layer.list(
+        "orchestration_step",
+        user.tenant_id,
+        user.id,
+        PageParams(limit=10),
+        FilterSet(equals={"run_id": run_id}),
+    )
+    steps = {str(step["name"]): step for step in page.items}
+    owner = env.app.state.settings.instance_id
+    assert set(steps) == {"collect", "video"}
+    assert all(step["owner_id"] == owner for step in steps.values())
+
+    video_step_id = UUID(str(steps["video"]["id"]))
+    before = await env.app.state.data_layer.get(
+        "orchestration_step", video_step_id, user.tenant_id, user.id
+    )
+    # A stale worker that lost the run lease can no longer advance the step.
+    with pytest.raises(LeaseLost):
+        await env.app.state.data_layer.update(
+            "orchestration_step",
+            video_step_id,
+            user.tenant_id,
+            user.id,
+            {"status": "completed", "progress": 100},
+            expected={"owner_id": "worker-b", "status": ("queued", "running")},
+        )
+    after = await env.app.state.data_layer.get(
+        "orchestration_step", video_step_id, user.tenant_id, user.id
+    )
+    assert after["owner_id"] == owner
+    assert after["status"] == before["status"]
+    assert after["progress"] == before["progress"]
+
+    cancelled = await env.client.post(
+        f"/api/v1/agents/orchestration/runs/{run_id}/cancel", headers=headers
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    await _wait(env)
 
 
 async def test_orchestration_retry_creates_new_run(env, create_user, login, monkeypatch):
