@@ -16,9 +16,11 @@ interface StoryboardTimelineProps {
   timing: SubtitleTiming | null | undefined;
 }
 
-function timingLabel(source: SubtitleTiming["source"] | undefined): string {
-  if (source === "tts") return "TTS 精准";
-  if (source === "estimated") return "字符估算";
+function timingLabel(timing: SubtitleTiming | null | undefined): string {
+  if (timing?.source === "tts") {
+    return (timing.words?.length ?? 0) > 0 ? "TTS 逐词" : "TTS 精准";
+  }
+  if (timing?.source === "estimated") return "字符估算";
   return "无";
 }
 
@@ -37,7 +39,7 @@ export function StoryboardTimeline({ plan, timing }: StoryboardTimelineProps) {
         </CardTitle>
         <CardDescription>
           镜头由脚本句子切分，画面切换跟随语音节奏；字幕时间戳在 TTS
-          配音下精确到句。
+          配音下精确到词。
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -45,10 +47,15 @@ export function StoryboardTimeline({ plan, timing }: StoryboardTimelineProps) {
           <Badge variant="secondary">
             {plan?.source === "llm" ? "AI 分镜" : "自动分镜"}
           </Badge>
-          <Badge variant="outline">时间戳：{timingLabel(timing?.source)}</Badge>
+          <Badge variant="outline">时间戳：{timingLabel(timing)}</Badge>
           <span className="text-muted-foreground">{shots.length} 个镜头</span>
           {cues.length > 0 ? (
             <span className="text-muted-foreground">{cues.length} 条字幕</span>
+          ) : null}
+          {(timing?.words?.length ?? 0) > 0 ? (
+            <span className="text-muted-foreground">
+              {timing?.words?.length} 个词级时间点
+            </span>
           ) : null}
         </div>
 

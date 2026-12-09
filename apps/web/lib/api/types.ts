@@ -1807,6 +1807,8 @@ export interface components {
              * @enum {string}
              */
             source: "tts" | "estimated";
+            /** Words */
+            words?: components["schemas"]["VideoWordOut"][];
         };
         /** TaskOut */
         TaskOut: {
@@ -2089,6 +2091,15 @@ export interface components {
             items: components["schemas"]["VideoJobOut"][];
             /** Nextcursor */
             nextCursor?: string | null;
+        };
+        /** VideoWordOut */
+        VideoWordOut: {
+            /** End */
+            end: number;
+            /** Start */
+            start: number;
+            /** Text */
+            text: string;
         };
         /** VisitPlanCreate */
         VisitPlanCreate: {

@@ -1263,6 +1263,9 @@ def _timing_payload(timing: Timing) -> dict[str, Any]:
     return {
         "source": timing.source,
         "cues": [{"start": cue.start, "end": cue.end, "text": cue.text} for cue in timing.cues],
+        "words": [
+            {"start": word.start, "end": word.end, "text": word.text} for word in timing.words
+        ],
     }
 
 

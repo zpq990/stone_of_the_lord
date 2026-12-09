@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级 + 编排 step 级 fencing 已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕词级时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级 + 编排 step 级 fencing 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.47）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**、**refresh token 落库 + token family 复用检测 + 刷新限流（v1.45）**、**agent_task 幂等键接线与数据库兜底（v1.46）**、**service token scope 语义清理（v1.47，兼容期双 scope）**。
-- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/生产 Sentinel 拓扑与网络分区、access token 撤销、sales 写操作的数据库级幂等；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.49）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/词级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**、**refresh token 落库 + token family 复用检测 + 刷新限流（v1.45）**、**agent_task 幂等键接线与数据库兜底（v1.46）**、**service token scope 语义清理（v1.47，兼容期双 scope）**、**深研回退用户可见标识（v1.48）**、**TTS 词级时间戳（v1.49，Edge WordBoundary + 词级 cue 对齐）**。
+- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/生产 Sentinel 拓扑与网络分区、access token 撤销、sales 写操作的数据库级幂等；外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -708,7 +708,7 @@ curl -s -X POST ... -d '{"brief":"关闭字幕冒烟","imageMaterialIds":["'$IMG
 ```
 
 - 自动化：`uv run pytest tests/unit/test_video_subtitles.py tests/unit/test_video_renderer.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py -q`。
-- 边界：无逐字时间戳，长脚本在短视频里可能切换较快；无有效 cue 时只告警不失败；字幕文件写在临时目录，任务结束即删除；不生成外挂 SRT。
+- 边界：字幕默认按 TTS 词级时间戳对齐（v1.49 起），长脚本在短视频里仍可能切换较快；无有效 cue 时只告警不失败；字幕文件写在临时目录，任务结束即删除；不生成外挂 SRT。
 - 迁移：`uv run alembic upgrade head` 应执行 `0005_video_task_subtitles`。
 
 ### 2.21 视频 TTS 自动配音（v1.18）
@@ -744,7 +744,7 @@ curl -s -X POST ... -d '{"brief":"关闭 TTS","imageMaterialIds":["'$IMG1'"],"au
 ```
 
 - 自动化：`uv run pytest tests/unit/test_video_tts.py tests/unit/test_video_subtitles.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py -q`。
-- 边界：TTS 为整段脚本合成，无逐字时间戳/音色选择 UI；音频只写临时目录，不落素材库；Edge 失败为 `video_tts_failed`（编排自动重试 1 次），Provider 不可用为 `tts_unavailable`（503）。
+- 边界：TTS 为整段脚本合成，无音色选择 UI；音频只写临时目录，不落素材库；Edge 失败为 `video_tts_failed`（编排自动重试 1 次），Provider 不可用为 `tts_unavailable`（503）。
 - 迁移：`uv run alembic upgrade head` 应执行 `0006_video_task_tts`。
 
 ### 2.22 字幕精确时间戳 + AI 分镜（v1.19）
@@ -780,7 +780,7 @@ curl -s -X POST ... -d '{"brief":"分镜音频冒烟","imageMaterialIds":["'$IMG
 
 - 自动化：`uv run pytest tests/unit/test_video_timing.py tests/unit/test_video_storyboard.py tests/unit/test_video_tts.py tests/integration/test_video_jobs.py tests/integration/test_orchestration_runs.py tests/contract -q`。
 - 迁移：`uv run alembic upgrade head` 应执行 `0007_video_task_storyboard`。
-- 边界：时间戳为 TTS 句级（非逐字）；边界文本不匹配时整体回退字符占比；镜头数 ≤ min(句子数, 图片数, `STONE_VIDEO_STORYBOARD_MAX_SHOTS`)；不做画面生成/视觉匹配，分镜只决定图片顺序与时长。
+- 边界：时间戳为 TTS 词级（Edge `WordBoundary`；Mock/无边界时回退句级或字符占比）；边界文本不匹配时整体回退字符占比；镜头数 ≤ min(句子数, 图片数, `STONE_VIDEO_STORYBOARD_MAX_SHOTS`)；不做画面生成/视觉匹配，分镜只决定图片顺序与时长。
 
 ### 2.23 素材语义挑选与自动补齐（v1.20）
 
@@ -1945,6 +1945,77 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
 - 语义：`/internal/**` 不检查 scope，`service:internal` 只是身份标记；用户路由由 `get_principal` 统一拒绝 service token。
 - 边界：兼容期默认开启，外部消费方完成迁移后应设 `STONE_SERVICE_TOKEN_LEGACY_ADMIN_SCOPE=false`；下个版本移除该开关与 `admin:*`。
 
+### 2.51 深研回退用户可见标识（v1.48）
+
+> 验证深研超时/异常回退普通搜索时，SSE、任务结果与 Web 都能看到回退原因。
+
+```bash
+# 1. 聚焦门
+cd backend
+uv run pytest tests/integration/test_generation.py -q
+# 预期：12 passed；fallback_error/fallback_timeout 用例断言 done.deep_fallback 与任务 result.deepFallback；
+#       正常深研断言 done.deep_fallback is null
+
+cd ../apps/web
+npm test -- generation-output.test.tsx
+# 预期：7 passed（超时/失败提示，正常完成不显示）
+
+# 2. 真实服务触发超时回退（9560，真实 DB/Redis + mock LLM；搜索可不可用）
+cd ../backend
+STONE_RESEARCH_DEEP_TIMEOUT_SECONDS=0.001 \
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=mock \
+  uv run uvicorn app.main:app --port 9560 --workers 1
+
+curl -sN -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"topic":"2026 AI Agent 趋势","depth":"deep"}' \
+  http://127.0.0.1:9560/api/v1/agents/research
+# 预期：SSE 最后一帧 done 含 "deep_fallback":"timeout"；
+#       GET /api/v1/tasks/{task_id} 的 result.deepFallback == "timeout"
+
+# 3. 正常深研（恢复默认 timeout，搜索可用）
+#    预期：done 中 "deep_fallback":null；Web 不显示回退提示
+
+# 4. Web 冒烟：研究页开启“深度调研”，在结果区确认
+#    超时/失败时显示“深度调研超时/失败，本次已回退为普通搜索。”
+#    正常完成时不显示该提示
+
+# 5. 清理：停止 9560
+```
+
+- 语义：`deep_fallback` 只表示深研图未完成（超时/异常）；搜索降级/空结果仍由 `search_degraded` 表示，两者可同时出现。
+- 边界：prepare 阶段进度事件、checkpoint/断点续跑仍未做。
+
+---
+
+### 2.52 TTS 词级时间戳（v1.49）
+
+> 验证 Edge TTS 请求 `WordBoundary`，字幕 cue 使用词级窗口，API/Web 展示词级时间点；无词边界时安全回退。
+
+```bash
+cd backend
+uv run pytest tests/unit/test_video_tts.py tests/unit/test_video_timing.py -q
+# 预期：20 passed；Edge 请求 WordBoundary、元数据 kind=word；词边界 cue 按词窗口切分；
+#       句级边界 words 为空、文本不匹配回退 estimated
+
+uv run pytest tests/integration/test_video_jobs.py -q -k "storyboard or tts or word_level"
+# 预期：8 passed；Mock TTS 的 words=[]；词级 provider 落库后 words 覆盖完整脚本
+
+cd ../apps/web
+npm test -- storyboard-timeline.test.tsx
+# 预期：4 passed；有 words 显示“TTS 逐词”与词级时间点数量
+
+# 真实 Edge TTS 冒烟（需外网）：创建带 TTS + 字幕的视频任务
+# 预期：GET /api/v1/agents/video/jobs/{id} 的 subtitleTiming.words 非空，
+#       words 文本拼接与清理后的脚本一致；Web 时间轴徽标显示“TTS 逐词”
+# 2026-12-09 实测（zh-CN-XiaoxiaoNeural）：“第一句话。第二句话。”
+#       返回 5 个 WordBoundary（kind=word），words=5，cue 按词窗口对齐
+# 真实服务实测（9560，mock LLM + Edge TTS + ffmpeg）：job completed，
+#       subtitleTiming.source=tts、words=11，cue 按词窗口切分
+```
+
+- 语义：`words` 只在 TTS 边界全部为词级时输出；句级边界（Mock/旧版元数据）保持 `words=[]`，旧任务不受影响。
+- 边界：不做外挂 SRT；Edge 文本与脚本不一致（数字/英文被展开）时整体回退 estimated；词级时间点用于 cue 对齐与展示，不做卡拉 OK 逐词高亮。
+
 ---
 
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
@@ -2076,6 +2147,8 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] refresh token 落库与 token family：迁移 0012、轮换/宽限期 409/宽限外撤销 family、logout 隔离、改密全撤销、禁用账号、Redis 停机仍刷新、刷新限流、清理保留（第 2.48 部分）通过
 - [ ] agent_task 幂等键与数据库兜底：storage_key 作用域、丢失 Redis 记录后 video/orchestration 复用原任务、DB 唯一约束拒绝重复插入、sales 边界已记录（第 2.49 部分）通过
 - [ ] service token scope 语义：claims 为 `service:internal`、introspect 兼容期双 scope/关闭开关、用户路由 403、内部路由 200（第 2.50 部分）通过
+- [ ] 深研回退可见标识：SSE `done.deep_fallback`、任务 `result.deepFallback`、Web 超时/失败提示、正常完成不显示（第 2.51 部分）通过
+- [ ] TTS 词级时间戳：Edge WordBoundary、words 落库/API、词窗口 cue、句级/不匹配回退、Web 逐词徽标（第 2.52 部分）通过
 - [ ] Redis 主从故障演练：隔离主从、复制校验、`SHUTDOWN NOSAVE` 失败语义、`REPLICAOF NO ONE` 恢复、硬杀回放与 `lease_expired` 回收、端口清理与 6379 未受影响（第 2.42 部分）通过；F1/F6/F5 已记录
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过

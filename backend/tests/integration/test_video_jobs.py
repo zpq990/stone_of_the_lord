@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from app.agents.video.cards import resolve_font_path
 from app.agents.video.renderer import VideoRenderError
 from app.agents.video.schemas import VideoJobCreate
 from app.agents.video.tts import MockTTSProvider
+from app.agents.video.types import SpeechBoundary
 from app.auth.models import AuditLog
 from app.common.principal import Principal
 from app.data_layer.models.generation import AgentTask
@@ -28,6 +30,32 @@ STORYBOARD = (
     '{"shots":[{"sentenceStart":1,"sentenceEnd":1,"visual":"开场"},'
     '{"sentenceStart":2,"sentenceEnd":3,"visual":"展开"}]}'
 )
+
+
+class _WordTTSProvider(MockTTSProvider):
+    """Mock provider that reports word boundaries, keeping punctuation attached."""
+
+    async def synthesize(self, text: str, path: Path) -> list[SpeechBoundary]:
+        boundaries = await super().synthesize(text, path)
+        words: list[SpeechBoundary] = []
+        for boundary in boundaries:
+            word_texts: list[str] = []
+            for character in boundary.text:
+                if character in "。！？!?；;，,、：:" and word_texts:
+                    word_texts[-1] += character
+                else:
+                    word_texts.append(character)
+            step = (boundary.end - boundary.start) / len(word_texts)
+            for offset, word_text in enumerate(word_texts):
+                words.append(
+                    SpeechBoundary(
+                        start=round(boundary.start + step * offset, 4),
+                        end=round(boundary.start + step * (offset + 1), 4),
+                        text=word_text,
+                        kind="word",
+                    )
+                )
+        return words
 
 
 def _headers(login_result: dict) -> dict[str, str]:
@@ -255,6 +283,7 @@ async def test_video_job_storyboard_with_tts_persists_plan_and_timing(
 
     timing = job["subtitleTiming"]
     assert timing["source"] == "tts"
+    assert timing["words"] == []
     assert [cue["text"] for cue in timing["cues"]] == ["第一句", "第二句", "第三句"]
     assert timing["cues"][0]["start"] == 0.0
     assert timing["cues"][1]["start"] == pytest.approx(timing["cues"][0]["end"])
@@ -284,6 +313,40 @@ async def test_video_job_storyboard_with_tts_persists_plan_and_timing(
     assert result["timingSource"] == "tts"
     assert result["shotCount"] == 2
     assert result["cueCount"] == 3
+
+
+async def test_video_job_persists_word_level_timing(env, create_user, login, monkeypatch):
+    await create_user("video_word_timing")
+    headers = _headers(await login("video_word_timing"))
+    image = await _upload(env, headers, filename="a.png", content=PNG, mime="image/png")
+    runner = env.app.state.video_job_runner
+    monkeypatch.setattr(
+        runner,
+        "llm_client",
+        ScriptedLLMClient(script=SCRIPT, storyboard=STORYBOARD),
+    )
+    monkeypatch.setattr(runner, "tts_provider", _WordTTSProvider())
+
+    created = await _create_job(
+        env,
+        headers,
+        image_ids=[image],
+        subtitles=True,
+        tts=True,
+        storyboard=True,
+    )
+    assert created.status_code == 202, created.text
+    body = created.json()
+    await _wait(env)
+
+    detail = await env.client.get(f"/api/v1/agents/video/jobs/{body['jobId']}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    timing = detail.json()["subtitleTiming"]
+    assert timing["source"] == "tts"
+    assert len(timing["words"]) == 9
+    assert "".join(word["text"] for word in timing["words"]) == SCRIPT
+    assert timing["words"][0]["start"] == 0.0
+    assert timing["words"][-1]["end"] == pytest.approx(timing["cues"][-1]["end"])
 
 
 async def test_video_job_storyboard_falls_back_when_llm_invalid(

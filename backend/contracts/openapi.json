@@ -2731,6 +2731,13 @@
             ],
             "title": "Source",
             "type": "string"
+          },
+          "words": {
+            "items": {
+              "$ref": "#/components/schemas/VideoWordOut"
+            },
+            "title": "Words",
+            "type": "array"
           }
         },
         "required": [
@@ -3431,6 +3438,29 @@
           "hasMore"
         ],
         "title": "VideoJobPage",
+        "type": "object"
+      },
+      "VideoWordOut": {
+        "properties": {
+          "end": {
+            "title": "End",
+            "type": "number"
+          },
+          "start": {
+            "title": "Start",
+            "type": "number"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "text"
+        ],
+        "title": "VideoWordOut",
         "type": "object"
       },
       "VisitPlanCreate": {

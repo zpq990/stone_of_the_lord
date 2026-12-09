@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from app.agents.video.types import SpeechBoundary
+from app.agents.video.types import BoundaryKind, SpeechBoundary
 
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;]+|\n+")
 _CHUNK_SPLIT = re.compile(r"[，,、：:]+")
@@ -40,10 +40,18 @@ class SentenceTiming:
 
 
 @dataclass(frozen=True)
+class WordTiming:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True)
 class Timing:
     source: TimingSource
     cues: tuple[Cue, ...]
     sentences: tuple[SentenceTiming, ...]
+    words: tuple[WordTiming, ...] = ()
 
 
 def clean_script(script: str) -> str:
@@ -133,12 +141,32 @@ def build_timing(
     estimated_sentences = _sentence_timings(sentences, chunks_by_sentence, estimated_cues)
 
     if boundaries:
-        windows = _align_sentences_to_boundaries(sentences, boundaries, duration)
-        if windows is not None:
-            tts_result = _tts_cues(sentences, chunks_by_sentence, windows, duration)
-            if tts_result is not None:
-                cues, sentence_timings = tts_result
-                return Timing("tts", tuple(cues), tuple(sentence_timings))
+        parsed = _boundary_windows(boundaries, duration)
+        if parsed is not None:
+            windows = _align_segments_to_boundaries(sentences, parsed, duration)
+            if windows is not None:
+                all_chunks = [chunk for chunks in chunks_by_sentence for chunk in chunks]
+                chunk_windows = _align_segments_to_boundaries(all_chunks, parsed, duration)
+                tts_result = _tts_cues(
+                    sentences,
+                    chunks_by_sentence,
+                    windows,
+                    duration,
+                    chunk_windows=chunk_windows,
+                )
+                if tts_result is not None:
+                    cues, sentence_timings = tts_result
+                    words: tuple[WordTiming, ...] = ()
+                    if all(window.kind == "word" for window in parsed):
+                        words = tuple(
+                            WordTiming(
+                                start=round(window.start, 3),
+                                end=round(window.end, 3),
+                                text=window.text,
+                            )
+                            for window in parsed
+                        )
+                    return Timing("tts", tuple(cues), tuple(sentence_timings), words)
 
     return Timing("estimated", tuple(estimated_cues), tuple(estimated_sentences))
 
@@ -194,22 +222,24 @@ def _normalize_for_match(text: str) -> str:
     return _NON_WORD.sub("", text)
 
 
-def _align_sentences_to_boundaries(
-    sentences: Sequence[str],
-    boundaries: Sequence[SpeechBoundary],
-    duration: float,
-) -> list[tuple[float, float]] | None:
-    """Map normalized character positions to speech time; None means no alignment."""
-    normalized_sentences = [_normalize_for_match(sentence) for sentence in sentences]
-    if not all(normalized_sentences):
-        return None
+@dataclass(frozen=True)
+class _BoundaryWindow:
+    text: str
+    normalized: str
+    start: float
+    end: float
+    kind: BoundaryKind
 
-    normalized_boundaries: list[str] = []
-    windows: list[tuple[float, float]] = []
+
+def _boundary_windows(
+    boundaries: Sequence[SpeechBoundary], duration: float
+) -> list[_BoundaryWindow] | None:
+    """Normalize usable boundaries and clamp them to the audio duration."""
+    windows: list[_BoundaryWindow] = []
     previous_start = -1.0
     for boundary in boundaries:
-        text = _normalize_for_match(boundary.text)
-        if not text:
+        normalized = _normalize_for_match(boundary.text)
+        if not normalized:
             continue
         start = min(max(0.0, boundary.start), duration)
         end = min(max(0.0, boundary.end), duration)
@@ -218,16 +248,34 @@ def _align_sentences_to_boundaries(
         if start + 1e-6 < previous_start:
             return None
         previous_start = start
-        normalized_boundaries.append(text)
-        windows.append((start, end))
-    if not windows:
+        windows.append(
+            _BoundaryWindow(
+                text=boundary.text,
+                normalized=normalized,
+                start=start,
+                end=end,
+                kind=boundary.kind,
+            )
+        )
+    return windows or None
+
+
+def _align_segments_to_boundaries(
+    segments: Sequence[str],
+    boundary_windows: Sequence[_BoundaryWindow],
+    duration: float,
+) -> list[tuple[float, float]] | None:
+    """Map normalized character positions to speech time; None means no alignment."""
+    normalized_segments = [_normalize_for_match(segment) for segment in segments]
+    if not all(normalized_segments):
         return None
-    if "".join(normalized_boundaries) != "".join(normalized_sentences):
+    if "".join(window.normalized for window in boundary_windows) != "".join(normalized_segments):
         return None
 
+    windows = [(window.start, window.end) for window in boundary_windows]
     offsets = [0]
-    for text in normalized_boundaries:
-        offsets.append(offsets[-1] + len(text))
+    for window in boundary_windows:
+        offsets.append(offsets[-1] + len(window.normalized))
     total_chars = offsets[-1]
     if total_chars <= 0:
         return None
@@ -261,17 +309,17 @@ def _align_sentences_to_boundaries(
             return windows[index - 1][1]
         return interpolate(position, index - 1)
 
-    sentence_windows: list[tuple[float, float]] = []
+    segment_windows: list[tuple[float, float]] = []
     cursor = 0
-    for normalized in normalized_sentences:
+    for normalized in normalized_segments:
         start_position = cursor
         end_position = cursor + len(normalized)
         cursor = end_position
-        sentence_windows.append((time_at_start(start_position), time_at_end(end_position)))
+        segment_windows.append((time_at_start(start_position), time_at_end(end_position)))
 
     adjusted: list[tuple[float, float]] = []
     previous_end = 0.0
-    for start, end in sentence_windows:
+    for start, end in segment_windows:
         start = max(start, previous_end)
         end = min(duration, end)
         if end - start < 0.01:
@@ -286,10 +334,15 @@ def _tts_cues(
     chunks_by_sentence: Sequence[list[str]],
     windows: Sequence[tuple[float, float]],
     duration: float,
+    *,
+    chunk_windows: Sequence[tuple[float, float]] | None = None,
 ) -> tuple[list[Cue], list[SentenceTiming]] | None:
     cues: list[Cue] = []
     sentence_timings: list[SentenceTiming] = []
     previous_end = 0.0
+    total_chunks = sum(len(chunks) for chunks in chunks_by_sentence)
+    aligned = chunk_windows is not None and len(chunk_windows) == total_chunks
+    chunk_index = 0
     for index, (sentence, chunks, window) in enumerate(
         zip(sentences, chunks_by_sentence, windows, strict=True)
     ):
@@ -301,17 +354,24 @@ def _tts_cues(
         cursor = max(window_start, previous_end)
         cue_start = len(cues)
         for position, (chunk, weight) in enumerate(zip(chunks, weights, strict=True)):
-            start = min(cursor, duration)
-            if position == len(chunks) - 1:
-                end = window_end
+            if aligned:
+                assert chunk_windows is not None
+                target_start, target_end = chunk_windows[chunk_index]
+                start = min(max(target_start, cursor), duration)
+                end = min(max(target_end, start + 0.001), duration)
             else:
-                end = min(
-                    window_end,
-                    start + (window_end - window_start) * weight / total_weight,
-                )
-            end = min(max(end, start + 0.001), duration)
+                start = min(cursor, duration)
+                if position == len(chunks) - 1:
+                    end = window_end
+                else:
+                    end = min(
+                        window_end,
+                        start + (window_end - window_start) * weight / total_weight,
+                    )
+                end = min(max(end, start + 0.001), duration)
             cues.append(Cue(start=round(start, 3), end=round(end, 3), text=chunk))
             cursor = end
+            chunk_index += 1
         sentence_timings.append(
             SentenceTiming(
                 index=index,

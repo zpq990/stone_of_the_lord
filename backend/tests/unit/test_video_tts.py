@@ -73,7 +73,7 @@ async def test_edge_tts_passes_voice_and_rate(
     boundaries = await provider.synthesize("你好", path)
 
     assert path.read_bytes() == b"fake-mp3"
-    assert _FakeCommunicate.calls == [("你好", "zh-CN-XiaoxiaoNeural", "+10%", "SentenceBoundary")]
+    assert _FakeCommunicate.calls == [("你好", "zh-CN-XiaoxiaoNeural", "+10%", "WordBoundary")]
     assert boundaries == []
 
 
@@ -97,8 +97,28 @@ async def test_edge_tts_parses_sentence_boundary_metadata(
     boundaries = await provider.synthesize("你好。世界！", tmp_path / "voice.mp3")
 
     assert boundaries == [
-        SpeechBoundary(start=0.1, end=1.4, text="你好。"),
-        SpeechBoundary(start=1.45, end=2.0, text="世界！"),
+        SpeechBoundary(start=0.1, end=1.4, text="你好。", kind="sentence"),
+        SpeechBoundary(start=1.45, end=2.0, text="世界！", kind="sentence"),
+    ]
+
+
+async def test_edge_tts_parses_word_boundary_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _FakeCommunicate.calls = []
+    _FakeCommunicate.metadata = [
+        {"type": "WordBoundary", "offset": 1_000_000, "duration": 2_000_000, "text": "你好"},
+        {"type": "WordBoundary", "offset": 3_500_000, "duration": 1_500_000, "text": "世界"},
+    ]
+    fake_module = types.SimpleNamespace(Communicate=_FakeCommunicate)
+    monkeypatch.setattr(tts_module, "_load_edge_tts", lambda: fake_module)
+    provider = EdgeTTSProvider(voice="zh-CN-XiaoxiaoNeural", rate="+0%", timeout_seconds=5)
+
+    boundaries = await provider.synthesize("你好世界", tmp_path / "voice.mp3")
+
+    assert boundaries == [
+        SpeechBoundary(start=0.1, end=0.3, text="你好", kind="word"),
+        SpeechBoundary(start=0.35, end=0.5, text="世界", kind="word"),
     ]
 
 

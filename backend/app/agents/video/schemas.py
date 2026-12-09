@@ -55,9 +55,16 @@ class VideoCueOut(CamelModel):
     text: str
 
 
+class VideoWordOut(CamelModel):
+    start: float
+    end: float
+    text: str
+
+
 class SubtitleTimingOut(CamelModel):
     source: Literal["tts", "estimated"]
     cues: list[VideoCueOut] = Field(default_factory=list)
+    words: list[VideoWordOut] = Field(default_factory=list)
 
 
 class StoryboardShotOut(CamelModel):

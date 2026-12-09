@@ -65,7 +65,8 @@ def _parse_boundary_metadata(path: Path) -> list[SpeechBoundary]:
             continue
         try:
             payload = json.loads(line)
-            if payload.get("type") not in ("WordBoundary", "SentenceBoundary"):
+            boundary_type = payload.get("type")
+            if boundary_type not in ("WordBoundary", "SentenceBoundary"):
                 continue
             start = float(payload["offset"]) / _TICKS_PER_SECOND
             duration = float(payload["duration"]) / _TICKS_PER_SECOND
@@ -79,6 +80,7 @@ def _parse_boundary_metadata(path: Path) -> list[SpeechBoundary]:
                 start=round(start, 4),
                 end=round(start + duration, 4),
                 text=text,
+                kind="word" if boundary_type == "WordBoundary" else "sentence",
             )
         )
     return boundaries
@@ -111,7 +113,7 @@ class EdgeTTSProvider:
                 text,
                 self.voice,
                 rate=self.rate,
-                boundary="SentenceBoundary",
+                boundary="WordBoundary",
             )
             await asyncio.wait_for(
                 communicate.save(str(path), str(metadata_path)),

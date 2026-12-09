@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
+
+BoundaryKind = Literal["word", "sentence"]
 
 
 @dataclass(frozen=True)
@@ -13,6 +16,7 @@ class SpeechBoundary:
     start: float
     end: float
     text: str
+    kind: BoundaryKind = "sentence"
 
 
 @dataclass(frozen=True)
