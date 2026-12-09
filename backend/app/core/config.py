@@ -45,6 +45,13 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://postgres@127.0.0.1:5432/stone_agent_dev"
     redis_url: str = "redis://127.0.0.1:6379/0"
+    # Redis HA: when sentinel URLs are set, the app discovers the current master
+    # through Sentinel. The client stays a plain redis.asyncio.Redis, so no
+    # caller changes and no key-slot constraints (Redis Cluster is not supported).
+    redis_sentinel_urls: str | None = None
+    redis_sentinel_master: str = "mymaster"
+    redis_sentinel_password: str | None = None
+    redis_sentinel_db: int = Field(default=0, ge=0)
 
     storage_backend: Literal["minio", "local"] = "minio"
     minio_endpoint: str = "127.0.0.1:9561"
@@ -253,6 +260,19 @@ class Settings(BaseSettings):
         return tuple(engine.strip() for engine in self.search_engines.split(",") if engine.strip())
 
     @property
+    def redis_sentinel_list(self) -> tuple[tuple[str, int], ...]:
+        if not self.redis_sentinel_urls:
+            return ()
+        result: list[tuple[str, int]] = []
+        for raw in self.redis_sentinel_urls.split(","):
+            entry = raw.strip()
+            if not entry:
+                continue
+            host, _, port = entry.rpartition(":")
+            result.append((host, int(port)))
+        return tuple(result)
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
@@ -301,6 +321,14 @@ class Settings(BaseSettings):
                 "STONE_INSTANCE_GUARD_INTERVAL_SECONDS must be smaller than "
                 "STONE_INSTANCE_GUARD_TTL_SECONDS"
             )
+        if self.redis_sentinel_urls:
+            for raw in self.redis_sentinel_urls.split(","):
+                entry = raw.strip()
+                if not entry:
+                    continue
+                host, sep, port = entry.rpartition(":")
+                if not sep or not host or not port.isdigit() or not (1 <= int(port) <= 65535):
+                    raise ValueError(f"Invalid Redis Sentinel address: {entry}")
         return self
 
 

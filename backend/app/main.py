@@ -47,6 +47,7 @@ from app.common.metrics import (
     render_metrics,
     set_instance_info,
 )
+from app.common.redis_client import build_redis
 from app.common.shutdown import ShutdownBudget, wait_bounded
 from app.common.task_stream import TaskStreamStore
 from app.common.tracing import TraceMiddleware
@@ -155,13 +156,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.metrics_enabled:
             set_instance_info(settings.instance_id)
         session_factory = create_session_factory(engine)
-        from redis.asyncio import Redis
-
-        redis = Redis.from_url(
-            settings.redis_url,
-            decode_responses=True,
-            socket_connect_timeout=settings.redis_operation_timeout_seconds,
-        )
+        redis_clients = build_redis(settings)
+        redis = redis_clients.client
         task_stream = TaskStreamStore(
             redis,
             ttl_seconds=settings.task_stream_ttl_seconds,
@@ -460,7 +456,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     min(1.0, budget.remaining()),
                 )
             await wait_bounded("event bus", event_bus.close(), min(1.0, budget.remaining()))
-            await wait_bounded("redis", redis.aclose(), min(1.0, budget.remaining()))
+            await wait_bounded("redis", redis_clients.aclose(), min(1.0, budget.remaining()))
             await wait_bounded("database engine", engine.dispose(), min(1.0, budget.remaining()))
             register_db_pool(None)
 
