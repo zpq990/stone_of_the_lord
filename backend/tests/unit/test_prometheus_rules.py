@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 PROMETHEUS_DIR = PROJECT_ROOT / "infra" / "prometheus"
 RULES_PATH = PROMETHEUS_DIR / "rules" / "stone-alerts.yml"
 CONFIG_PATH = PROMETHEUS_DIR / "prometheus.example.yml"
+ALERTMANAGER_PATH = PROMETHEUS_DIR / "alertmanager.example.yml"
 
 _DURATION_RE = re.compile(r"^(?:\d+(?:ms|s|m|h|d|w|y))+$")
 _METRIC_RE = re.compile(r"(?<![\w])stone_[a-z0-9_]+")
@@ -266,8 +267,13 @@ def test_rate_and_increase_use_counters() -> None:
 
 def test_scrape_example_is_consistent() -> None:
     config = _load(CONFIG_PATH)
-    assert "alerting" not in config
     assert "remote_write" not in config
+
+    alerting = config["alerting"]["alertmanagers"]
+    alertmanagers = [
+        target for static in alerting[0]["static_configs"] for target in static["targets"]
+    ]
+    assert alertmanagers == ["127.0.0.1:9573"]
 
     rule_files = config["rule_files"]
     assert rule_files
@@ -287,3 +293,28 @@ def test_scrape_example_is_consistent() -> None:
         job_name for rule in _rules(document) for job_name in _UP_JOB_RE.findall(rule["expr"])
     }
     assert referenced_jobs == {"stone-agent"}
+
+
+def test_alertmanager_example_routes_to_webhook() -> None:
+    config = _load(ALERTMANAGER_PATH)
+    receivers = {receiver["name"]: receiver for receiver in config["receivers"]}
+    route_receiver = config["route"]["receiver"]
+    assert route_receiver in receivers
+
+    hooks = receivers[route_receiver]["webhook_configs"]
+    assert hooks
+    assert hooks[0]["url"].startswith("http://")
+    assert hooks[0]["send_resolved"] is True
+
+    critical_routes = [
+        route for route in config["route"].get("routes", []) if route.get("matchers")
+    ]
+    assert critical_routes
+    assert any(
+        any("severity" in match and "critical" in match for match in route["matchers"])
+        for route in critical_routes
+    )
+    inhibited = config["inhibit_rules"]
+    assert inhibited
+    assert inhibited[0]["source_matchers"][0] == 'alertname = "StoneWorkerDown"'
+    assert inhibited[0]["equal"] == ["instance"]

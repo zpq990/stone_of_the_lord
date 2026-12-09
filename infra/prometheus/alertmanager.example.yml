@@ -1,0 +1,40 @@
+# Stone Agent Alertmanager 示例配置。
+#
+# 仅作部署参考：本文件不被 infra/docker-compose.yml 或 CI 自动加载。
+# 端口约定：Alertmanager 使用 9573（见 docs/端口分配.md）。
+# 部署、通知路由与本地验证步骤见 docs/告警规则.md。
+#
+# 把 receivers 中的 URL 换成真实通知渠道（Webhook / 邮件 / Slack / PagerDuty）。
+# 本地验证可用一个最小 HTTP 接收器（见 docs/告警规则.md §3.1）。
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default-webhook
+  group_by: ["alertname", "instance"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+  routes:
+    # critical 告警缩短等待与重复间隔；默认路由会继续应用。
+    - matchers:
+        - severity = "critical"
+      receiver: default-webhook
+      group_wait: 10s
+      repeat_interval: 1h
+
+inhibit_rules:
+  # 进程不可达时，抑制同实例的派生告警，避免告警风暴。
+  - source_matchers:
+      - alertname = "StoneWorkerDown"
+    target_matchers:
+      - severity =~ "warning|critical"
+    equal: ["instance"]
+
+receivers:
+  - name: default-webhook
+    webhook_configs:
+      - url: "http://127.0.0.1:9598/webhook"
+        send_resolved: true
