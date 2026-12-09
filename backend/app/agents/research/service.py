@@ -112,6 +112,7 @@ class ResearchService:
                     return RetrievalResult(hits=[], degraded=True)
 
             async def collect_evidence() -> DeepResearchOutcome:
+                fallback_reason: str | None = None
                 if request.depth == "deep":
                     graph = DeepResearchGraph(
                         settings=self.settings,
@@ -125,12 +126,14 @@ class ResearchService:
                             timeout=self.settings.research_deep_timeout_seconds,
                         )
                     except TimeoutError:
+                        fallback_reason = "timeout"
                         metrics.RESEARCH_DEEP_RUNS.labels(result="fallback_timeout").inc()
                         metrics.RESEARCH_DEEP_DURATION.labels(result="fallback_timeout").observe(
                             time.monotonic() - started
                         )
                         logger.warning("deep research timed out; falling back to standard search")
                     except Exception:
+                        fallback_reason = "error"
                         metrics.RESEARCH_DEEP_RUNS.labels(result="fallback_error").inc()
                         metrics.RESEARCH_DEEP_DURATION.labels(result="fallback_error").observe(
                             time.monotonic() - started
@@ -157,6 +160,7 @@ class ResearchService:
                     degraded=outcome.degraded,
                     cache_hit=outcome.cache_hit,
                     rounds=0,
+                    fallback=fallback_reason,
                 )
 
             evidence, history_result = await asyncio.gather(
@@ -205,6 +209,7 @@ class ResearchService:
                 degraded=degraded,
                 retrieval_degraded=history_result.degraded,
                 search_cache_hit=evidence.cache_hit,
+                deep_fallback=evidence.fallback,
             )
 
         async def persist(text: str, prepared: PreparedGeneration) -> dict[str, Any]:

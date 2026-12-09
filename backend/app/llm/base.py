@@ -34,6 +34,9 @@ class PreparedGeneration:
     degraded: bool = False
     retrieval_degraded: bool = False
     search_cache_hit: bool = False
+    # Deep-research graph fallback reason ("timeout" | "error"), None if the
+    # deep graph completed or the request used standard depth.
+    deep_fallback: str | None = None
 
 
 class LLMClient(Protocol):

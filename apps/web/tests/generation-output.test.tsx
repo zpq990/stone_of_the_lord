@@ -48,6 +48,50 @@ describe("GenerationOutput search cache hint", () => {
   });
 });
 
+describe("GenerationOutput deep research fallback hint", () => {
+  it("explains a timeout fallback", () => {
+    render(
+      <GenerationOutput
+        state={doneState({ deepFallback: "timeout" })}
+        intent="research"
+        onCancel={() => {}}
+      />,
+    );
+
+    expect(
+      screen.getByText("深度调研超时，本次已回退为普通搜索。"),
+    ).toBeInTheDocument();
+  });
+
+  it("explains an error fallback", () => {
+    render(
+      <GenerationOutput
+        state={doneState({ deepFallback: "error" })}
+        intent="research"
+        onCancel={() => {}}
+      />,
+    );
+
+    expect(
+      screen.getByText("深度调研失败，本次已回退为普通搜索。"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no fallback hint when deep research completed", () => {
+    render(
+      <GenerationOutput
+        state={doneState({ deepFallback: null })}
+        intent="research"
+        onCancel={() => {}}
+      />,
+    );
+
+    expect(
+      screen.queryByText(/深度调研.*回退为普通搜索/),
+    ).not.toBeInTheDocument();
+  });
+});
+
 describe("GenerationOutput background cancel", () => {
   it("offers a server cancel action after stopping receipt", () => {
     const onCancelBackground = vi.fn();

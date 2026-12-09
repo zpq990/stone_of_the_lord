@@ -476,6 +476,7 @@ class GenerationRunner:
                         "resultId": result_id,
                         "model": model.alias,
                         "searchCacheHit": prepared.search_cache_hit,
+                        "deepFallback": prepared.deep_fallback,
                     },
                     trace_id=trace_id,
                 )
@@ -486,6 +487,7 @@ class GenerationRunner:
                     "search_degraded": prepared.degraded,
                     "retrieval_degraded": prepared.retrieval_degraded,
                     "search_cache_hit": prepared.search_cache_hit,
+                    "deep_fallback": prepared.deep_fallback,
                 }
                 done_id = await publish("done", done_payload, refresh_ttl=True)
                 if not state["consumer_closed"]:

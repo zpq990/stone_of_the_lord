@@ -27,6 +27,7 @@ export interface AggregateStreamState {
   searchDegraded?: boolean;
   retrievalDegraded?: boolean;
   searchCacheHit?: boolean;
+  deepFallback?: string | null;
 }
 
 export interface AggregateState {
@@ -177,6 +178,7 @@ export function reduceAggregateEvent(
       searchDegraded: Boolean(payload.search_degraded),
       retrievalDegraded: Boolean(payload.retrieval_degraded),
       searchCacheHit: Boolean(payload.search_cache_hit),
+      deepFallback: asString(payload.deep_fallback) ?? null,
     });
   }
 

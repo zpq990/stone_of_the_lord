@@ -161,6 +161,7 @@ export function GenerationOutput({
     searchDegraded,
     retrievalDegraded,
     searchCacheHit,
+    deepFallback,
     error,
     background,
     backgroundCancelled,
@@ -270,6 +271,16 @@ export function GenerationOutput({
         {searchDegraded ? (
           <p className="text-xs text-muted-foreground">
             本次未使用搜索或搜索无结果，内容基于模型知识生成。
+          </p>
+        ) : null}
+
+        {deepFallback ? (
+          <p className="text-xs text-muted-foreground">
+            {deepFallback === "timeout"
+              ? "深度调研超时，本次已回退为普通搜索。"
+              : deepFallback === "error"
+                ? "深度调研失败，本次已回退为普通搜索。"
+                : "深度调研未完成，本次已回退为普通搜索。"}
           </p>
         ) : null}
 

@@ -143,6 +143,7 @@ async def test_research_deep_mode_streams_and_records_depth(env, create_user, lo
     assert "token" in events
     assert events[-1] == "done"
     done = frames[-1][1]
+    assert done["deep_fallback"] is None
 
     fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
     assert fetched.status_code == 200, fetched.text
@@ -234,6 +235,7 @@ async def test_research_deep_falls_back_when_graph_fails(env, create_user, login
     assert frames[0][0] == "meta"
     assert frames[-1][0] == "done"
     done = frames[-1][1]
+    assert done["deep_fallback"] == "error"
 
     fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
     assert fetched.status_code == 200, fetched.text
@@ -272,10 +274,14 @@ async def test_research_deep_timeout_falls_back(env, create_user, login, monkeyp
     frames = parse_sse(response.text)
     assert frames[-1][0] == "done"
     done = frames[-1][1]
+    assert done["deep_fallback"] == "timeout"
 
     fetched = await env.client.get(f"/api/v1/agents/research/{done['result_id']}", headers=headers)
     assert fetched.status_code == 200, fetched.text
     assert "Mock" in fetched.json()["contentMd"]
+    task = await env.client.get(f"/api/v1/tasks/{done['task_id']}", headers=headers)
+    assert task.status_code == 200, task.text
+    assert task.json()["result"]["deepFallback"] == "timeout"
     assert (
         metrics.REGISTRY.get_sample_value(
             "stone_research_deep_runs_total", {"result": "fallback_timeout"}

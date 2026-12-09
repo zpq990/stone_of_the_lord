@@ -43,6 +43,9 @@ class DeepResearchOutcome:
     degraded: bool
     cache_hit: bool
     rounds: int
+    # Set only when the deep graph did not complete and the caller fell back to
+    # a standard search: "timeout" | "error".
+    fallback: str | None = None
 
 
 def _normalize_query(value: str) -> str:
