@@ -9,10 +9,10 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音 + 字幕精确时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级 + 编排 step 级 fencing 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.41）；风险与已知问题见 `docs/风险与已知问题.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.44）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/句级时间戳/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**。
 - **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/Sentinel 自动切换、F8 主从复制丢写与 F9 DB 唯一约束、refresh 端点限流/access token 撤销；逐字时间戳/外挂字幕、TTS 音色选择 UI/配音素材入库、上传配额/魔数、每用户 LLM 成本配额。
 
 因此验证分三档：
@@ -1710,6 +1710,106 @@ redis-cli -p 9577 SAVE && redis-cli -p 9577 SHUTDOWN NOSAVE
 
 - 边界：F8 主从异步复制丢写、F9 DB 唯一约束、logout/改密 best-effort 残留、refresh 端点限流、access token 撤销仍见风险文档。
 - 清理：停止 app 与 9577；确认 6379 `PONG`、`DBSIZE` 不变、9560/9577 无监听。
+
+### 2.45 编排 step 级 fencing（v1.42）
+
+```bash
+# 1. 聚焦门
+cd backend
+uv run pytest tests/unit/test_orchestration_step_fencing.py \
+  tests/integration/test_orchestration_runs.py -q
+# 预期：全通过；覆盖 step owner 落库、错误 owner/终态条件更新 0 行、取消竞态不抛错
+
+# 2. 真实服务（真实 DB/Redis + mock LLM + 真实 ffmpeg，imageSource=generate）
+cd backend
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none STONE_VIDEO_TTS_PROVIDER=none \
+  STONE_INSTANCE_ID=smoke-v142 uv run uvicorn app.main:app --port 9560 --workers 1
+# 另开终端：登录 → 建客户名片 → 创建编排（imageSource=generate）→ 轮询 run 到 completed
+
+# 3. 数据库核对（psql 或 asyncpg）
+SELECT name,status,owner_id FROM orchestration_step WHERE run_id='<runId>' ORDER BY seq;
+# 预期：collect/video 均 completed 且 owner_id=smoke-v142
+UPDATE orchestration_step SET progress=77
+ WHERE id='<video step id>' AND owner_id='worker-b' AND status IN ('queued','running')
+ RETURNING id;
+# 预期：0 行（错误 owner 被 fence）
+UPDATE orchestration_step SET progress=77
+ WHERE id='<video step id>' AND owner_id='smoke-v142' AND status IN ('queued','running')
+ RETURNING id;
+# 预期：0 行（已终态，迟到进度写被 fence），行仍 completed/100
+```
+
+- 边界：编排 run 尚不支持执行级接管，因此没有 step owner 转移；通用 management/data 路由写入未逐个审计。
+- 清理：停止 9560；确认 Redis/DB 未受影响。
+
+### 2.46 Prometheus/Alertmanager 本地部署与通知路由（v1.43）
+
+> 无需 Docker；使用官方 Windows amd64 发布包，可在临时目录运行。二进制不入库。
+
+```bash
+# 1. 下载解压后先做静态校验
+promtool check rules infra/prometheus/rules/stone-alerts.yml
+# 预期：SUCCESS: 27 rules found
+promtool check config infra/prometheus/prometheus.example.yml
+amtool check-config infra/prometheus/alertmanager.example.yml
+# 预期：SUCCESS（规则文件、alerting 指向、Webhook receiver/子路由/抑制规则均可解析）
+
+# 2. 启动真实后端（9560，STONE_METRICS_ENABLED 默认开启）后启动：
+#    Prometheus 9570，scrape 9560 + 一个故意不可达 target（如 9599）
+#    Alertmanager 9573，Webhook receiver 指向本地接收器 9598
+
+# 3. 抓取与规则
+curl -s http://127.0.0.1:9570/api/v1/targets | head
+# 预期：真实 target up，死 target down
+curl -s http://127.0.0.1:9570/api/v1/rules | head
+# 预期：四组规则 health=ok，无表达式错误；StoneWorkerDown pending -> firing（for: 2m）
+curl -s http://127.0.0.1:9573/api/v2/alerts
+# 预期：firing 告警；Webhook 收到 status=firing，
+#       含 severity/component/instance/summary/description
+
+# 4. 恢复死 target（任意 200 /metrics）后
+# 预期：Alertmanager 收到 status=resolved（send_resolved: true），两端 alerts 清空
+```
+
+- 边界：生产通知渠道（邮件/Slack/PagerDuty）、Alertmanager HA/集群、静默与真实抑制演练、Grafana、TLS/反代未验证。
+- 清理：停止 9560/9570/9573/9598/9599；确认端口释放。
+
+### 2.47 Redis Sentinel 自动故障转移（v1.44）
+
+> 需要本机 Redis 8.x 二进制（含 `redis-sentinel`）。实验端口 6380-6382 / 26379-26381，**不要动开发 Redis 6379**。Windows 下 Redis 配置文件用相对路径 + 在实验目录启动，避免非 ASCII 路径。
+
+```bash
+# 1. 聚焦门
+cd backend
+uv run pytest tests/unit/test_redis_client.py -q
+# 预期：4 passed（直接模式 / Sentinel 模式 / 地址校验 / 解析）
+
+# 2. 启动 1 master + 2 replica + 3 sentinel（quorum 2、down-after 2000ms、failover-timeout 10000ms）
+#    master 6380；replica 6381/6382 `replicaof 127.0.0.1 6380`；sentinel 26379-26381
+redis-cli -p 6380 info replication | grep connected_slaves          # 2
+redis-cli -p 26379 sentinel get-master-addr-by-name stone-master    # 6380
+# 三个 Sentinel 都应报告 6380，且互相发现（sentinel sentinels <name>）
+
+# 3. 应用以 Sentinel 模式启动（真实 DB/Redis + mock LLM/search）
+cd backend
+STONE_REDIS_SENTINEL_URLS=127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381 \
+STONE_REDIS_SENTINEL_MASTER=stone-master \
+STONE_LLM_PROVIDER=mock STONE_SEARCH_PROVIDER=none STONE_VIDEO_TTS_PROVIDER=none \
+  uv run uvicorn app.main:app --port 9560 --workers 1
+# 预期：/ready 四项全绿；登录、refresh、research 均 200；master dbsize>0 且 replica 同步
+
+# 4. 杀 master 并等待提升
+#    taskkill /F <6380 PID>
+#    轮询 sentinel get-master-addr-by-name stone-master，直至变为 6381
+#    /ready、/auth/me、/auth/refresh、research 全部 200（应用未重启）
+#    重启 6380 后 INFO replication：role:slave、master_port:6381、link up
+
+# 5. 清理
+#    停止 9560/6380-6382/26379-26381，删除临时数据目录；redis-cli -p 6379 ping 应为 PONG
+```
+
+- 语义：故障瞬间在途命令可能失败，应用不做命令级自动重试；多数路径按既有降级返回 503，后续请求自动连到新 master。RPO > 0（异步复制）。
+- 边界：跨主机/网络分区、Sentinel 自身故障/脑裂、ACL/TLS、持久化/RPO 未验证；Redis Cluster 未采用（见 `docs/Redis高可用.md`）。
 
 ---
 
