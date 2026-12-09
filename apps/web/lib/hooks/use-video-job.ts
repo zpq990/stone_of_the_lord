@@ -57,6 +57,12 @@ export function toSubmissionError(error: unknown): VideoSubmissionError {
       message = "素材库没有可用图片，请先上传或选择图片";
     } else if (reason === "no_images") {
       message = "请至少选择或上传 1 张图片";
+    } else if (reason === "storage_quota_exceeded") {
+      message = "上传空间不足，请清理素材后重试";
+    } else if (reason === "file_content_mismatch") {
+      message = "文件内容与类型不匹配，请检查文件";
+    } else if (reason === "empty_file") {
+      message = "不能上传空文件";
     }
     return {
       code: error.code,

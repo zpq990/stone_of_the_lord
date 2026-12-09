@@ -239,6 +239,18 @@ class DataLayerService:
             instance = await repository.get(spec, entity_id, tenant_id, user_id)
             return cast(dict[str, Any], jsonable_encoder(serialize_model(instance)))
 
+    async def material_bytes_used(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        *,
+        source: str | None = None,
+    ) -> int:
+        spec = get_spec("material")
+        async with self._uow_factory() as uow:
+            repository = Repository(uow.session)
+            return await repository.sum_size_bytes(spec, tenant_id, user_id, source=source)
+
     async def list(
         self,
         entity: str,

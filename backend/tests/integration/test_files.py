@@ -40,6 +40,47 @@ async def test_file_rejects_unsupported_mime(env, create_user, login):
     assert rejected.json()["code"] == "validation_error"
 
 
+async def test_file_rejects_content_mismatch_and_empty_file(env, create_user, login):
+    await create_user("mira")
+    result = await login("mira")
+    headers = {"Authorization": f"Bearer {result['accessToken']}"}
+
+    mismatched = await env.client.post(
+        "/api/v1/files",
+        headers=headers,
+        files={"file": ("fake.png", b"plain text", "image/png")},
+    )
+    assert mismatched.status_code == 400, mismatched.text
+    assert mismatched.json()["details"]["reason"] == "file_content_mismatch"
+
+    empty = await env.client.post(
+        "/api/v1/files",
+        headers=headers,
+        files={"file": ("empty.txt", b"", "text/plain")},
+    )
+    assert empty.status_code == 400, empty.text
+    assert empty.json()["details"]["reason"] == "empty_file"
+
+
+async def test_file_upload_enforces_user_storage_quota(env, create_user, login, monkeypatch):
+    await create_user("nora")
+    result = await login("nora")
+    headers = {"Authorization": f"Bearer {result['accessToken']}"}
+    monkeypatch.setattr(env.app.state.settings, "upload_user_quota_bytes", 4)
+
+    rejected = await env.client.post(
+        "/api/v1/files",
+        headers=headers,
+        files={"file": ("note.txt", b"hello", "text/plain")},
+    )
+    assert rejected.status_code == 413, rejected.text
+    details = rejected.json()["details"]
+    assert details["reason"] == "storage_quota_exceeded"
+    assert details["usedBytes"] == 0
+    assert details["limitBytes"] == 4
+    assert details["requestedBytes"] == 5
+
+
 async def test_file_is_user_isolated(env, create_user, login):
     await create_user("pablo")
     await create_user("quinn")

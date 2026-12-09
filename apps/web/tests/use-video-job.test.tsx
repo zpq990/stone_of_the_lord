@@ -198,4 +198,24 @@ describe("toSubmissionError", () => {
       "素材库没有可用图片，请先上传或选择图片",
     );
   });
+
+  it("maps upload quota and content errors to Chinese messages", () => {
+    const quota = new ApiError(413, "file_too_large", "quota", {
+      details: { reason: "storage_quota_exceeded" },
+    });
+    const mismatch = new ApiError(400, "validation_error", "mismatch", {
+      details: { reason: "file_content_mismatch" },
+    });
+    const empty = new ApiError(400, "validation_error", "empty", {
+      details: { reason: "empty_file" },
+    });
+
+    expect(toSubmissionError(quota).message).toBe(
+      "上传空间不足，请清理素材后重试",
+    );
+    expect(toSubmissionError(mismatch).message).toBe(
+      "文件内容与类型不匹配，请检查文件",
+    );
+    expect(toSubmissionError(empty).message).toBe("不能上传空文件");
+  });
 });

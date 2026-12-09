@@ -9,11 +9,11 @@ description: Stone Agent（多系统 Agent 交互系统）的提交前验证清�
 
 ## 0. 当前项目状态（动手前先读）
 
-项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音（音色/语速可选） + 字幕词级时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级 + 编排 step 级 fencing 已实现**：
+项目当前处于 **M1 + Web UI + 视频子 Agent（可选字幕烧录 + TTS 自动配音（音色/语速可选） + 字幕词级时间戳 + AI 分镜 + 素材语义挑选 + Pillow 生成式数据卡片）+ 数据 → 视频编排 + 取消/重试 + 编排检索 + 素材库复用（普通视频页/编排页）+ 上传魔数校验/用户存储配额 + NL 销售执行 + 多子流聚合/自动多意图建议/aggregate 输入拆分 + 搜索 Tool（按用户 Redis 缓存）+ 任务所有权与租约（多 worker 安全基础）+ 编排与独立视频/生成任务跨 worker 取消 + Redis 并发槽租约 + SSE 跨 worker token 回放 + Redis 共享熔断 + 有界 shutdown + 周期回收 advisory lock 互斥 + NATS JetStream 事件总线（可选后端）+ research 深度调研图（LangGraph）+ Prometheus 指标与多 worker 压测脚本 + Redis 主从手动演练 + 限流/API Key/幂等/刷新令牌/取消/槽位/待确认动作的 Redis 降级 + 编排 step 级 fencing 已实现**：
 
-- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.50）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
-- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/词级时间戳/音色与语速/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**、**refresh token 落库 + token family 复用检测 + 刷新限流（v1.45）**、**agent_task 幂等键接线与数据库兜底（v1.46）**、**service token scope 语义清理（v1.47，兼容期双 scope）**、**深研回退用户可见标识（v1.48）**、**TTS 词级时间戳（v1.49，Edge WordBoundary + 词级 cue 对齐）**、**TTS 音色/语速选择（v1.50，选项接口 + 单任务覆盖）**。
-- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/生产 Sentinel 拓扑与网络分区、access token 撤销、sales 写操作的数据库级幂等；外挂字幕、配音素材入库/音色试听与克隆、上传配额/魔数、每用户 LLM 成本配额。
+- 已定稿：`docs/多系统Agent交互系统-架构与详细设计.md`（v1.51）；风险与已知问题见 `docs/风险与已知问题.md`；Redis 高可用见 `docs/Redis高可用.md`。
+- 已实现：`backend/`（FastAPI）、`apps/cli/`（Typer）、调研/文案 SSE、OpenCode Go、模型注册表、SearXNG 适配与 compose 配置、`apps/web/`（全局 / 销售 / 调研 / 文案 / 视频 / 客户数据生成 / 账号/API Key）、网关 LLM 兜底、内部检索、任务状态 SSE、Origin 校验与日志脱敏、pgvector 统一检索与历史 RAG、**全量网关 Pipeline**、**视频子 Agent（字幕/TTS/词级时间戳/音色与语速/AI 分镜/素材语义挑选）**、**数据 → 视频跨 Agent 编排**、**编排取消/失败重试/自动重试一次**、**编排任务纳入统一检索与 query 引用**、**素材库列表与普通视频页/编排页复用**、**NL→销售执行（plan/confirm/cancel + 全局页闭环）**、**多子流聚合与多意图建议**、**Pillow 生成式数据卡片（编排 imageSource=generate）**、**任务 owner/lease/heartbeat 与终态 fencing**、**编排跨 worker 取消**、**独立视频/生成任务跨 worker 取消（Redis 信号 + owner watcher + 取消端点）**、**Redis 并发槽租约（ZSET + 心跳，崩溃自动回收）**、**SSE 生成帧 Redis Stream 落流与按游标跨 worker 回放（Web 自动续传）**、**Redis 共享熔断（per-intent Hash + 探针租约）**、**有界 shutdown（总预算 + 强制取消）**、**周期回收 PostgreSQL advisory lock 互斥**、**NATS JetStream 事件总线（可选，多 worker 共享 durable consumer）**、**research 深度调研图（LangGraph 规划/并行搜索/反思，复用任务与 SSE）**、**编排 step 级 fencing（owner_id + status 条件，v1.42）**、**Prometheus/Alertmanager 本地部署与 Webhook 路由验证（v1.43）**、**Redis Sentinel 自动选主与故障转移验证（v1.44）**、**refresh token 落库 + token family 复用检测 + 刷新限流（v1.45）**、**agent_task 幂等键接线与数据库兜底（v1.46）**、**service token scope 语义清理（v1.47，兼容期双 scope）**、**深研回退用户可见标识（v1.48）**、**TTS 词级时间戳（v1.49，Edge WordBoundary + 词级 cue 对齐）**、**TTS 音色/语速选择（v1.50，选项接口 + 单任务覆盖）**、**上传魔数校验与用户存储配额（v1.51，默认 2 GiB）**。
+- **尚未实现**：跨 Agent LangGraph 编排/checkpoint、执行级恢复、Redis Cluster/生产 Sentinel 拓扑与网络分区、access token 撤销、sales 写操作的数据库级幂等；外挂字幕、配音素材入库/音色试听与克隆、每用户 LLM 成本配额。
 
 因此验证分三档：
 
@@ -2053,6 +2053,31 @@ npm run lint && npm run typecheck && npm run build
 
 ---
 
+### 2.54 上传魔数校验与用户存储配额（v1.51）
+
+> 验证按声明 MIME 的文件头校验、空文件拒绝与用户上传总量配额。
+
+```bash
+cd backend
+uv run pytest tests/unit/test_media.py tests/integration/test_files.py -q
+# 预期：29 passed；PNG/JPEG/WebP/GIF、MP3/WAV/M4A、MP4/MOV/WebM、PDF/Office/文本签名匹配；
+#       文本伪装图片 400 file_content_mismatch；空文件 400 empty_file；配额超限 413 storage_quota_exceeded
+
+# 真实服务（9560，STONE_UPLOAD_USER_QUOTA_BYTES=1000）：
+#   非图片内容 + image/png → 400 file_content_mismatch
+#   已有 118789 字节时再传 185 字节 PNG → 413，details.usedBytes/limitBytes/requestedBytes 正确
+
+cd ../apps/web
+npm test -- use-video-job.test.tsx
+# 预期：错误映射包含“上传空间不足”“文件内容与类型不匹配”“不能上传空文件”
+```
+
+- 语义：配额只统计 `source=user_upload` 的素材；0 表示不限制；单文件类型上限仍先于总量配额生效。
+- 边界：配额检查与素材行创建不在同一把锁内，并发上传可能短暂超限；没有素材删除入口；魔数为文件头启发式校验，不做深度解析/病毒扫描。
+- 本地隔离：`app/__init__.py` 在导入 langchain 前关闭 LangSmith（`LANGCHAIN_TRACING_V2`/`LANGSMITH_TRACING=false`，移除 API Key），pytest 输出不应出现 `api.smith.langchain.com` 连接错误。
+
+---
+
 ## 3. Web UI（Next.js）验证清单（每次改前端后必跑）
 
 ### 3.1 前置
@@ -2185,6 +2210,8 @@ npm run gen:api && git diff --exit-code lib/api/types.ts
 - [ ] 深研回退可见标识：SSE `done.deep_fallback`、任务 `result.deepFallback`、Web 超时/失败提示、正常完成不显示（第 2.51 部分）通过
 - [ ] TTS 词级时间戳：Edge WordBoundary、words 落库/API、词窗口 cue、句级/不匹配回退、Web 逐词徽标（第 2.52 部分）通过
 - [ ] TTS 音色/语速：选项接口、允许列表校验、`tts_voice/tts_rate` 迁移与详情、Edge 单任务覆盖、视频/编排选择器（第 2.53 部分）通过
+- [ ] 上传魔数/配额：MIME 文件头、空文件、用户上传总量、413 细节、Web 中文提示（第 2.54 部分）通过
+- [ ] 本地测试隔离：LangSmith 强制关闭、无 `api.smith.langchain.com` 上报；pytest + Vitest 全部本地运行
 - [ ] Redis 主从故障演练：隔离主从、复制校验、`SHUTDOWN NOSAVE` 失败语义、`REPLICAOF NO ONE` 恢复、硬杀回放与 `lease_expired` 回收、端口清理与 6379 未受影响（第 2.42 部分）通过；F1/F6/F5 已记录
 - [ ] 登录 / refresh / 改密 / API Key 生命周期符合预期
 - [ ] CLI 销售（名片/行程/记录）全流程通过

@@ -82,6 +82,7 @@ class Settings(BaseSettings):
     upload_max_bytes_image: int = 20 * 1024 * 1024
     upload_max_bytes_audio: int = 100 * 1024 * 1024
     upload_max_bytes_video: int = 200 * 1024 * 1024
+    upload_user_quota_bytes: int = 2 * 1024 * 1024 * 1024
 
     routing_rules_path: Path = ROOT_DIR / "config" / "gateway" / "routing_rules.yaml"
     rate_limit_auth_per_min: int = 60

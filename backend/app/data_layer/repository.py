@@ -138,6 +138,25 @@ class Repository:
             raise NotFound(f"{spec.name} not found")
         return instance
 
+    async def sum_size_bytes(
+        self,
+        spec: EntitySpec,
+        tenant_id: UUID,
+        user_id: UUID,
+        *,
+        source: str | None = None,
+    ) -> int:
+        """Sum stored bytes for a user's rows, optionally filtered by source."""
+        model = spec.model
+        stmt = select(func.coalesce(func.sum(model.size_bytes), 0)).where(
+            model.tenant_id == tenant_id,
+            model.user_id == user_id,
+        )
+        if source is not None:
+            stmt = stmt.where(model.source == source)
+        value = (await self.session.execute(stmt)).scalar_one()
+        return int(value or 0)
+
     async def list(
         self,
         spec: EntitySpec,

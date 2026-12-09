@@ -15,7 +15,7 @@ from app.auth.deps import require_any_scope
 from app.common.deps import get_clock, get_settings_dep, get_storage
 from app.common.errors import PayloadTooLarge, ValidationError, get_trace_id
 from app.common.ids import new_uuid7
-from app.common.media import extension_for, material_type_for
+from app.common.media import content_matches_mime, extension_for, material_type_for
 from app.common.pagination import PageParams, page_params
 from app.common.principal import Principal
 from app.common.schemas import CamelModel
@@ -102,7 +102,15 @@ async def upload_file(
 
     digest = hashlib.sha256()
     size = 0
+    head = b""
     while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+        if not head:
+            head = chunk[:1024]
+            if not content_matches_mime(mime, head):
+                raise ValidationError(
+                    "File content does not match its declared type",
+                    details={"reason": "file_content_mismatch", "mimeType": mime},
+                )
         size += len(chunk)
         if size > limit:
             raise PayloadTooLarge(
@@ -110,7 +118,30 @@ async def upload_file(
                 details={"maxBytes": limit, "actualBytes": size},
             )
         digest.update(chunk)
+    if size == 0:
+        raise ValidationError(
+            "Uploaded file is empty",
+            details={"reason": "empty_file"},
+        )
     await file.seek(0)
+
+    quota = settings.upload_user_quota_bytes
+    if quota > 0:
+        used = await service.material_bytes_used(
+            principal.tenant_id,
+            principal.user_id,
+            source="user_upload",
+        )
+        if used + size > quota:
+            raise PayloadTooLarge(
+                "Upload storage quota exceeded",
+                details={
+                    "reason": "storage_quota_exceeded",
+                    "usedBytes": used,
+                    "limitBytes": quota,
+                    "requestedBytes": size,
+                },
+            )
 
     filename = Path(file.filename or "file").name
     extension = extension_for(filename, mime)
